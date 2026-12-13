@@ -36,7 +36,24 @@ import com.switchr.app.mru.TriggerMruSyncCoordinator
 import com.switchr.app.mru.UsageResumeEvent
 import com.switchr.app.mru.UsageStatsGateway
 import com.switchr.app.mru.UsageStatsPermissionState
+import com.switchr.app.render.DeterministicInertialScroller
+import com.switchr.app.render.FrameClockDriver
+import com.switchr.app.render.FrameTickCallback
+import com.switchr.app.render.GestureTimerScheduler
+import com.switchr.app.render.NoOpSwitcherRenderer
+import com.switchr.app.render.OverlayTouchListener
+import com.switchr.app.render.SlideVerticalAction
+import com.switchr.app.render.SlideVisualPreset
+import com.switchr.app.render.SwitcherClock
+import com.switchr.app.render.SwitcherConfig
+import com.switchr.app.render.SwitcherGesturePhase
 import com.switchr.app.render.SwitcherRenderer
+import com.switchr.app.render.SwitcherRuntimeHub
+import com.switchr.app.render.SwitcherSessionCoordinator
+import com.switchr.app.render.SwitcherTelemetryState
+import com.switchr.app.render.TimerToken
+import com.switchr.app.mru.AppSwitcherActionCoordinator
+import com.switchr.app.privileged.StandardController
 import com.switchr.app.trigger.BackCoexistenceMode
 import com.switchr.app.trigger.EdgeExclusionMode
 import com.switchr.app.trigger.EdgeSwipeCapture
@@ -310,6 +327,26 @@ class SwitchrAccessibilityServiceTest {
                 resolvedAccentsByPackage = mapOf("com.android.chrome" to 0xFF336699.toInt()),
                 cacheMetrics = IconCacheMetrics(ramHits = 5L, diskHits = 2L),
                 generation = 7L,
+            ),
+        )
+        SwitchrAccessibilityService.switcherRuntimeHub.publishConfig(
+            SwitcherConfig(
+                slidePreset = SlideVisualPreset.FROSTED_GLASS,
+                swipeDownAction = SlideVerticalAction.RECENTS,
+                swipeUpAction = SlideVerticalAction.LOCK_SCREEN,
+                liveSwitchingEnabled = true,
+                bottomUpOrder = true,
+                quickFlipEnabled = true,
+            ),
+        )
+        SwitchrAccessibilityService.switcherRuntimeHub.publishTelemetry(
+            SwitcherTelemetryState(
+                isHydrated = true,
+                activePhase = SwitcherGesturePhase.SLIDE_ACTIVE,
+                activeMode = com.switchr.app.model.SwitcherMode.SLIDE,
+                quickFlipCommits = 2,
+                slideCommits = 3,
+                lastActionSummary = "COMMIT -> com.android.chrome",
             ),
         )
         assertTrue(
@@ -663,5 +700,126 @@ class SwitchrAccessibilityServiceTest {
             0xFF123456.toInt(),
             SwitchrAccessibilityService.iconPackState.value.resolvedAccentsByPackage["com.android.chrome"],
         )
+    }
+
+    @Test
+    fun switcherSessionCoordinatorIsolatesStaleSessionAndCleansUpOnTeardown() {
+        var activeSessionId = 1L
+        val triggerHub = EdgeTriggerRuntimeHub(ownPackageName = "com.switchr.app")
+        triggerHub.onSessionConnected(sessionId = 1L)
+        val switcherHub = SwitcherRuntimeHub()
+        val renderer = NoOpSwitcherRenderer()
+        val launched = mutableListOf<String>()
+        var backCalls = 0
+        var nowMs = 100L
+        val clock = SwitcherClock { nowMs }
+        val actionCoord = AppSwitcherActionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { id -> id == activeSessionId },
+            globalActionPerformer = { true },
+            privilegedController = StandardController(
+                object : com.switchr.app.privileged.AppLaunchStrategy {
+                    override fun resolveLaunchTarget(packageName: String): Any = packageName
+                    override fun startResolvedTarget(target: Any, flags: Int) {
+                        launched += target as String
+                    }
+                },
+            ),
+        )
+        val frameDriver = object : FrameClockDriver {
+            override var isRunning: Boolean = false
+            override fun start(callback: FrameTickCallback) { isRunning = true }
+            override fun stop() { isRunning = false }
+        }
+        val scheduler = object : GestureTimerScheduler {
+            override fun scheduleAt(token: TimerToken, uptimeMs: Long) = Unit
+            override fun cancel(token: TimerToken) = Unit
+            override fun cancelAll() = Unit
+        }
+        val mruSnap = MruRuntimeSnapshot(
+            isHydrated = true,
+            currentExternalForegroundPackage = "com.app.zero",
+            quickSwitchTarget = SwitcherItemModel(packageName = "com.app.one", label = "One"),
+            leftSwitcherItems = listOf(
+                SwitcherItemModel(packageName = "com.app.zero", label = "Zero"),
+                SwitcherItemModel(packageName = "com.app.one", label = "One"),
+            ),
+        )
+        val coord = SwitcherSessionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { id -> id == activeSessionId },
+            renderer = renderer,
+            actionCoordinator = actionCoord,
+            triggerRuntimeHub = triggerHub,
+            switcherRuntimeHub = switcherHub,
+            clock = clock,
+            timerScheduler = scheduler,
+            frameClockDriver = frameDriver,
+            hapticPerformer = {},
+            scrollerPort = DeterministicInertialScroller(clock),
+            onDelegatedBack = { backCalls++; true },
+            mruSnapshotProvider = { mruSnap },
+            homePackagesProvider = { emptySet() },
+        )
+
+        val screen = ScreenRect(0, 0, 1080, 2424)
+        val strip = ScreenRect(0, 500, 53, 1000)
+        val backZones = listOf(ScreenRect(0, 1000, 53, 2360))
+
+        // Stale session (activeSessionId switched to 2L) ignores touches completely
+        activeSessionId = 2L
+        assertFalse(
+            coord.onEdgeTouch(
+                edge = EdgeSide.LEFT,
+                role = com.switchr.app.trigger.EdgeRole.SLIDE,
+                action = OverlayTouchListener.ACTION_DOWN,
+                rawX = 10f,
+                rawY = 700f,
+                eventTimeMs = 100L,
+                switchrBounds = strip,
+                delegatedBackZones = backZones,
+                screenBounds = screen,
+                density = 2.625f,
+            ),
+        )
+        assertTrue(launched.isEmpty())
+        assertEquals(0, backCalls)
+
+        // Restore active session 1L, start Slide, then teardown clears state & overlay interactivity
+        activeSessionId = 1L
+        assertTrue(
+            coord.onEdgeTouch(
+                edge = EdgeSide.LEFT,
+                role = com.switchr.app.trigger.EdgeRole.SLIDE,
+                action = OverlayTouchListener.ACTION_DOWN,
+                rawX = 10f,
+                rawY = 700f,
+                eventTimeMs = 100L,
+                switchrBounds = strip,
+                delegatedBackZones = backZones,
+                screenBounds = screen,
+                density = 2.625f,
+            ),
+        )
+        nowMs = 200L
+        coord.onEdgeTouch(
+            edge = EdgeSide.LEFT,
+            role = com.switchr.app.trigger.EdgeRole.SLIDE,
+            action = OverlayTouchListener.ACTION_MOVE,
+            rawX = 300f,
+            rawY = 700f,
+            eventTimeMs = 200L,
+            switchrBounds = strip,
+            delegatedBackZones = backZones,
+            screenBounds = screen,
+            density = 2.625f,
+        )
+        assertEquals(com.switchr.app.model.SwitcherMode.SLIDE, renderer.currentState.mode)
+
+        coord.teardown()
+        assertEquals(com.switchr.app.model.SwitcherMode.HIDDEN, renderer.currentState.mode)
+        assertFalse(renderer.isOverlayInteractive)
+        assertNull(renderer.overlayTouchListener)
+        assertEquals(0, launched.size)
     }
 }

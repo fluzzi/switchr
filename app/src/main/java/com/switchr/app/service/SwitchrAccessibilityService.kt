@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.os.UserHandle
 import android.provider.Settings
 import android.util.Log
@@ -21,7 +22,11 @@ import com.switchr.app.iconpack.IconPackRepository
 import com.switchr.app.iconpack.IconPackRuntimeHub
 import com.switchr.app.iconpack.IconPackRuntimeSnapshot
 import com.switchr.app.iconpack.SwitchrIconPackStoreProvider
+import com.switchr.app.model.EdgeSide
+import com.switchr.app.model.SwitcherItemModel
+import com.switchr.app.model.SwitcherRenderState
 import com.switchr.app.mru.AndroidGlobalActionPerformer
+import com.switchr.app.mru.AndroidHomePackageResolver
 import com.switchr.app.mru.AppSwitcherActionCoordinator
 import com.switchr.app.mru.ImePackageExtractor
 import com.switchr.app.mru.MruEngine
@@ -31,8 +36,21 @@ import com.switchr.app.mru.MruRuntimeSnapshot
 import com.switchr.app.mru.SwitchrMruStoreProvider
 import com.switchr.app.mru.TriggerMruSyncCoordinator
 import com.switchr.app.privileged.StandardController
+import com.switchr.app.render.AndroidLraHapticsPerformer
+import com.switchr.app.render.AndroidOverScrollerAdapter
+import com.switchr.app.render.AndroidWindowSwitcherRenderer
+import com.switchr.app.render.ChoreographerFrameClockDriver
+import com.switchr.app.render.HandlerGestureTimerScheduler
 import com.switchr.app.render.NoOpSwitcherRenderer
+import com.switchr.app.render.SwitcherClock
+import com.switchr.app.render.SwitcherConfig
+import com.switchr.app.render.SwitcherConfigRepository
 import com.switchr.app.render.SwitcherRenderer
+import com.switchr.app.render.SwitcherRuntimeHub
+import com.switchr.app.render.SwitcherSessionCoordinator
+import com.switchr.app.render.SwitcherTelemetryState
+import com.switchr.app.render.SwitchrSwitcherConfigStoreProvider
+import com.switchr.app.trigger.EdgeTouchStreamListener
 import com.switchr.app.trigger.EdgeTriggerConfig
 import com.switchr.app.trigger.EdgeTriggerDiagnosticsState
 import com.switchr.app.trigger.EdgeTriggerOverlayCoordinator
@@ -137,7 +155,29 @@ internal class AccessibilitySessionCoordinator(
  */
 class SwitchrAccessibilityService : AccessibilityService() {
 
-    private val renderer: SwitcherRenderer = NoOpSwitcherRenderer()
+    private val fallbackRenderer = NoOpSwitcherRenderer()
+
+    @Volatile
+    private var activeWindowRenderer: AndroidWindowSwitcherRenderer? = null
+
+    private val renderer: SwitcherRenderer = object : SwitcherRenderer {
+        override val currentState: SwitcherRenderState
+            get() = activeWindowRenderer?.currentState ?: fallbackRenderer.currentState
+
+        override fun render(state: SwitcherRenderState) {
+            (activeWindowRenderer ?: fallbackRenderer).render(state)
+        }
+
+        override fun triggerQuickFlipFeedback(edge: EdgeSide, targetItem: SwitcherItemModel) {
+            (activeWindowRenderer ?: fallbackRenderer).triggerQuickFlipFeedback(edge, targetItem)
+        }
+
+        override fun dismiss() {
+            activeWindowRenderer?.dismiss()
+            fallbackRenderer.dismiss()
+        }
+    }
+
     private val resolvedOwnPackage: String by lazy {
         runCatching { packageName }.getOrDefault(DEFAULT_PACKAGE_NAME)
     }
@@ -157,6 +197,8 @@ class SwitchrAccessibilityService : AccessibilityService() {
 
     private var serviceScope: CoroutineScope? = null
     private var overlayCoordinator: EdgeTriggerOverlayCoordinator? = null
+    private var switcherCoordinator: SwitcherSessionCoordinator? = null
+    private var switcherConfigRepo: SwitcherConfigRepository? = null
     private var mruEngine: MruEngine? = null
     private var iconPackRepository: IconPackRepository<Bitmap>? = null
     private var actionCoordinator: AppSwitcherActionCoordinator? = null
@@ -167,6 +209,9 @@ class SwitchrAccessibilityService : AccessibilityService() {
 
     @Volatile
     private var knownNonAppPackages: Set<String> = WindowSnapshotAnalyzer.DEFAULT_NON_APP_PACKAGES
+
+    @Volatile
+    private var cachedHomePackages: Set<String> = emptySet()
 
     @Volatile
     private var currentForegroundPackage: String? = null
@@ -180,8 +225,89 @@ class SwitchrAccessibilityService : AccessibilityService() {
         currentForegroundPackage = null
         sessionObservedImePackages.clear()
         refreshKnownNonAppPackages()
+        refreshHomePackagesCache()
 
         runtimeHub.onSessionConnected(sessionId = sessionId)
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        serviceScope = scope
+
+        val engine = SwitchrMruStoreProvider.getOrCreateEngine(applicationContext)
+        mruEngine = engine
+        val iconRepo = SwitchrIconPackStoreProvider.getOrCreateRepository(applicationContext)
+        iconPackRepository = iconRepo
+        val configRepo = SwitchrSwitcherConfigStoreProvider.getOrCreateRepository(applicationContext)
+        switcherConfigRepo = configRepo
+
+        scope.launch {
+            iconRepo.refreshInstalledPacks()
+        }
+        scope.launch {
+            configRepo.hydrate()
+        }
+
+        val localActionCoordinator = AppSwitcherActionCoordinator(
+            sessionId = sessionId,
+            isSessionActive = { id -> instanceSessionId == id },
+            globalActionPerformer = AndroidGlobalActionPerformer(this),
+            privilegedController = StandardController(applicationContext),
+            onPackageNotFound = { missingPkg ->
+                scope.launch {
+                    engine.onPackageRemoved(missingPkg)
+                    iconRepo.onPackageRemoved(missingPkg)
+                }
+            },
+            onErrorLogger = { message, error -> Log.e(TAG, message, error) },
+        )
+        actionCoordinator = localActionCoordinator
+
+        val windowRenderer = AndroidWindowSwitcherRenderer(
+            service = this,
+            iconPackRepoProvider = { iconPackRepository },
+            coroutineScope = scope,
+            onErrorLogger = { message, error -> Log.e(TAG, message, error) },
+        )
+        activeWindowRenderer = windowRenderer
+
+        val localSwitcherCoordinator = SwitcherSessionCoordinator(
+            sessionId = sessionId,
+            isSessionActive = { id -> instanceSessionId == id },
+            renderer = windowRenderer,
+            actionCoordinator = localActionCoordinator,
+            triggerRuntimeHub = runtimeHub,
+            switcherRuntimeHub = switcherRuntimeHub,
+            clock = SwitcherClock { SystemClock.uptimeMillis() },
+            timerScheduler = HandlerGestureTimerScheduler(Looper.getMainLooper()) { token, uptime ->
+                switcherCoordinator
+                    ?.takeIf { instanceSessionId == sessionId }
+                    ?.onTimerTick(token, uptime)
+            },
+            frameClockDriver = ChoreographerFrameClockDriver(),
+            hapticPerformer = AndroidLraHapticsPerformer(applicationContext),
+            scrollerPort = AndroidOverScrollerAdapter(applicationContext),
+            onDelegatedBack = {
+                runCatching { performGlobalAction(GLOBAL_ACTION_BACK) }.getOrDefault(false)
+            },
+            mruSnapshotProvider = { engine.state.value },
+            homePackagesProvider = { cachedHomePackages },
+            onErrorLogger = { message, error -> Log.e(TAG, message, error) },
+        )
+        switcherCoordinator = localSwitcherCoordinator
+
+        val touchStreamListener = EdgeTouchStreamListener { edge, role, action, rawX, rawY, eventTimeMs, switchrBounds, delegatedBackZones, screenBounds, density ->
+            localSwitcherCoordinator.onEdgeTouch(
+                edge = edge,
+                role = role,
+                action = action,
+                rawX = rawX,
+                rawY = rawY,
+                eventTimeMs = eventTimeMs,
+                switchrBounds = switchrBounds,
+                delegatedBackZones = delegatedBackZones,
+                screenBounds = screenBounds,
+                density = density,
+            )
+        }
 
         val localCoordinator = EdgeTriggerOverlayCoordinator(
             sessionId = sessionId,
@@ -195,6 +321,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
                         ?.onSwipeCaptured(capture, role)
                 },
                 onErrorLogger = { message, error -> Log.e(TAG, message, error) },
+                touchStreamListener = touchStreamListener,
             ),
             onDelegatedBack = {
                 runCatching { performGlobalAction(GLOBAL_ACTION_BACK) }.getOrDefault(false)
@@ -202,30 +329,6 @@ class SwitchrAccessibilityService : AccessibilityService() {
             onErrorLogger = { message, error -> Log.e(TAG, message, error) },
         )
         overlayCoordinator = localCoordinator
-
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-        serviceScope = scope
-
-        val engine = SwitchrMruStoreProvider.getOrCreateEngine(applicationContext)
-        mruEngine = engine
-        val iconRepo = SwitchrIconPackStoreProvider.getOrCreateRepository(applicationContext)
-        iconPackRepository = iconRepo
-        scope.launch {
-            iconRepo.refreshInstalledPacks()
-        }
-        actionCoordinator = AppSwitcherActionCoordinator(
-            sessionId = sessionId,
-            isSessionActive = { id -> instanceSessionId == id },
-            globalActionPerformer = AndroidGlobalActionPerformer(this),
-            privilegedController = StandardController(applicationContext),
-            onPackageNotFound = { missingPkg ->
-                scope.launch {
-                    engine.onPackageRemoved(missingPkg)
-                    iconRepo.onPackageRemoved(missingPkg)
-                }
-            },
-            onErrorLogger = { message, error -> Log.e(TAG, message, error) },
-        )
 
         registerLauncherAppsCallback(
             scope = scope,
@@ -251,6 +354,27 @@ class SwitchrAccessibilityService : AccessibilityService() {
             runtimeHub.configFlow.collect {
                 if (instanceSessionId == sessionId) {
                     refreshOverlayEnvironment()
+                }
+            }
+        }
+        scope.launch {
+            configRepo.state.collect { cfg ->
+                if (instanceSessionId == sessionId) {
+                    localSwitcherCoordinator.onSwitcherConfigUpdated(cfg)
+                }
+            }
+        }
+        scope.launch {
+            engine.state.collect { snapshot ->
+                if (instanceSessionId == sessionId) {
+                    localSwitcherCoordinator.onMruSnapshotUpdated(snapshot)
+                }
+            }
+        }
+        scope.launch {
+            iconRepo.state.collect { iconSnap ->
+                if (instanceSessionId == sessionId) {
+                    windowRenderer.onIconPackGenerationChanged(iconSnap.generation)
                 }
             }
         }
@@ -356,6 +480,8 @@ class SwitchrAccessibilityService : AccessibilityService() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         refreshKnownNonAppPackages()
+        refreshHomePackagesCache()
+        activeWindowRenderer?.onConfigurationChanged()
         refreshOverlayEnvironment()
         val activeSession = instanceSessionId
         val repo = iconPackRepository
@@ -394,6 +520,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
         val callback = object : LauncherApps.Callback() {
             override fun onPackageRemoved(packageName: String, user: UserHandle) {
                 if (instanceSessionId == sessionId) {
+                    refreshHomePackagesCache()
                     scope.launch {
                         engine.onPackageRemoved(packageName)
                         iconRepo.onPackageRemoved(packageName)
@@ -403,6 +530,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
 
             override fun onPackageAdded(packageName: String, user: UserHandle) {
                 if (instanceSessionId == sessionId) {
+                    refreshHomePackagesCache()
                     scope.launch {
                         engine.onPackageAdded(packageName)
                         iconRepo.onPackageAdded(packageName)
@@ -412,6 +540,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
 
             override fun onPackageChanged(packageName: String, user: UserHandle) {
                 if (instanceSessionId == sessionId) {
+                    refreshHomePackagesCache()
                     scope.launch {
                         engine.onPackageChanged(packageName)
                         iconRepo.onPackageChanged(packageName)
@@ -425,6 +554,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
                 replacing: Boolean,
             ) {
                 if (instanceSessionId == sessionId) {
+                    refreshHomePackagesCache()
                     val list = packageNames.toList()
                     scope.launch {
                         engine.onPackagesAvailable(list, replacing)
@@ -439,6 +569,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
                 replacing: Boolean,
             ) {
                 if (instanceSessionId == sessionId) {
+                    refreshHomePackagesCache()
                     val list = packageNames.toList()
                     scope.launch {
                         engine.onPackagesUnavailable(list, replacing)
@@ -454,6 +585,12 @@ class SwitchrAccessibilityService : AccessibilityService() {
             registeredLauncherApps = launcherApps
             launcherAppsCallback = callback
         }
+    }
+
+    private fun refreshHomePackagesCache() {
+        cachedHomePackages = runCatching {
+            AndroidHomePackageResolver(applicationContext, resolvedOwnPackage).queryHomePackages()
+        }.getOrDefault(emptySet())
     }
 
     private fun refreshKnownNonAppPackages() {
@@ -567,9 +704,14 @@ class SwitchrAccessibilityService : AccessibilityService() {
             windows = windowsList,
             statusBarInsetVisible = statusBarInsetVisible,
         )
+        val config = runtimeHub.configFlow.value
+        switcherCoordinator?.onEnvironmentChanged(
+            screenBounds = env.screenBounds,
+            suppressedByFullscreen = config.autoHideInFullscreen && env.isFullscreen,
+        )
         activeCoordinator.evaluateAndApply(
             env = env,
-            config = runtimeHub.configFlow.value,
+            config = config,
         )
     }
 
@@ -581,6 +723,11 @@ class SwitchrAccessibilityService : AccessibilityService() {
         serviceScope = null
         val coordinatorToTeardown = overlayCoordinator
         overlayCoordinator = null
+        val switcherToTeardown = switcherCoordinator
+        switcherCoordinator = null
+        val windowRendererToTeardown = activeWindowRenderer
+        activeWindowRenderer = null
+        switcherConfigRepo = null
         val launcherAppsToUnregister = registeredLauncherApps
         val callbackToUnregister = launcherAppsCallback
         registeredLauncherApps = null
@@ -593,6 +740,8 @@ class SwitchrAccessibilityService : AccessibilityService() {
             if (launcherAppsToUnregister != null && callbackToUnregister != null) {
                 runCatching { launcherAppsToUnregister.unregisterCallback(callbackToUnregister) }
             }
+            switcherToTeardown?.teardown()
+            windowRendererToTeardown?.teardown()
             scopeToCancel?.cancel()
             coordinatorToTeardown?.teardown()
         } finally {
@@ -619,8 +768,16 @@ class SwitchrAccessibilityService : AccessibilityService() {
         internal val iconPackRuntimeHub = IconPackRuntimeHub()
         val iconPackState: StateFlow<IconPackRuntimeSnapshot> = iconPackRuntimeHub.stateFlow.asStateFlow()
 
+        internal val switcherRuntimeHub = SwitcherRuntimeHub()
+        val switcherConfig: StateFlow<SwitcherConfig> = switcherRuntimeHub.configFlow.asStateFlow()
+        val switcherTelemetry: StateFlow<SwitcherTelemetryState> = switcherRuntimeHub.telemetryFlow.asStateFlow()
+
         fun dispatchMruCommand(command: MruRuntimeCommand): Boolean =
             mruRuntimeHub.tryDispatch(command)
+
+        fun resetSwitcherTelemetry() {
+            switcherRuntimeHub.resetTelemetryCounts()
+        }
 
         fun updateTriggerConfig(transform: (EdgeTriggerConfig) -> EdgeTriggerConfig) {
             runtimeHub.updateConfig(transform)

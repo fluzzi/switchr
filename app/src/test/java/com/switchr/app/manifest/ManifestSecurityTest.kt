@@ -196,6 +196,10 @@ class ManifestSecurityTest {
             "missing PACKAGE_USAGE_STATS",
         )
         assertManifestRejected(
+            validManifest.replace("android.permission.VIBRATE", "android.permission.CAMERA"),
+            "missing VIBRATE permission",
+        )
+        assertManifestRejected(
             validManifest.replace("android.intent.category.HOME", "android.intent.category.BROWSABLE"),
             "missing CATEGORY_HOME in <queries>",
         )
@@ -320,6 +324,14 @@ class ManifestSecurityTest {
         assertTrue(
             "$label must declare android.permission.PACKAGE_USAGE_STATS for non-destructive MRU bootstrap",
             declaredUsageStats,
+        )
+
+        val declaredVibrate = elementsByTag(doc, "uses-permission").any { el ->
+            androidAttr(el, "name") == "android.permission.VIBRATE"
+        }
+        assertTrue(
+            "$label must declare android.permission.VIBRATE for Pixel 9 LRA haptic feedback",
+            declaredVibrate,
         )
 
         val apps = elementsByTag(doc, "application")

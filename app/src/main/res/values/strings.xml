@@ -129,4 +129,28 @@
     <string name="iconpack_picker_search_label">Search pack drawables</string>
     <string name="iconpack_picker_empty">No matching drawables found</string>
     <string name="iconpack_picker_close">Close</string>
+
+    <string name="switcher_card_title">Slide &amp; Slidebar Engine (120 Hz Native)</string>
+    <string name="switcher_status_summary">Hydrated: %1$s • Phase: %2$s • Mode: %3$s • Latched: %4$s</string>
+    <string name="switcher_persistence_degraded">Storage warning: Switcher DataStore persistence degraded</string>
+    <string name="switcher_preset_section">Slide Visual Preset (Win 8)</string>
+    <string name="switcher_preset_tonal">Material You</string>
+    <string name="switcher_preset_frosted">Frosted Glass</string>
+    <string name="switcher_preset_pure">Pure Icon</string>
+    <string name="switcher_swipe_down_section">Swipe Down Action (Default: HOME)</string>
+    <string name="switcher_swipe_up_section">Swipe Up Action (Default: NONE)</string>
+    <string name="switcher_action_none">NONE</string>
+    <string name="switcher_action_home">HOME</string>
+    <string name="switcher_action_back">BACK</string>
+    <string name="switcher_action_recents">RECENTS</string>
+    <string name="switcher_action_slidebar">SLIDEBAR</string>
+    <string name="switcher_action_lock">LOCK</string>
+    <string name="switcher_opposite_edge_fixed_note">Opposite-edge swipe is fixed to CLOSE_APP (safe degradation without Shizuku).</string>
+    <string name="switcher_toggle_live_switching">Live Switching (110 ms debounce + rollback)</string>
+    <string name="switcher_toggle_bottom_up">1D Bottom-Up Slidebar order</string>
+    <string name="switcher_toggle_quick_flip">1A Quick Flip (&lt;80 ms)</string>
+    <string name="switcher_telemetry_counters">Commits — QuickFlip:%1$d Slide:%2$d Slidebar:%3$d • Close:%4$d • Live:%5$d/%6$d • Back:%7$d/%8$d</string>
+    <string name="switcher_telemetry_last_action">Last switcher action: %1$s</string>
+    <string name="switcher_reset_config">Reset Switcher Config</string>
+    <string name="switcher_reset_telemetry">Reset Switcher Telemetry</string>
 </resources>

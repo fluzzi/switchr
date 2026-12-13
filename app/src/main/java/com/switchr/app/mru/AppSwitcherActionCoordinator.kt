@@ -1,6 +1,7 @@
 package com.switchr.app.mru
 
 import com.switchr.app.model.SwitcherItemModel
+import com.switchr.app.privileged.CloseAppResult
 import com.switchr.app.privileged.LaunchAppResult
 import com.switchr.app.privileged.PrivilegedController
 
@@ -42,6 +43,9 @@ class AppSwitcherActionCoordinator(
     private val onPackageNotFound: (String) -> Unit = {},
     private val onErrorLogger: (String, Exception) -> Unit = { _, _ -> },
 ) {
+    val isForceCloseSupported: Boolean
+        get() = privilegedController.isForceCloseSupported
+
     fun performSystemAction(action: SystemGlobalAction): SystemActionResult {
         if (sessionId <= 0L || !isSessionActive(sessionId)) {
             return SystemActionResult.ServiceDisconnected(action)
@@ -108,5 +112,48 @@ class AppSwitcherActionCoordinator(
         val target = snapshot.quickSwitchTarget ?: return QuickSwitchOutcome.NoRecentTarget
         val result = switchToItem(target)
         return QuickSwitchOutcome.Switched(target = target, result = result)
+    }
+
+    fun closeApp(
+        packageName: String,
+        taskId: Int? = null,
+    ): CloseAppResult {
+        val trimmed = packageName.trim()
+        if (sessionId <= 0L || !isSessionActive(sessionId)) {
+            return CloseAppResult.FailedSafe(trimmed.ifEmpty { packageName }, "service_disconnected")
+        }
+        if (trimmed.isEmpty()) {
+            return CloseAppResult.FailedSafe(packageName, "blank_package_name")
+        }
+        val safeTaskId = taskId?.takeIf { it >= 0 }
+        return try {
+            privilegedController.closeApp(trimmed, safeTaskId)
+        } catch (e: Exception) {
+            onErrorLogger("Close app $trimmed failed", e)
+            CloseAppResult.FailedSafe(trimmed, e.javaClass.simpleName)
+        }
+    }
+
+    fun closeItem(item: SwitcherItemModel): CloseAppResult {
+        if (sessionId <= 0L || !isSessionActive(sessionId)) {
+            return CloseAppResult.FailedSafe(item.packageName, "service_disconnected")
+        }
+        if (!item.isAppPair) {
+            return closeApp(item.packageName, item.taskId)
+        }
+        val primaryResult = closeApp(item.packageName, item.taskId)
+        if (primaryResult is CloseAppResult.UnsupportedInStandardMode) {
+            return primaryResult
+        }
+        val secondaryPkg = item.secondaryPackageName ?: return primaryResult
+        val secondaryResult = closeApp(secondaryPkg, null)
+        return when {
+            primaryResult is CloseAppResult.Closed && secondaryResult is CloseAppResult.Closed ->
+                CloseAppResult.Closed(
+                    removedFromRecents = primaryResult.removedFromRecents && secondaryResult.removedFromRecents,
+                )
+            primaryResult is CloseAppResult.FailedSafe -> primaryResult
+            else -> secondaryResult
+        }
     }
 }

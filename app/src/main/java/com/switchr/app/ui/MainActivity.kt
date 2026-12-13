@@ -74,6 +74,12 @@ import com.switchr.app.mru.SwitchrMruStoreProvider
 import com.switchr.app.mru.SystemGlobalAction
 import com.switchr.app.privileged.LaunchAppResult
 import com.switchr.app.privileged.StandardController
+import com.switchr.app.render.SlideVerticalAction
+import com.switchr.app.render.SlideVisualPreset
+import com.switchr.app.render.SwitcherConfig
+import com.switchr.app.render.SwitcherConfigRepository
+import com.switchr.app.render.SwitcherTelemetryState
+import com.switchr.app.render.SwitchrSwitcherConfigStoreProvider
 import com.switchr.app.service.ServiceConnectionState
 import com.switchr.app.service.SwitchrAccessibilityService
 import com.switchr.app.trigger.BackCoexistenceMode
@@ -100,6 +106,9 @@ class MainActivity : ComponentActivity() {
     private val iconPackRepository: IconPackRepository<Bitmap> by lazy {
         SwitchrIconPackStoreProvider.getOrCreateRepository(applicationContext)
     }
+    private val switcherConfigRepository: SwitcherConfigRepository by lazy {
+        SwitchrSwitcherConfigStoreProvider.getOrCreateRepository(applicationContext)
+    }
     private val fallbackController: StandardController by lazy {
         StandardController(applicationContext)
     }
@@ -118,6 +127,9 @@ class MainActivity : ComponentActivity() {
             val iconSnap = iconPackRepository.refreshInstalledPacks()
             syncAccentsIfServiceDisconnected(iconSnap)
         }
+        lifecycleScope.launch {
+            switcherConfigRepository.hydrate()
+        }
         setContent {
             SwitchrTheme {
                 val connectionState by SwitchrAccessibilityService.connectionState.collectAsStateWithLifecycle()
@@ -125,6 +137,8 @@ class MainActivity : ComponentActivity() {
                 val triggerDiagnostics by SwitchrAccessibilityService.triggerDiagnostics.collectAsStateWithLifecycle()
                 val mruState by SwitchrAccessibilityService.mruState.collectAsStateWithLifecycle()
                 val iconPackState by SwitchrAccessibilityService.iconPackState.collectAsStateWithLifecycle()
+                val switcherConfig by SwitchrAccessibilityService.switcherConfig.collectAsStateWithLifecycle()
+                val switcherTelemetry by SwitchrAccessibilityService.switcherTelemetry.collectAsStateWithLifecycle()
 
                 LaunchedEffect(
                     iconPackState.isHydrated,
@@ -143,6 +157,21 @@ class MainActivity : ComponentActivity() {
                     mruState = mruState,
                     iconPackState = iconPackState,
                     iconPackRepository = iconPackRepository,
+                    switcherConfig = switcherConfig,
+                    switcherTelemetry = switcherTelemetry,
+                    onUpdateSwitcherConfig = { transform ->
+                        lifecycleScope.launch {
+                            switcherConfigRepository.updateConfig(transform)
+                        }
+                    },
+                    onResetSwitcherConfig = {
+                        lifecycleScope.launch {
+                            switcherConfigRepository.resetConfig()
+                        }
+                    },
+                    onResetSwitcherTelemetry = {
+                        SwitchrAccessibilityService.resetSwitcherTelemetry()
+                    },
                     ownPackageName = packageName,
                     onOpenAccessibilitySettings = {
                         runCatching {
@@ -262,6 +291,9 @@ class MainActivity : ComponentActivity() {
             val iconSnap = iconPackRepository.refreshInstalledPacks()
             syncAccentsIfServiceDisconnected(iconSnap)
         }
+        lifecycleScope.launch {
+            switcherConfigRepository.hydrate()
+        }
     }
 
     private suspend fun syncAccentsIfServiceDisconnected(snapshot: IconPackRuntimeSnapshot) {
@@ -313,6 +345,11 @@ private fun MainStatusScreen(
     mruState: MruRuntimeSnapshot,
     iconPackState: IconPackRuntimeSnapshot,
     iconPackRepository: IconPackRepository<Bitmap>,
+    switcherConfig: SwitcherConfig,
+    switcherTelemetry: SwitcherTelemetryState,
+    onUpdateSwitcherConfig: ((SwitcherConfig) -> SwitcherConfig) -> Unit,
+    onResetSwitcherConfig: () -> Unit,
+    onResetSwitcherTelemetry: () -> Unit,
     ownPackageName: String,
     onOpenAccessibilitySettings: () -> Unit,
     onOpenUsageAccessSettings: () -> Unit,
@@ -375,6 +412,14 @@ private fun MainStatusScreen(
                     iconPackState = iconPackState,
                     mruState = mruState,
                     iconPackRepository = iconPackRepository,
+                )
+
+                SwitcherCalibrationCard(
+                    config = switcherConfig,
+                    telemetry = switcherTelemetry,
+                    onUpdateConfig = onUpdateSwitcherConfig,
+                    onResetConfig = onResetSwitcherConfig,
+                    onResetTelemetry = onResetSwitcherTelemetry,
                 )
 
                 EmpiricalTelemetryCard(diagnostics = triggerDiagnostics)
@@ -1879,5 +1924,205 @@ private fun toggleLeftOnlyExclusion(targetPackage: String) {
             nextExclusions[targetPackage] = EdgeExclusionMode.LEFT_ONLY
         }
         current.copy(appExclusions = nextExclusions)
+    }
+}
+
+@Composable
+private fun SwitcherCalibrationCard(
+    config: SwitcherConfig,
+    telemetry: SwitcherTelemetryState,
+    onUpdateConfig: ((SwitcherConfig) -> SwitcherConfig) -> Unit,
+    onResetConfig: () -> Unit,
+    onResetTelemetry: () -> Unit,
+) {
+    val yesLabel = stringResource(R.string.mru_bool_yes)
+    val noLabel = stringResource(R.string.mru_bool_no)
+    val noneLabel = stringResource(R.string.spike_value_none)
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.switcher_card_title),
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Text(
+                text = stringResource(
+                    R.string.switcher_status_summary,
+                    if (telemetry.isHydrated) yesLabel else noLabel,
+                    telemetry.activePhase.name,
+                    telemetry.activeMode.name,
+                    if (telemetry.isSlidebarLatched) yesLabel else noLabel,
+                ),
+                style = MaterialTheme.typography.bodySmall,
+            )
+            if (telemetry.isPersistenceDegraded) {
+                Text(
+                    text = stringResource(R.string.switcher_persistence_degraded),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+
+            HorizontalDivider()
+
+            Text(
+                text = stringResource(R.string.switcher_preset_section),
+                style = MaterialTheme.typography.labelLarge,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                listOf(
+                    SlideVisualPreset.MATERIAL_YOU_TONAL to R.string.switcher_preset_tonal,
+                    SlideVisualPreset.FROSTED_GLASS to R.string.switcher_preset_frosted,
+                    SlideVisualPreset.PURE_ICON to R.string.switcher_preset_pure,
+                ).forEach { (preset, labelRes) ->
+                    SelectableOptionButton(
+                        label = stringResource(labelRes),
+                        selected = config.slidePreset == preset,
+                        modifier = Modifier.weight(1f),
+                        onClick = { onUpdateConfig { it.copy(slidePreset = preset) } },
+                    )
+                }
+            }
+
+            HorizontalDivider()
+
+            Text(
+                text = stringResource(R.string.switcher_swipe_down_section),
+                style = MaterialTheme.typography.labelLarge,
+            )
+            VerticalActionSelectorGrid(
+                selected = config.swipeDownAction,
+                onSelect = { action -> onUpdateConfig { it.copy(swipeDownAction = action) } },
+            )
+
+            Text(
+                text = stringResource(R.string.switcher_swipe_up_section),
+                style = MaterialTheme.typography.labelLarge,
+            )
+            VerticalActionSelectorGrid(
+                selected = config.swipeUpAction,
+                onSelect = { action -> onUpdateConfig { it.copy(swipeUpAction = action) } },
+            )
+
+            Text(
+                text = stringResource(R.string.switcher_opposite_edge_fixed_note),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            HorizontalDivider()
+
+            SwitchRow(
+                label = stringResource(R.string.switcher_toggle_live_switching),
+                checked = config.liveSwitchingEnabled,
+                onCheckedChange = { checked ->
+                    onUpdateConfig { it.copy(liveSwitchingEnabled = checked) }
+                },
+            )
+            SwitchRow(
+                label = stringResource(R.string.switcher_toggle_bottom_up),
+                checked = config.bottomUpOrder,
+                onCheckedChange = { checked ->
+                    onUpdateConfig { it.copy(bottomUpOrder = checked) }
+                },
+            )
+            SwitchRow(
+                label = stringResource(R.string.switcher_toggle_quick_flip),
+                checked = config.quickFlipEnabled,
+                onCheckedChange = { checked ->
+                    onUpdateConfig { it.copy(quickFlipEnabled = checked) }
+                },
+            )
+
+            HorizontalDivider()
+
+            Text(
+                text = stringResource(
+                    R.string.switcher_telemetry_counters,
+                    telemetry.quickFlipCommits,
+                    telemetry.slideCommits,
+                    telemetry.slidebarCommits,
+                    telemetry.closeAttempts,
+                    telemetry.liveSwitchesExecuted,
+                    telemetry.liveRollbacksExecuted,
+                    telemetry.delegatedBackCommits,
+                    telemetry.delegatedBackCancels,
+                ),
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Text(
+                text = stringResource(
+                    R.string.switcher_telemetry_last_action,
+                    telemetry.lastActionSummary ?: noneLabel,
+                ),
+                style = MaterialTheme.typography.bodySmall,
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onResetConfig,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.switcher_reset_config),
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+                OutlinedButton(
+                    onClick = onResetTelemetry,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.switcher_reset_telemetry),
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VerticalActionSelectorGrid(
+    selected: SlideVerticalAction,
+    onSelect: (SlideVerticalAction) -> Unit,
+) {
+    val firstRow = listOf(
+        SlideVerticalAction.NONE to R.string.switcher_action_none,
+        SlideVerticalAction.HOME to R.string.switcher_action_home,
+        SlideVerticalAction.BACK to R.string.switcher_action_back,
+    )
+    val secondRow = listOf(
+        SlideVerticalAction.RECENTS to R.string.switcher_action_recents,
+        SlideVerticalAction.OPEN_SLIDEBAR to R.string.switcher_action_slidebar,
+        SlideVerticalAction.LOCK_SCREEN to R.string.switcher_action_lock,
+    )
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        listOf(firstRow, secondRow).forEach { rowItems ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                rowItems.forEach { (action, labelRes) ->
+                    SelectableOptionButton(
+                        label = stringResource(labelRes),
+                        selected = selected == action,
+                        modifier = Modifier.weight(1f),
+                        onClick = { onSelect(action) },
+                    )
+                }
+            }
+        }
     }
 }

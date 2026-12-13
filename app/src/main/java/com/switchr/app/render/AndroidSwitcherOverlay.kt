@@ -1,0 +1,1858 @@
+package com.switchr.app.render
+
+import android.accessibilityservice.AccessibilityService
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.res.Configuration
+import android.content.res.Resources
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.RenderEffect
+import android.graphics.RenderNode
+import android.graphics.Shader
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.text.TextPaint
+import android.text.TextUtils
+import android.view.Choreographer
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.EdgeEffect
+import android.widget.OverScroller
+import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
+import androidx.datastore.preferences.core.MutablePreferences
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.stringPreferencesKey
+import com.switchr.app.iconpack.IconPackRepository
+import com.switchr.app.model.EdgeSide
+import com.switchr.app.model.SwitcherItemModel
+import com.switchr.app.model.SwitcherMode
+import com.switchr.app.model.SwitcherRenderState
+import com.switchr.app.service.SwitchrAccessibilityService
+import java.io.File
+import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+
+/**
+ * Android OverScroller implementation of [ScrollerPhysicsPort].
+ */
+internal class AndroidOverScrollerAdapter(
+    context: Context,
+) : ScrollerPhysicsPort {
+    private val scroller = OverScroller(context)
+
+    override val isFinished: Boolean
+        get() = scroller.isFinished
+
+    override val currentY: Int
+        get() = scroller.currY
+
+    override fun forceFinished(finished: Boolean) {
+        scroller.forceFinished(finished)
+    }
+
+    override fun startFling(startY: Int, velocityY: Int, minY: Int, maxY: Int) {
+        scroller.fling(0, startY, 0, velocityY, 0, 0, minY, maxOf(minY, maxY))
+    }
+
+    override fun computeScrollOffset(): Boolean = scroller.computeScrollOffset()
+
+    override fun currentVelocity(): Float = scroller.currVelocity
+}
+
+/**
+ * Zero-allocation 120 Hz [FrameClockDriver] backed by [Choreographer].
+ */
+internal class ChoreographerFrameClockDriver : FrameClockDriver {
+    private val choreographer: Choreographer by lazy { Choreographer.getInstance() }
+    private var activeCallback: FrameTickCallback? = null
+
+    private val frameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            val cb = activeCallback ?: return
+            cb.onFrame(frameTimeNanos)
+            if (activeCallback === cb) {
+                choreographer.postFrameCallback(this)
+            }
+        }
+    }
+
+    override val isRunning: Boolean
+        get() = activeCallback != null
+
+    override fun start(callback: FrameTickCallback) {
+        val wasRunning = activeCallback != null
+        activeCallback = callback
+        if (!wasRunning) {
+            choreographer.removeFrameCallback(frameCallback)
+            choreographer.postFrameCallback(frameCallback)
+        }
+    }
+
+    override fun stop() {
+        activeCallback = null
+        choreographer.removeFrameCallback(frameCallback)
+    }
+}
+
+/**
+ * Zero-allocation [GestureTimerScheduler] using pre-allocated Runnables on a main-looper Handler.
+ */
+internal class HandlerGestureTimerScheduler(
+    looper: Looper,
+    private val onTimerTick: (TimerToken, Long) -> Unit,
+) : GestureTimerScheduler {
+    private val handler = Handler(looper)
+    private val tokenRunnables: Array<Runnable> = Array(TimerToken.entries.size) { idx ->
+        val token = TimerToken.entries[idx]
+        Runnable {
+            onTimerTick(token, SystemClock.uptimeMillis())
+        }
+    }
+
+    override fun scheduleAt(token: TimerToken, uptimeMs: Long) {
+        val runnable = tokenRunnables[token.ordinal]
+        handler.removeCallbacks(runnable)
+        handler.postAtTime(runnable, uptimeMs)
+    }
+
+    override fun cancel(token: TimerToken) {
+        handler.removeCallbacks(tokenRunnables[token.ordinal])
+    }
+
+    override fun cancelAll() {
+        for (i in 0 until tokenRunnables.size) {
+            handler.removeCallbacks(tokenRunnables[i])
+        }
+    }
+}
+
+/**
+ * Pixel 9 LRA haptic performer pre-building [VibrationEffect.Composition] instances once
+ * for zero-allocation haptic feedback during 120 Hz edge gestures.
+ */
+internal class AndroidLraHapticsPerformer(
+    context: Context,
+) : HapticCuePerformer {
+    private val vibrator: Vibrator? = runCatching {
+        context.getSystemService(VibratorManager::class.java)?.defaultVibrator
+    }.getOrNull()
+
+    private val effectsByCue: Array<VibrationEffect?> = Array(SwitcherHapticCue.entries.size) { idx ->
+        buildEffectForCue(SwitcherHapticCue.entries[idx])
+    }
+
+    @SuppressLint("MissingPermission")
+    override fun performHaptic(cue: SwitcherHapticCue) {
+        val vib = vibrator ?: return
+        val effect = effectsByCue[cue.ordinal] ?: return
+        runCatching {
+            if (vib.hasVibrator()) {
+                vib.vibrate(effect)
+            }
+        }
+    }
+
+    private fun buildEffectForCue(cue: SwitcherHapticCue): VibrationEffect? {
+        val vib = vibrator ?: return null
+        val (primitiveId, scale, fallbackPredefined) = when (cue) {
+            SwitcherHapticCue.QUICK_FLIP_TICK ->
+                Triple(VibrationEffect.Composition.PRIMITIVE_TICK, 0.85f, VibrationEffect.EFFECT_TICK)
+            SwitcherHapticCue.SLIDE_ACTIVATE_TICK ->
+                Triple(VibrationEffect.Composition.PRIMITIVE_TICK, 0.75f, VibrationEffect.EFFECT_TICK)
+            SwitcherHapticCue.DIRECTIONAL_ARM_TICK ->
+                Triple(VibrationEffect.Composition.PRIMITIVE_TICK, 0.80f, VibrationEffect.EFFECT_TICK)
+            SwitcherHapticCue.DELEGATED_BACK_TICK ->
+                Triple(VibrationEffect.Composition.PRIMITIVE_TICK, 0.90f, VibrationEffect.EFFECT_TICK)
+            SwitcherHapticCue.SHUFFLE_LOW_TICK ->
+                Triple(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.65f, VibrationEffect.EFFECT_TICK)
+            SwitcherHapticCue.SLIDEBAR_ITEM_TICK ->
+                Triple(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.60f, VibrationEffect.EFFECT_TICK)
+            SwitcherHapticCue.DWELL_SLIDEBAR_CLICK ->
+                Triple(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.85f, VibrationEffect.EFFECT_CLICK)
+            SwitcherHapticCue.COMMIT_CLICK ->
+                Triple(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.85f, VibrationEffect.EFFECT_CLICK)
+            SwitcherHapticCue.CLOSE_THRESHOLD_THUD ->
+                Triple(VibrationEffect.Composition.PRIMITIVE_THUD, 0.95f, VibrationEffect.EFFECT_HEAVY_CLICK)
+        }
+
+        val supported = runCatching { vib.areAllPrimitivesSupported(primitiveId) }.getOrDefault(false)
+        if (supported) {
+            return runCatching {
+                VibrationEffect.startComposition()
+                    .addPrimitive(primitiveId, scale)
+                    .compose()
+            }.getOrNull()
+        }
+
+        if (primitiveId == VibrationEffect.Composition.PRIMITIVE_LOW_TICK) {
+            val tickSupported = runCatching {
+                vib.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_TICK)
+            }.getOrDefault(false)
+            if (tickSupported) {
+                return runCatching {
+                    VibrationEffect.startComposition()
+                        .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, scale)
+                        .compose()
+                }.getOrNull()
+            }
+        }
+
+        return runCatching { VibrationEffect.createPredefined(fallbackPredefined) }.getOrNull()
+    }
+}
+
+object SwitcherPreferencesCodec {
+    val KEY_SLIDE_PRESET: Preferences.Key<String> = stringPreferencesKey("slide_preset_v1")
+    val KEY_SWIPE_DOWN_ACTION: Preferences.Key<String> = stringPreferencesKey("swipe_down_action_v1")
+    val KEY_SWIPE_UP_ACTION: Preferences.Key<String> = stringPreferencesKey("swipe_up_action_v1")
+    val KEY_LIVE_SWITCHING: Preferences.Key<Boolean> = booleanPreferencesKey("live_switching_enabled_v1")
+    val KEY_BOTTOM_UP_ORDER: Preferences.Key<Boolean> = booleanPreferencesKey("bottom_up_order_v1")
+    val KEY_QUICK_FLIP: Preferences.Key<Boolean> = booleanPreferencesKey("quick_flip_enabled_v1")
+
+    fun decodeConfig(prefs: Preferences): SwitcherConfig {
+        val presetToken = prefs[KEY_SLIDE_PRESET]?.trim().orEmpty()
+        val preset = SlideVisualPreset.entries.firstOrNull { it.name == presetToken }
+            ?: SlideVisualPreset.MATERIAL_YOU_TONAL
+
+        val downToken = prefs[KEY_SWIPE_DOWN_ACTION]?.trim().orEmpty()
+        val downAction = SlideVerticalAction.entries.firstOrNull { it.name == downToken }
+            ?: SlideVerticalAction.HOME
+
+        val upToken = prefs[KEY_SWIPE_UP_ACTION]?.trim().orEmpty()
+        val upAction = SlideVerticalAction.entries.firstOrNull { it.name == upToken }
+            ?: SlideVerticalAction.NONE
+
+        return SwitcherConfig(
+            slidePreset = preset,
+            swipeDownAction = downAction,
+            swipeUpAction = upAction,
+            liveSwitchingEnabled = prefs[KEY_LIVE_SWITCHING] ?: false,
+            bottomUpOrder = prefs[KEY_BOTTOM_UP_ORDER] ?: false,
+            quickFlipEnabled = prefs[KEY_QUICK_FLIP] ?: true,
+        )
+    }
+
+    fun writeConfig(prefs: MutablePreferences, config: SwitcherConfig) {
+        prefs[KEY_SLIDE_PRESET] = config.slidePreset.name
+        prefs[KEY_SWIPE_DOWN_ACTION] = config.swipeDownAction.name
+        prefs[KEY_SWIPE_UP_ACTION] = config.swipeUpAction.name
+        prefs[KEY_LIVE_SWITCHING] = config.liveSwitchingEnabled
+        prefs[KEY_BOTTOM_UP_ORDER] = config.bottomUpOrder
+        prefs[KEY_QUICK_FLIP] = config.quickFlipEnabled
+    }
+}
+
+class DataStoreSwitcherConfigPersistence(
+    private val dataStore: DataStore<Preferences>,
+) : SwitcherConfigPersistenceStore {
+    override suspend fun readConfig(): SwitcherConfig {
+        val prefs = dataStore.data.first()
+        return SwitcherPreferencesCodec.decodeConfig(prefs)
+    }
+
+    override suspend fun writeConfig(config: SwitcherConfig) {
+        dataStore.edit { prefs ->
+            SwitcherPreferencesCodec.writeConfig(prefs, config)
+        }
+    }
+}
+
+fun createFileBackedSwitcherConfigDataStore(
+    file: File,
+    scope: CoroutineScope,
+): DataStore<Preferences> = PreferenceDataStoreFactory.create(
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+    scope = scope,
+    produceFile = {
+        file.parentFile?.mkdirs()
+        file
+    },
+)
+
+/**
+ * Process-wide singleton providing the single SwitcherConfig DataStore and [SwitcherConfigRepository].
+ * Publishes unidirectionally to [SwitchrAccessibilityService.switcherRuntimeHub] without retaining
+ * Context or View references in the service companion.
+ */
+object SwitchrSwitcherConfigStoreProvider {
+    private const val TAG = "SwitchrSwitcherStore"
+    private const val DATASTORE_DIR = "datastore"
+    private const val DATASTORE_FILE_NAME = "switchr_switcher_config.preferences_pb"
+
+    private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    private var sharedDataStore: DataStore<Preferences>? = null
+
+    @Volatile
+    private var sharedRepository: SwitcherConfigRepository? = null
+
+    fun getOrCreateRepository(context: Context): SwitcherConfigRepository {
+        sharedRepository?.let { return it }
+        return synchronized(this) {
+            sharedRepository?.let { return it }
+            val appContext = context.applicationContext ?: context
+            val file = File(File(appContext.filesDir, DATASTORE_DIR), DATASTORE_FILE_NAME)
+            val dataStore = sharedDataStore ?: createFileBackedSwitcherConfigDataStore(
+                file = file,
+                scope = repoScope,
+            ).also { sharedDataStore = it }
+
+            val repository = SwitcherConfigRepository(
+                persistence = DataStoreSwitcherConfigPersistence(dataStore),
+                ioDispatcher = Dispatchers.IO,
+                onConfigPublished = { cfg ->
+                    SwitchrAccessibilityService.switcherRuntimeHub.publishConfig(cfg)
+                },
+                onPersistenceHealthChanged = { hydrated, degraded ->
+                    SwitchrAccessibilityService.switcherRuntimeHub.publishPersistenceHealth(
+                        isHydrated = hydrated,
+                        isPersistenceDegraded = degraded,
+                    )
+                },
+                onErrorLogger = { message, error ->
+                    android.util.Log.e(TAG, message, error)
+                },
+            )
+            sharedRepository = repository
+            repository
+        }
+    }
+}
+
+/**
+ * Native 120 Hz View/Canvas overlay rendering Slide (3 presets), Slidebar (1D/inercia/stretch/auto-scroll),
+ * 1A Quick Flip flash, 2B morphing, 2C close progress + unsupported hint, and Delegated Back elastic arrow.
+ * Zero Jetpack Compose, zero UI-thread I/O, and zero allocations in onDraw() or onTouchEvent().
+ */
+@SuppressLint("ViewConstructor", "ClickableViewAccessibility")
+internal class SwitcherOverlayView(
+    context: Context,
+    private val iconPackRepoProvider: () -> IconPackRepository<Bitmap>?,
+    private val coroutineScope: CoroutineScope,
+    private val onVisualEffectsIdle: () -> Unit,
+) : View(context) {
+
+    private val density: Float
+        get() = resources.displayMetrics.density.let { if (it.isFinite() && it > 0f) it else 1f }
+
+    private var renderState: SwitcherRenderState = SwitcherRenderState()
+    private var viewportState: SlidebarViewportSnapshot = SlidebarViewportSnapshot()
+    private var visualConfig: SwitcherConfig = SwitcherConfig()
+    private var delegatedBackState: DelegatedBackVisualState = DelegatedBackVisualState()
+    private var overlayTouchListener: OverlayTouchListener? = null
+    private var lastIconPackGeneration: Long = -1L
+
+    // Pre-allocated item render buffers (0 allocations in onDraw)
+    private val primaryBitmaps = arrayOfNulls<Bitmap>(MAX_RENDER_ITEMS)
+    private val secondaryBitmaps = arrayOfNulls<Bitmap>(MAX_RENDER_ITEMS)
+    private val ellipsizedLabels = Array(MAX_RENDER_ITEMS) { "" }
+    private val monogramChars = CharArray(MAX_RENDER_ITEMS)
+    private val itemAccentColors = IntArray(MAX_RENDER_ITEMS) { DEFAULT_ACCENT_COLOR }
+    private val itemZoomSprings = Array(MAX_RENDER_ITEMS) {
+        SpringValue1D(
+            initialValue = 1f,
+            stiffness = SpringValue1D.STIFFNESS_MAGNIFY,
+            dampingRatio = SpringValue1D.DAMPING_CRITICAL,
+        )
+    }
+    private val requestedPrewarmPackages = HashSet<String>(MAX_RENDER_ITEMS)
+
+    // Pre-allocated geometry & paths
+    private val cardRectF = RectF()
+    private val slideRectF = RectF()
+    private val slidebarRectF = RectF()
+    private val pillRectF = RectF()
+    private val iconDstRectF = RectF()
+    private val clipRectF = RectF()
+    private val bitmapSrcRect = Rect()
+    private val badgeRectF = RectF()
+    private val dstInXfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+    private var cachedSlidebarMetrics: SlidebarLayoutMetrics = SlidebarLayoutMetrics()
+    private val backWavePath = Path()
+    private val chevronPath = Path()
+    private val closeGlyphPath = Path()
+    private val homeGlyphPath = Path()
+    private val cardClipPath = Path()
+
+    // Pre-allocated paints
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val dividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        isFakeBoldText = true
+    }
+    private val pillTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.LEFT
+        isFakeBoldText = true
+    }
+    private val monogramPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        isFakeBoldText = true
+    }
+    private val badgeTextPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        isFakeBoldText = true
+        color = Color.WHITE
+    }
+    private val fadeMaskPaint = Paint()
+
+    // Cached shaders & GPU Frosted RenderNode (never rebuilt inside onDraw)
+    private val frostedHaloNode = RenderNode("SlideFrostedHalo")
+    private var frostedHaloRecordedPkg: String? = null
+    private var frostedHaloRecordedBitmap: Bitmap? = null
+    private var frostedHaloRecordedAccent: Int = 0
+    private var frostedHaloSizePx: Int = 0
+    private var frostedBlurRadiusPx: Float = 0f
+
+    private var cachedGlassSpecularShader: LinearGradient? = null
+    private var cachedGlassSpecularAccent: Int = 0
+    private var cachedGlassSpecularWidth: Float = 0f
+    private var cachedGlassSpecularHeight: Float = 0f
+    private var cachedTopFadeShader: LinearGradient? = null
+    private var cachedBottomFadeShader: LinearGradient? = null
+    private var lastFadeViewportTop: Float = -1f
+    private var lastFadeViewportBottom: Float = -1f
+    private var lastFadeRampPx: Float = -1f
+
+    // Android 12+ stretch overscroll EdgeEffects
+    private val topEdgeEffect = EdgeEffect(context)
+    private val bottomEdgeEffect = EdgeEffect(context)
+    private var lastTopOverscrollPull: Float = 0f
+    private var lastBottomOverscrollPull: Float = 0f
+
+    // Transient 120 Hz effect timers (1A quick flip flash, 2C unsupported toast)
+    private var quickFlipFlashStartMs: Long = 0L
+    private var quickFlipFlashEdge: EdgeSide = EdgeSide.LEFT
+    private var quickFlipFlashAnchorY: Float = 0f
+    private var quickFlipFlashAccent: Int = DEFAULT_ACCENT_COLOR
+    private var closeUnsupportedStartMs: Long = 0L
+    private var closeUnsupportedLabel: String = ""
+
+    // Cached Material You palette resolved outside onDraw
+    private var isDarkMode: Boolean = false
+    private var sysSurfaceColor: Int = 0xFFF3F6FC.toInt()
+    private var sysSurfaceContainerHigh: Int = 0xFFE8EDF5.toInt()
+    private var sysOnSurface: Int = 0xFF1A1C1E.toInt()
+    private var sysOnSurfaceVariant: Int = 0xFF44474E.toInt()
+    private var sysPrimary: Int = 0xFF0061A4.toInt()
+    private var sysPrimaryContainer: Int = 0xFFD1E4FF.toInt()
+    private var sysOnPrimaryContainer: Int = 0xFF001D36.toInt()
+    private var sysErrorContainer: Int = 0xFFFFDAD6.toInt()
+    private var sysOnErrorContainer: Int = 0xFF410002.toInt()
+    private var sysOutlineVariant: Int = 0xFFC4C6D0.toInt()
+
+    // Dedicated lightweight Choreographer driver for local view animations (zoom, quick flip, toast)
+    private val choreographer: Choreographer by lazy { Choreographer.getInstance() }
+    private var localAnimRunning: Boolean = false
+    private var lastLocalFrameNanos: Long = 0L
+    private val localFrameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!localAnimRunning) return
+            val dtNanos = if (lastLocalFrameNanos <= 0L) 8_333_333L else (frameTimeNanos - lastLocalFrameNanos).coerceAtLeast(0L)
+            lastLocalFrameNanos = frameTimeNanos
+
+            var anyActive = false
+            val count = minOf(renderState.items.size, MAX_RENDER_ITEMS)
+            for (i in 0 until count) {
+                if (itemZoomSprings[i].advanceByNanos(dtNanos)) {
+                    anyActive = true
+                }
+            }
+            val nowMs = SystemClock.uptimeMillis()
+            if (quickFlipFlashStartMs > 0L) {
+                if (nowMs - quickFlipFlashStartMs < QUICK_FLIP_FLASH_DURATION_MS) {
+                    anyActive = true
+                } else {
+                    quickFlipFlashStartMs = 0L
+                }
+            }
+            if (closeUnsupportedStartMs > 0L) {
+                if (nowMs - closeUnsupportedStartMs < CLOSE_UNSUPPORTED_DURATION_MS) {
+                    anyActive = true
+                } else {
+                    closeUnsupportedStartMs = 0L
+                }
+            }
+
+            invalidate()
+            if (anyActive) {
+                choreographer.postFrameCallback(this)
+            } else {
+                localAnimRunning = false
+                lastLocalFrameNanos = 0L
+                if (!hasActiveVisuals()) {
+                    onVisualEffectsIdle()
+                }
+            }
+        }
+    }
+
+    init {
+        isFocusable = false
+        isFocusableInTouchMode = false
+        refreshThemePalette()
+    }
+
+    fun hasActiveVisuals(): Boolean {
+        val nowMs = SystemClock.uptimeMillis()
+        val flashActive = quickFlipFlashStartMs > 0L && (nowMs - quickFlipFlashStartMs) < QUICK_FLIP_FLASH_DURATION_MS
+        val toastActive = closeUnsupportedStartMs > 0L && (nowMs - closeUnsupportedStartMs) < CLOSE_UNSUPPORTED_DURATION_MS
+        return renderState.mode != SwitcherMode.HIDDEN ||
+            delegatedBackState.isActive ||
+            delegatedBackState.progress > 0.005f ||
+            flashActive ||
+            toastActive
+    }
+
+    fun setOverlayTouchListener(listener: OverlayTouchListener?) {
+        overlayTouchListener = listener
+    }
+
+    fun applyVisualConfig(config: SwitcherConfig) {
+        if (visualConfig != config) {
+            visualConfig = config
+            invalidate()
+        }
+    }
+
+    fun refreshThemePalette() {
+        val nightMask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        val sysNight = runCatching {
+            Resources.getSystem().configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        }.getOrDefault(Configuration.UI_MODE_NIGHT_NO)
+        isDarkMode = nightMask == Configuration.UI_MODE_NIGHT_YES ||
+            (nightMask == Configuration.UI_MODE_NIGHT_UNDEFINED && sysNight == Configuration.UI_MODE_NIGHT_YES)
+
+        if (isDarkMode) {
+            sysSurfaceColor = resolveSysColor(android.R.color.system_neutral1_900, 0xFF1A1C1E.toInt())
+            sysSurfaceContainerHigh = resolveSysColor(android.R.color.system_neutral1_800, 0xFF282A2F.toInt())
+            sysOnSurface = resolveSysColor(android.R.color.system_neutral1_100, 0xFFE2E2E6.toInt())
+            sysOnSurfaceVariant = resolveSysColor(android.R.color.system_neutral2_200, 0xFFC4C6D0.toInt())
+            sysPrimary = resolveSysColor(android.R.color.system_accent1_200, 0xFF9ECAFF.toInt())
+            sysPrimaryContainer = resolveSysColor(android.R.color.system_accent1_700, 0xFF00497D.toInt())
+            sysOnPrimaryContainer = resolveSysColor(android.R.color.system_accent1_100, 0xFFD1E4FF.toInt())
+            sysErrorContainer = 0xFF93000A.toInt()
+            sysOnErrorContainer = 0xFFFFDAD6.toInt()
+            sysOutlineVariant = resolveSysColor(android.R.color.system_neutral2_700, 0xFF44474E.toInt())
+        } else {
+            sysSurfaceColor = resolveSysColor(android.R.color.system_neutral1_50, 0xFFF8F9FF.toInt())
+            sysSurfaceContainerHigh = resolveSysColor(android.R.color.system_neutral1_100, 0xFFE9EEF6.toInt())
+            sysOnSurface = resolveSysColor(android.R.color.system_neutral1_900, 0xFF1A1C1E.toInt())
+            sysOnSurfaceVariant = resolveSysColor(android.R.color.system_neutral2_700, 0xFF44474E.toInt())
+            sysPrimary = resolveSysColor(android.R.color.system_accent1_600, 0xFF0061A4.toInt())
+            sysPrimaryContainer = resolveSysColor(android.R.color.system_accent1_100, 0xFFD1E4FF.toInt())
+            sysOnPrimaryContainer = resolveSysColor(android.R.color.system_accent1_900, 0xFF001D36.toInt())
+            sysErrorContainer = 0xFFFFDAD6.toInt()
+            sysOnErrorContainer = 0xFF410002.toInt()
+            sysOutlineVariant = resolveSysColor(android.R.color.system_neutral2_200, 0xFFC4C6D0.toInt())
+        }
+        invalidate()
+    }
+
+    fun render(state: SwitcherRenderState) {
+        val prevItems = renderState.items
+        val prevMode = renderState.mode
+        val prevSelected = renderState.selectedIndex
+        renderState = state
+
+        val count = minOf(state.items.size, MAX_RENDER_ITEMS)
+        val itemsChanged = prevItems !== state.items && prevItems != state.items
+        if (itemsChanged || prevMode == SwitcherMode.HIDDEN && state.mode != SwitcherMode.HIDDEN) {
+            syncEllipsizedLabelsAndBitmaps(state.items, count)
+        } else {
+            refreshMemoryIcons(state.items, count)
+        }
+
+        if (state.mode == SwitcherMode.SLIDEBAR || state.mode == SwitcherMode.MORPHING_TO_SLIDEBAR) {
+            recomputeCachedSlidebarMetrics(state)
+            var zoomAnimStarted = false
+            val homeSel = viewportState.isHomeAnchorSelected
+            for (i in 0 until count) {
+                val targetZoom = if (!homeSel && i == state.selectedIndex) {
+                    SlidebarGeometryMath.ACTIVE_ICON_ZOOM
+                } else {
+                    1f
+                }
+                if (prevMode == SwitcherMode.HIDDEN) {
+                    itemZoomSprings[i].snapTo(targetZoom)
+                } else {
+                    itemZoomSprings[i].animateTo(targetZoom)
+                    if (itemZoomSprings[i].isActive) {
+                        zoomAnimStarted = true
+                    }
+                }
+            }
+            if (zoomAnimStarted) {
+                startLocalAnimations()
+            }
+        } else if (prevSelected != state.selectedIndex) {
+            syncFrostedHaloNodeIfNeeded()
+        }
+
+        syncFrostedHaloNodeIfNeeded()
+        invalidate()
+    }
+
+    fun setSlidebarViewportState(viewport: SlidebarViewportSnapshot) {
+        viewportState = viewport
+        val d = density
+        val fadeRampPx = (SlidebarGeometryMath.FADE_RAMP_DP * d).coerceAtLeast(1f)
+        val capW = (viewport.capsuleRightPx - viewport.capsuleLeftPx).roundToInt().coerceAtLeast(1)
+        val vpTop = viewport.capsuleTopPx + SlidebarGeometryMath.CAPSULE_PADDING_VERTICAL_DP * d
+        val vpBottom = (viewport.capsuleBottomPx - SlidebarGeometryMath.HOME_FOOTER_HEIGHT_DP * d -
+            SlidebarGeometryMath.CAPSULE_PADDING_VERTICAL_DP * d).coerceAtLeast(vpTop)
+        val vpH = (vpBottom - vpTop).roundToInt().coerceAtLeast(1)
+
+        if (abs(vpTop - lastFadeViewportTop) > 0.5f ||
+            abs(vpBottom - lastFadeViewportBottom) > 0.5f ||
+            abs(fadeRampPx - lastFadeRampPx) > 0.5f
+        ) {
+            lastFadeViewportTop = vpTop
+            lastFadeViewportBottom = vpBottom
+            lastFadeRampPx = fadeRampPx
+            cachedTopFadeShader = LinearGradient(
+                0f,
+                vpTop,
+                0f,
+                vpTop + fadeRampPx,
+                0x00000000,
+                0xFF000000.toInt(),
+                Shader.TileMode.CLAMP,
+            )
+            cachedBottomFadeShader = LinearGradient(
+                0f,
+                (vpBottom - fadeRampPx).coerceAtLeast(vpTop),
+                0f,
+                vpBottom,
+                0xFF000000.toInt(),
+                0x00000000,
+                Shader.TileMode.CLAMP,
+            )
+            topEdgeEffect.setSize(capW, vpH)
+            bottomEdgeEffect.setSize(capW, vpH)
+        }
+
+        if (viewport.topOverscrollPull > 0f) {
+            val delta = (viewport.topOverscrollPull - lastTopOverscrollPull).coerceAtLeast(0.01f)
+            topEdgeEffect.onPullDistance(delta * 0.35f, 0.5f)
+        } else if (lastTopOverscrollPull > 0f && !topEdgeEffect.isFinished) {
+            topEdgeEffect.onRelease()
+        }
+        lastTopOverscrollPull = viewport.topOverscrollPull
+
+        if (viewport.bottomOverscrollPull > 0f) {
+            val delta = (viewport.bottomOverscrollPull - lastBottomOverscrollPull).coerceAtLeast(0.01f)
+            bottomEdgeEffect.onPullDistance(delta * 0.35f, 0.5f)
+        } else if (lastBottomOverscrollPull > 0f && !bottomEdgeEffect.isFinished) {
+            bottomEdgeEffect.onRelease()
+        }
+        lastBottomOverscrollPull = viewport.bottomOverscrollPull
+
+        if (viewport.isHomeAnchorSelected) {
+            val count = minOf(renderState.items.size, MAX_RENDER_ITEMS)
+            for (i in 0 until count) {
+                itemZoomSprings[i].animateTo(1f)
+            }
+            startLocalAnimations()
+        }
+        recomputeCachedSlidebarMetrics(renderState)
+        invalidate()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0 && h > 0 && renderState.mode != SwitcherMode.HIDDEN) {
+            recomputeCachedSlidebarMetrics(renderState)
+        }
+    }
+
+    private fun recomputeCachedSlidebarMetrics(state: SwitcherRenderState) {
+        val w = if (width > 0) width else resources.displayMetrics.widthPixels.coerceAtLeast(2)
+        val h = if (height > 0) height else resources.displayMetrics.heightPixels.coerceAtLeast(2)
+        cachedSlidebarMetrics = SlidebarGeometryMath.computeMetrics(
+            edge = state.activeEdge,
+            items = state.items,
+            anchorY = state.anchorY,
+            bottomUpOrder = state.bottomUpOrder,
+            screenBounds = com.switchr.app.trigger.ScreenRect(0, 0, w, h),
+            density = density,
+        )
+    }
+
+    fun renderDelegatedBack(state: DelegatedBackVisualState) {
+        delegatedBackState = state
+        invalidate()
+    }
+
+    fun triggerQuickFlipFeedback(edge: EdgeSide, targetItem: SwitcherItemModel) {
+        quickFlipFlashStartMs = SystemClock.uptimeMillis()
+        quickFlipFlashEdge = edge
+        quickFlipFlashAnchorY = if (height > 0) height * 0.45f else 900f
+        val cachedAccent = iconPackRepoProvider()
+            ?.peekMemoryIcon(targetItem.packageName, targetItem.activityName)
+            ?.accentColorArgb
+        quickFlipFlashAccent = targetItem.accentColorArgb ?: cachedAccent ?: sysPrimary
+        startLocalAnimations()
+        invalidate()
+    }
+
+    fun triggerCloseUnsupportedFeedback(targetItem: SwitcherItemModel) {
+        closeUnsupportedStartMs = SystemClock.uptimeMillis()
+        closeUnsupportedLabel = "${targetItem.label}: Force-close requires Shizuku (TKT-007)"
+        startLocalAnimations()
+        invalidate()
+    }
+
+    fun onIconPackGenerationChanged(generation: Long) {
+        if (generation == lastIconPackGeneration) return
+        lastIconPackGeneration = generation
+        requestedPrewarmPackages.clear()
+        val items = renderState.items
+        if (items.isNotEmpty()) {
+            refreshMemoryIcons(items, minOf(items.size, MAX_RENDER_ITEMS))
+            syncFrostedHaloNodeIfNeeded()
+            invalidate()
+        }
+    }
+
+    fun clearTransientState() {
+        renderState = SwitcherRenderState()
+        viewportState = SlidebarViewportSnapshot()
+        delegatedBackState = DelegatedBackVisualState()
+        quickFlipFlashStartMs = 0L
+        closeUnsupportedStartMs = 0L
+        localAnimRunning = false
+        choreographer.removeFrameCallback(localFrameCallback)
+        for (i in 0 until MAX_RENDER_ITEMS) {
+            primaryBitmaps[i] = null
+            secondaryBitmaps[i] = null
+            ellipsizedLabels[i] = ""
+            itemZoomSprings[i].snapTo(1f)
+        }
+        requestedPrewarmPackages.clear()
+        frostedHaloRecordedBitmap = null
+        frostedHaloRecordedPkg = null
+        invalidate()
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val listener = overlayTouchListener ?: return false
+        val action = when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> OverlayTouchListener.ACTION_DOWN
+            MotionEvent.ACTION_MOVE -> OverlayTouchListener.ACTION_MOVE
+            MotionEvent.ACTION_UP -> {
+                performClick()
+                OverlayTouchListener.ACTION_UP
+            }
+            MotionEvent.ACTION_CANCEL -> OverlayTouchListener.ACTION_CANCEL
+            else -> return false
+        }
+        return listener.onOverlayTouch(action, event.rawX, event.rawY, event.eventTime)
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        return true
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        val d = density
+
+        // 1. Delegated Back Elastic Wave + Chevron
+        val back = delegatedBackState
+        if (back.isActive || back.progress > 0.005f) {
+            drawDelegatedBackArrow(canvas, w, h, d, back)
+        }
+
+        // 2. 1A Quick Flip edge flash
+        if (quickFlipFlashStartMs > 0L) {
+            val elapsed = (SystemClock.uptimeMillis() - quickFlipFlashStartMs).coerceAtLeast(0L)
+            if (elapsed < QUICK_FLIP_FLASH_DURATION_MS) {
+                val frac = 1f - (elapsed.toFloat() / QUICK_FLIP_FLASH_DURATION_MS.toFloat())
+                drawQuickFlipFlash(canvas, w, d, frac)
+            }
+        }
+
+        // 3. Slide / Morphing / Slidebar
+        val state = renderState
+        when (state.mode) {
+            SwitcherMode.HIDDEN -> Unit
+            SwitcherMode.SLIDE -> drawSlideCard(canvas, w, h, d, state, morph = 0f)
+            SwitcherMode.MORPHING_TO_SLIDEBAR -> drawMorphingTransition(canvas, w, h, d, state)
+            SwitcherMode.SLIDEBAR -> drawSlidebarCapsule(canvas, w, h, d, state, alphaFraction = 1f)
+        }
+
+        // 4. 2C Unsupported force-close pill (non-blocking)
+        if (closeUnsupportedStartMs > 0L) {
+            val elapsed = (SystemClock.uptimeMillis() - closeUnsupportedStartMs).coerceAtLeast(0L)
+            if (elapsed < CLOSE_UNSUPPORTED_DURATION_MS) {
+                val fadeOut = if (elapsed > CLOSE_UNSUPPORTED_DURATION_MS - 300L) {
+                    ((CLOSE_UNSUPPORTED_DURATION_MS - elapsed).toFloat() / 300f).coerceIn(0f, 1f)
+                } else {
+                    1f
+                }
+                drawCloseUnsupportedBanner(canvas, w, h, d, fadeOut)
+            }
+        }
+    }
+
+    private fun drawDelegatedBackArrow(
+        canvas: Canvas,
+        screenW: Float,
+        screenH: Float,
+        d: Float,
+        back: DelegatedBackVisualState,
+    ) {
+        val p = back.progress.coerceIn(0f, 1f)
+        val cy = back.anchorY.coerceIn(72f * d, (screenH - 72f * d).coerceAtLeast(72f * d))
+        val maxPull = 38f * d * p
+        val halfHeight = (56f + 16f * p) * d
+        val isLeft = back.edge == EdgeSide.LEFT
+        val baseX = if (isLeft) 0f else screenW
+        val dir = if (isLeft) 1f else -1f
+
+        backWavePath.rewind()
+        backWavePath.moveTo(baseX, cy - halfHeight)
+        backWavePath.cubicTo(
+            baseX,
+            cy - halfHeight * 0.45f,
+            baseX + dir * maxPull,
+            cy - halfHeight * 0.30f,
+            baseX + dir * maxPull,
+            cy,
+        )
+        backWavePath.cubicTo(
+            baseX + dir * maxPull,
+            cy + halfHeight * 0.30f,
+            baseX,
+            cy + halfHeight * 0.45f,
+            baseX,
+            cy + halfHeight,
+        )
+        backWavePath.close()
+
+        fillPaint.color = if (back.isArmed) sysPrimaryContainer else sysSurfaceContainerHigh
+        fillPaint.alpha = (160 + (75 * p)).roundToInt().coerceIn(0, 240)
+        canvas.drawPath(backWavePath, fillPaint)
+        fillPaint.alpha = 255
+
+        if (p > 0.12f) {
+            val chevronSize = (6f + 4f * p) * d
+            val centerX = baseX + dir * (maxPull * 0.48f)
+            chevronPath.rewind()
+            chevronPath.moveTo(centerX + dir * chevronSize * 0.55f, cy - chevronSize)
+            chevronPath.lineTo(centerX - dir * chevronSize * 0.55f, cy)
+            chevronPath.lineTo(centerX + dir * chevronSize * 0.55f, cy + chevronSize)
+
+            glyphPaint.color = if (back.isArmed) sysOnPrimaryContainer else sysOnSurface
+            glyphPaint.strokeWidth = 2.4f * d
+            glyphPaint.alpha = (p * 255f).roundToInt().coerceIn(0, 255)
+            canvas.drawPath(chevronPath, glyphPaint)
+            glyphPaint.alpha = 255
+        }
+    }
+
+    private fun drawQuickFlipFlash(
+        canvas: Canvas,
+        screenW: Float,
+        d: Float,
+        frac: Float,
+    ) {
+        val radius = 54f * d * (1.25f - 0.25f * frac)
+        val cx = if (quickFlipFlashEdge == EdgeSide.LEFT) 0f else screenW
+        val cy = quickFlipFlashAnchorY
+        fillPaint.color = quickFlipFlashAccent
+        fillPaint.alpha = (frac * frac * 170f).roundToInt().coerceIn(0, 255)
+        canvas.drawCircle(cx, cy, radius, fillPaint)
+        fillPaint.alpha = 255
+    }
+
+    private fun computeSlideCardBounds(
+        screenW: Float,
+        screenH: Float,
+        d: Float,
+        state: SwitcherRenderState,
+        outRect: RectF,
+    ) {
+        val cardW = 148f * d
+        val cardH = 160f * d
+        val edgeOffset = 68f * d
+        val left = if (state.activeEdge == EdgeSide.LEFT) {
+            edgeOffset.coerceAtMost((screenW - cardW) * 0.5f)
+        } else {
+            (screenW - edgeOffset - cardW).coerceAtLeast((screenW - cardW) * 0.5f)
+        }
+        val safeTop = 48f * d
+        val safeBottom = (screenH - cardH - 48f * d).coerceAtLeast(safeTop)
+        val top = (state.anchorY - cardH * 0.5f).coerceIn(safeTop, safeBottom)
+        outRect.set(left, top, left + cardW, top + cardH)
+    }
+
+    private fun drawMorphingTransition(
+        canvas: Canvas,
+        screenW: Float,
+        screenH: Float,
+        d: Float,
+        state: SwitcherRenderState,
+    ) {
+        val m = state.morphProgress.coerceIn(0f, 1f)
+        if (m < 0.5f) {
+            drawSlideCard(canvas, screenW, screenH, d, state, morph = m)
+        } else {
+            drawSlidebarCapsule(canvas, screenW, screenH, d, state, alphaFraction = ((m - 0.35f) / 0.65f).coerceIn(0f, 1f))
+        }
+    }
+
+    private fun drawSlideCard(
+        canvas: Canvas,
+        screenW: Float,
+        screenH: Float,
+        d: Float,
+        state: SwitcherRenderState,
+        morph: Float,
+    ) {
+        computeSlideCardBounds(screenW, screenH, d, state, slideRectF)
+        val vp = viewportState
+        if (morph > 0.001f && vp.capsuleRightPx > vp.capsuleLeftPx) {
+            slidebarRectF.set(vp.capsuleLeftPx, vp.capsuleTopPx, vp.capsuleRightPx, vp.capsuleBottomPx)
+            cardRectF.set(
+                lerp(slideRectF.left, slidebarRectF.left, morph),
+                lerp(slideRectF.top, slidebarRectF.top, morph),
+                lerp(slideRectF.right, slidebarRectF.right, morph),
+                lerp(slideRectF.bottom, slidebarRectF.bottom, morph),
+            )
+        } else {
+            cardRectF.set(slideRectF)
+        }
+
+        val closeP = state.closeGestureProgress.coerceIn(0f, 1f)
+        val idx = state.selectedIndex
+        val item = state.items.getOrNull(idx)
+        val accent = if (idx in 0 until MAX_RENDER_ITEMS && item != null) itemAccentColors[idx] else sysPrimary
+        val cardRadius = 28f * d
+        val preset = visualConfig.slidePreset
+
+        // Card background & border by preset (Pure Icon uses box only during close or morph)
+        if (preset != SlideVisualPreset.PURE_ICON || closeP > 0.05f || morph > 0.05f) {
+            val baseBg = when (preset) {
+                SlideVisualPreset.MATERIAL_YOU_TONAL -> sysSurfaceContainerHigh
+                SlideVisualPreset.FROSTED_GLASS -> {
+                    val alpha = if (isDarkMode) 0xB8 else 0xC4
+                    (sysSurfaceColor and 0x00FFFFFF) or (alpha shl 24)
+                }
+                SlideVisualPreset.PURE_ICON -> sysSurfaceContainerHigh
+            }
+            val blendedBg = blendArgb(baseBg, sysErrorContainer, closeP)
+            fillPaint.color = blendedBg
+            if (preset == SlideVisualPreset.PURE_ICON) {
+                fillPaint.alpha = (maxOf(closeP, morph) * 235f).roundToInt().coerceIn(0, 255)
+            }
+            canvas.drawRoundRect(cardRectF, cardRadius, cardRadius, fillPaint)
+            fillPaint.alpha = 255
+
+            if (preset == SlideVisualPreset.FROSTED_GLASS) {
+                cardClipPath.rewind()
+                cardClipPath.addRoundRect(cardRectF, cardRadius, cardRadius, Path.Direction.CW)
+                val clipSave = canvas.save()
+                canvas.clipPath(cardClipPath)
+                if (canvas.isHardwareAccelerated && frostedHaloSizePx > 0) {
+                    val hx = cardRectF.centerX() - frostedHaloSizePx * 0.5f
+                    val hy = cardRectF.centerY() - frostedHaloSizePx * 0.5f
+                    val haloSave = canvas.save()
+                    canvas.translate(hx, hy)
+                    canvas.drawRenderNode(frostedHaloNode)
+                    canvas.restoreToCount(haloSave)
+                } else {
+                    fillPaint.color = accent
+                    fillPaint.alpha = 46
+                    canvas.drawCircle(cardRectF.centerX(), cardRectF.centerY() - 8f * d, 42f * d, fillPaint)
+                    fillPaint.alpha = 255
+                }
+                canvas.restoreToCount(clipSave)
+
+                ensureGlassSpecularShader(cardRectF.width(), cardRectF.height(), accent)
+                strokePaint.shader = cachedGlassSpecularShader
+                strokePaint.strokeWidth = 1.5f * d
+                canvas.drawRoundRect(cardRectF, cardRadius, cardRadius, strokePaint)
+                strokePaint.shader = null
+            } else if (preset == SlideVisualPreset.MATERIAL_YOU_TONAL) {
+                strokePaint.color = blendArgb(accent, sysOnErrorContainer, closeP)
+                strokePaint.alpha = 110
+                strokePaint.strokeWidth = 1.25f * d
+                canvas.drawRoundRect(cardRectF, cardRadius, cardRadius, strokePaint)
+                strokePaint.alpha = 255
+            }
+        } else {
+            // Pure Icon soft radial glow behind floating icon
+            fillPaint.color = accent
+            fillPaint.alpha = 48
+            canvas.drawCircle(cardRectF.centerX(), cardRectF.centerY() - 10f * d, 42f * d, fillPaint)
+            fillPaint.alpha = 255
+        }
+
+        val contentAlpha = (1f - morph * 0.85f).coerceIn(0f, 1f)
+        if (contentAlpha <= 0.02f) return
+
+        // 4-dot MRU position indicator at top of Slide
+        val dotCount = minOf(4, state.items.size.coerceAtLeast(1))
+        val activeDot = if (idx >= 0) idx % dotCount else 0
+        val dotSpacing = 10f * d
+        val dotsStartX = cardRectF.centerX() - (dotCount - 1) * dotSpacing * 0.5f
+        val dotsY = cardRectF.top + 16f * d
+        for (dotIdx in 0 until dotCount) {
+            val isActiveDot = dotIdx == activeDot && idx >= 0
+            dotPaint.color = if (isActiveDot) blendArgb(accent, sysOnErrorContainer, closeP) else sysOutlineVariant
+            dotPaint.alpha = ((if (isActiveDot) 240 else 140) * contentAlpha).roundToInt()
+            canvas.drawCircle(dotsStartX + dotIdx * dotSpacing, dotsY, (if (isActiveDot) 3.2f else 2.2f) * d, dotPaint)
+        }
+        dotPaint.alpha = 255
+
+        // Icon or Close X glyph
+        val iconSize = if (preset == SlideVisualPreset.PURE_ICON) 64f * d else 56f * d
+        val iconCx = cardRectF.centerX()
+        val iconCy = cardRectF.centerY() - 10f * d
+        if (closeP >= 0.55f) {
+            val xHalf = 14f * d
+            closeGlyphPath.rewind()
+            closeGlyphPath.moveTo(iconCx - xHalf, iconCy - xHalf)
+            closeGlyphPath.lineTo(iconCx + xHalf, iconCy + xHalf)
+            closeGlyphPath.moveTo(iconCx + xHalf, iconCy - xHalf)
+            closeGlyphPath.lineTo(iconCx - xHalf, iconCy + xHalf)
+            glyphPaint.color = sysOnErrorContainer
+            glyphPaint.strokeWidth = 4f * d
+            glyphPaint.alpha = (255f * contentAlpha).roundToInt()
+            canvas.drawPath(closeGlyphPath, glyphPaint)
+            glyphPaint.alpha = 255
+        } else if (item != null && idx in 0 until MAX_RENDER_ITEMS) {
+            drawItemIcon(canvas, idx, item, iconCx, iconCy, iconSize, d, contentAlpha)
+        } else {
+            dotPaint.color = sysOutlineVariant
+            canvas.drawCircle(iconCx, iconCy, 20f * d, dotPaint)
+        }
+
+        // App title or directional action preview
+        val previewAction = vp.activeVerticalActionPreview
+        val labelY = cardRectF.bottom - 20f * d
+        val labelText = when {
+            closeP >= 0.55f -> if (vp.isForceCloseSupported) LABEL_CLOSE_APP else LABEL_CLOSE_REQUIRES_SHIZUKU
+            previewAction != SlideVerticalAction.NONE -> verticalActionLabel(previewAction)
+            idx in 0 until MAX_RENDER_ITEMS && item != null -> ellipsizedLabels[idx]
+            else -> LABEL_NO_RECENT_APPS
+        }
+        if (preset == SlideVisualPreset.PURE_ICON && closeP <= 0.05f) {
+            val textW = titlePaint.measureText(labelText)
+            val pillHalfW = (textW * 0.5f + 12f * d).coerceAtMost(cardRectF.width() * 0.9f)
+            pillRectF.set(iconCx - pillHalfW, labelY - 14f * d, iconCx + pillHalfW, labelY + 6f * d)
+            fillPaint.color = sysSurfaceContainerHigh
+            fillPaint.alpha = (225f * contentAlpha).roundToInt()
+            canvas.drawRoundRect(pillRectF, 12f * d, 12f * d, fillPaint)
+            fillPaint.alpha = 255
+        }
+        titlePaint.textSize = 12.5f * d
+        titlePaint.color = if (closeP >= 0.55f) sysOnErrorContainer else sysOnSurface
+        titlePaint.alpha = (255f * contentAlpha).roundToInt()
+        canvas.drawText(labelText, iconCx, labelY, titlePaint)
+        titlePaint.alpha = 255
+    }
+
+    private fun drawSlidebarCapsule(
+        canvas: Canvas,
+        screenW: Float,
+        screenH: Float,
+        d: Float,
+        state: SwitcherRenderState,
+        alphaFraction: Float,
+    ) {
+        val vp = viewportState
+        if (vp.capsuleRightPx <= vp.capsuleLeftPx || vp.capsuleBottomPx <= vp.capsuleTopPx) return
+
+        val items = state.items
+        val metrics = cachedSlidebarMetrics
+
+        cardRectF.set(vp.capsuleLeftPx, vp.capsuleTopPx, vp.capsuleRightPx, vp.capsuleBottomPx)
+        val capsuleRadius = 24f * d
+        val alphaInt = (240f * alphaFraction).roundToInt().coerceIn(0, 255)
+
+        fillPaint.color = sysSurfaceColor
+        fillPaint.alpha = alphaInt
+        canvas.drawRoundRect(cardRectF, capsuleRadius, capsuleRadius, fillPaint)
+        fillPaint.alpha = 255
+
+        strokePaint.color = sysOutlineVariant
+        strokePaint.alpha = (160f * alphaFraction).roundToInt().coerceIn(0, 255)
+        strokePaint.strokeWidth = 1f * d
+        canvas.drawRoundRect(cardRectF, capsuleRadius, capsuleRadius, strokePaint)
+        strokePaint.alpha = 255
+
+        // Viewport clip & optional fading edges
+        val vpTop = metrics.viewportTopPx
+        val vpBottom = metrics.viewportBottomPx
+        val hasFade = vp.topFadeStrength > 0.01f || vp.bottomFadeStrength > 0.01f
+        val layerSave = if (hasFade) {
+            canvas.saveLayer(vp.capsuleLeftPx, vpTop, vp.capsuleRightPx, vpBottom, null)
+        } else {
+            val s = canvas.save()
+            clipRectF.set(vp.capsuleLeftPx, vpTop, vp.capsuleRightPx, vpBottom)
+            canvas.clipRect(clipRectF)
+            s
+        }
+
+        val count = minOf(items.size, MAX_RENDER_ITEMS)
+        val capsuleCx = (vp.capsuleLeftPx + vp.capsuleRightPx) * 0.5f
+        val slotH = metrics.itemSlotHeightPx
+
+        for (i in 0 until count) {
+            val slotTop = vpTop + metrics.slotTopInContentPx(i) - vp.scrollOffsetPx
+            val slotBottom = slotTop + slotH
+            if (slotBottom < vpTop - slotH || slotTop > vpBottom + slotH) continue
+
+            val zoom = itemZoomSprings[i].value.coerceIn(1f, 1.3f)
+            val iconCy = (slotTop + slotBottom) * 0.5f
+            val isSelected = !vp.isHomeAnchorSelected && i == state.selectedIndex
+
+            if (isSelected) {
+                fillPaint.color = itemAccentColors[i]
+                fillPaint.alpha = (46f * alphaFraction).roundToInt()
+                canvas.drawCircle(capsuleCx, iconCy, 22f * d * zoom, fillPaint)
+                fillPaint.alpha = 255
+            }
+
+            drawItemIcon(canvas, i, items[i], capsuleCx, iconCy, 38f * d * zoom, d, alphaFraction)
+        }
+
+        // Divider between pinned and MRU sections
+        val divContentTop = metrics.dividerTopInContentPx()
+        if (divContentTop != null) {
+            val divY = vpTop + divContentTop - vp.scrollOffsetPx + metrics.dividerHeightPx * 0.5f
+            if (divY in vpTop..vpBottom) {
+                dividerPaint.color = sysOutlineVariant
+                dividerPaint.strokeWidth = 1f * d
+                dividerPaint.alpha = (180f * alphaFraction).roundToInt()
+                canvas.drawLine(
+                    vp.capsuleLeftPx + 14f * d,
+                    divY,
+                    vp.capsuleRightPx - 14f * d,
+                    divY,
+                    dividerPaint,
+                )
+                dividerPaint.alpha = 255
+            }
+        }
+
+        // Fading edge shaders
+        if (hasFade) {
+            val fadeRampPx = SlidebarGeometryMath.FADE_RAMP_DP * d
+            fadeMaskPaint.xfermode = dstInXfermode
+            if (vp.topFadeStrength > 0.01f && cachedTopFadeShader != null) {
+                fadeMaskPaint.shader = cachedTopFadeShader
+                fadeMaskPaint.alpha = (vp.topFadeStrength * 255f).roundToInt().coerceIn(0, 255)
+                canvas.drawRect(vp.capsuleLeftPx, vpTop, vp.capsuleRightPx, (vpTop + fadeRampPx).coerceAtMost(vpBottom), fadeMaskPaint)
+            }
+            if (vp.bottomFadeStrength > 0.01f && cachedBottomFadeShader != null) {
+                fadeMaskPaint.shader = cachedBottomFadeShader
+                fadeMaskPaint.alpha = (vp.bottomFadeStrength * 255f).roundToInt().coerceIn(0, 255)
+                canvas.drawRect(vp.capsuleLeftPx, (vpBottom - fadeRampPx).coerceAtLeast(vpTop), vp.capsuleRightPx, vpBottom, fadeMaskPaint)
+            }
+            fadeMaskPaint.shader = null
+            fadeMaskPaint.xfermode = null
+        }
+
+        // Android 12+ stretch overscroll EdgeEffects
+        if (!topEdgeEffect.isFinished) {
+            val s = canvas.save()
+            canvas.translate(vp.capsuleLeftPx, vpTop)
+            topEdgeEffect.draw(canvas)
+            canvas.restoreToCount(s)
+        }
+        if (!bottomEdgeEffect.isFinished) {
+            val s = canvas.save()
+            canvas.translate(vp.capsuleRightPx, vpBottom)
+            canvas.rotate(180f)
+            bottomEdgeEffect.draw(canvas)
+            canvas.restoreToCount(s)
+        }
+
+        canvas.restoreToCount(layerSave)
+
+        // Lateral floating name pill for selected item (drawn outside viewport clip)
+        if (!vp.isHomeAnchorSelected && state.selectedIndex in 0 until count) {
+            val selTop = vpTop + metrics.slotTopInContentPx(state.selectedIndex) - vp.scrollOffsetPx
+            val selCy = selTop + slotH * 0.5f
+            if (selCy in vpTop..vpBottom) {
+                drawLateralNamePill(
+                    canvas = canvas,
+                    edge = state.activeEdge,
+                    capsuleLeft = vp.capsuleLeftPx,
+                    capsuleRight = vp.capsuleRightPx,
+                    centerY = selCy,
+                    text = ellipsizedLabels[state.selectedIndex],
+                    d = d,
+                    alphaFraction = alphaFraction,
+                )
+            }
+        }
+
+        // Fixed Home anchor at bottom of Slidebar
+        val homeTop = metrics.homeFooterTopPx
+        dividerPaint.color = sysOutlineVariant
+        dividerPaint.strokeWidth = 1f * d
+        dividerPaint.alpha = (160f * alphaFraction).roundToInt()
+        canvas.drawLine(vp.capsuleLeftPx + 12f * d, homeTop, vp.capsuleRightPx - 12f * d, homeTop, dividerPaint)
+        dividerPaint.alpha = 255
+
+        val homeCy = (homeTop + vp.capsuleBottomPx) * 0.5f
+        if (vp.isHomeAnchorSelected) {
+            fillPaint.color = sysPrimaryContainer
+            fillPaint.alpha = (220f * alphaFraction).roundToInt()
+            canvas.drawCircle(capsuleCx, homeCy, 19f * d, fillPaint)
+            fillPaint.alpha = 255
+            drawLateralNamePill(
+                canvas = canvas,
+                edge = state.activeEdge,
+                capsuleLeft = vp.capsuleLeftPx,
+                capsuleRight = vp.capsuleRightPx,
+                centerY = homeCy,
+                text = LABEL_HOME,
+                d = d,
+                alphaFraction = alphaFraction,
+            )
+        }
+        drawHomeIcon(
+            canvas = canvas,
+            cx = capsuleCx,
+            cy = homeCy,
+            radius = 9f * d,
+            color = if (vp.isHomeAnchorSelected) sysOnPrimaryContainer else sysOnSurface,
+            d = d,
+            alphaFraction = alphaFraction,
+        )
+    }
+
+    private fun drawItemIcon(
+        canvas: Canvas,
+        index: Int,
+        item: SwitcherItemModel,
+        cx: Float,
+        cy: Float,
+        sizePx: Float,
+        d: Float,
+        alphaFraction: Float,
+    ) {
+        val half = sizePx * 0.5f
+        val primaryBmp = primaryBitmaps[index]
+        val secondaryBmp = secondaryBitmaps[index]
+
+        if (item.isAppPair) {
+            val miniSize = sizePx * 0.62f
+            val miniHalf = miniSize * 0.5f
+            val shift = sizePx * 0.22f
+            drawSingleBitmapOrMonogram(
+                canvas = canvas,
+                bmp = primaryBmp,
+                fallbackChar = monogramChars[index],
+                accentColor = itemAccentColors[index],
+                cx = cx - shift,
+                cy = cy - shift * 0.6f,
+                halfSize = miniHalf,
+                d = d,
+                alphaFraction = alphaFraction,
+            )
+            drawSingleBitmapOrMonogram(
+                canvas = canvas,
+                bmp = secondaryBmp,
+                fallbackChar = item.secondaryPackageName?.firstOrNull()?.uppercaseChar() ?: 'A',
+                accentColor = itemAccentColors[index],
+                cx = cx + shift,
+                cy = cy + shift * 0.6f,
+                halfSize = miniHalf,
+                d = d,
+                alphaFraction = alphaFraction,
+            )
+        } else {
+            drawSingleBitmapOrMonogram(
+                canvas = canvas,
+                bmp = primaryBmp,
+                fallbackChar = monogramChars[index],
+                accentColor = itemAccentColors[index],
+                cx = cx,
+                cy = cy,
+                halfSize = half,
+                d = d,
+                alphaFraction = alphaFraction,
+            )
+        }
+
+        // 2E Unread badge (zero-allocation static table lookup)
+        if (item.unreadBadgeCount > 0) {
+            val badgeIdx = item.unreadBadgeCount.coerceAtMost(BADGE_LABELS.lastIndex)
+            val badgeText = BADGE_LABELS[badgeIdx]
+            val bx = cx + half * 0.72f
+            val by = cy - half * 0.72f
+            val badgeR = 7.5f * d
+            badgeRectF.set(bx - badgeR, by - badgeR, bx + badgeR, by + badgeR)
+            badgeBgPaint.color = 0xFFD93025.toInt()
+            badgeBgPaint.alpha = (255f * alphaFraction).roundToInt()
+            canvas.drawRoundRect(badgeRectF, badgeR, badgeR, badgeBgPaint)
+            badgeTextPaint.textSize = 9f * d
+            badgeTextPaint.alpha = (255f * alphaFraction).roundToInt()
+            canvas.drawText(badgeText, bx, by + 3.2f * d, badgeTextPaint)
+        }
+
+        // 4B Live-in-memory indicator dot
+        if (item.isRunningInMemory) {
+            dotPaint.color = 0xFF34A853.toInt()
+            dotPaint.alpha = (255f * alphaFraction).roundToInt()
+            canvas.drawCircle(cx + half * 0.72f, cy + half * 0.72f, 3.2f * d, dotPaint)
+            dotPaint.alpha = 255
+        }
+    }
+
+    private fun drawSingleBitmapOrMonogram(
+        canvas: Canvas,
+        bmp: Bitmap?,
+        fallbackChar: Char,
+        accentColor: Int,
+        cx: Float,
+        cy: Float,
+        halfSize: Float,
+        d: Float,
+        alphaFraction: Float,
+    ) {
+        if (bmp != null && !bmp.isRecycled) {
+            bitmapSrcRect.set(0, 0, bmp.width, bmp.height)
+            iconDstRectF.set(cx - halfSize, cy - halfSize, cx + halfSize, cy + halfSize)
+            bitmapPaint.alpha = (255f * alphaFraction).roundToInt().coerceIn(0, 255)
+            canvas.drawBitmap(bmp, bitmapSrcRect, iconDstRectF, bitmapPaint)
+            bitmapPaint.alpha = 255
+        } else {
+            fillPaint.color = accentColor
+            fillPaint.alpha = (210f * alphaFraction).roundToInt()
+            canvas.drawCircle(cx, cy, halfSize * 0.92f, fillPaint)
+            fillPaint.alpha = 255
+            monogramPaint.color = Color.WHITE
+            monogramPaint.textSize = halfSize * 0.95f
+            monogramPaint.alpha = (255f * alphaFraction).roundToInt()
+            monogramCharsBuf[0] = fallbackChar
+            canvas.drawText(monogramCharsBuf, 0, 1, cx, cy + halfSize * 0.34f, monogramPaint)
+        }
+    }
+
+    private fun drawLateralNamePill(
+        canvas: Canvas,
+        edge: EdgeSide,
+        capsuleLeft: Float,
+        capsuleRight: Float,
+        centerY: Float,
+        text: String,
+        d: Float,
+        alphaFraction: Float,
+    ) {
+        if (text.isEmpty()) return
+        pillTextPaint.textSize = 12.5f * d
+        val textW = pillTextPaint.measureText(text).coerceAtMost(180f * d)
+        val padH = 12f * d
+        val pillW = textW + padH * 2f
+        val pillH = 28f * d
+        val gap = 10f * d
+
+        val left: Float
+        val right: Float
+        if (edge == EdgeSide.LEFT) {
+            left = capsuleRight + gap
+            right = left + pillW
+        } else {
+            right = capsuleLeft - gap
+            left = right - pillW
+        }
+        pillRectF.set(left, centerY - pillH * 0.5f, right, centerY + pillH * 0.5f)
+        fillPaint.color = sysSurfaceContainerHigh
+        fillPaint.alpha = (238f * alphaFraction).roundToInt()
+        canvas.drawRoundRect(pillRectF, 14f * d, 14f * d, fillPaint)
+        fillPaint.alpha = 255
+
+        strokePaint.color = sysOutlineVariant
+        strokePaint.alpha = (160f * alphaFraction).roundToInt()
+        strokePaint.strokeWidth = 1f * d
+        canvas.drawRoundRect(pillRectF, 14f * d, 14f * d, strokePaint)
+        strokePaint.alpha = 255
+
+        pillTextPaint.color = sysOnSurface
+        pillTextPaint.alpha = (255f * alphaFraction).roundToInt()
+        canvas.drawText(text, left + padH, centerY + 4.2f * d, pillTextPaint)
+        pillTextPaint.alpha = 255
+    }
+
+    private fun drawHomeIcon(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        radius: Float,
+        color: Int,
+        d: Float,
+        alphaFraction: Float,
+    ) {
+        homeGlyphPath.rewind()
+        homeGlyphPath.moveTo(cx - radius, cy - radius * 0.1f)
+        homeGlyphPath.lineTo(cx, cy - radius)
+        homeGlyphPath.lineTo(cx + radius, cy - radius * 0.1f)
+        homeGlyphPath.lineTo(cx + radius * 0.72f, cy - radius * 0.1f)
+        homeGlyphPath.lineTo(cx + radius * 0.72f, cy + radius * 0.85f)
+        homeGlyphPath.lineTo(cx - radius * 0.72f, cy + radius * 0.85f)
+        homeGlyphPath.lineTo(cx - radius * 0.72f, cy - radius * 0.1f)
+        homeGlyphPath.close()
+
+        glyphPaint.color = color
+        glyphPaint.strokeWidth = 1.9f * d
+        glyphPaint.alpha = (255f * alphaFraction).roundToInt()
+        canvas.drawPath(homeGlyphPath, glyphPaint)
+        glyphPaint.alpha = 255
+    }
+
+    private fun drawCloseUnsupportedBanner(
+        canvas: Canvas,
+        screenW: Float,
+        screenH: Float,
+        d: Float,
+        alphaFraction: Float,
+    ) {
+        if (closeUnsupportedLabel.isEmpty()) return
+        titlePaint.textSize = 12f * d
+        val textW = titlePaint.measureText(closeUnsupportedLabel).coerceAtMost(screenW - 48f * d)
+        val pillW = textW + 28f * d
+        val pillH = 34f * d
+        val cx = screenW * 0.5f
+        val cy = (screenH - 96f * d).coerceAtLeast(64f * d)
+        pillRectF.set(cx - pillW * 0.5f, cy - pillH * 0.5f, cx + pillW * 0.5f, cy + pillH * 0.5f)
+        fillPaint.color = sysSurfaceContainerHigh
+        fillPaint.alpha = (238f * alphaFraction).roundToInt()
+        canvas.drawRoundRect(pillRectF, 17f * d, 17f * d, fillPaint)
+        fillPaint.alpha = 255
+        titlePaint.color = sysOnSurface
+        titlePaint.alpha = (255f * alphaFraction).roundToInt()
+        canvas.drawText(closeUnsupportedLabel, cx, cy + 4f * d, titlePaint)
+        titlePaint.alpha = 255
+    }
+
+    private fun syncEllipsizedLabelsAndBitmaps(items: List<SwitcherItemModel>, count: Int) {
+        val d = density
+        titlePaint.textSize = 12.5f * d
+        val maxLabelWidth = 124f * d
+        for (i in 0 until MAX_RENDER_ITEMS) {
+            if (i < count) {
+                val item = items[i]
+                ellipsizedLabels[i] = TextUtils.ellipsize(
+                    item.label,
+                    titlePaint,
+                    maxLabelWidth,
+                    TextUtils.TruncateAt.END,
+                ).toString()
+                monogramChars[i] = item.label.trim().firstOrNull()?.uppercaseChar() ?: 'A'
+            } else {
+                primaryBitmaps[i] = null
+                secondaryBitmaps[i] = null
+                ellipsizedLabels[i] = ""
+                monogramChars[i] = ' '
+            }
+        }
+        refreshMemoryIcons(items, count)
+    }
+
+    private fun refreshMemoryIcons(items: List<SwitcherItemModel>, count: Int) {
+        val repo = iconPackRepoProvider()
+        for (i in 0 until count) {
+            val item = items[i]
+            val cachedPrimary = repo?.peekMemoryIcon(item.packageName, item.activityName)
+            primaryBitmaps[i] = cachedPrimary?.bitmap
+            itemAccentColors[i] = item.accentColorArgb ?: cachedPrimary?.accentColorArgb ?: sysPrimary
+            if (cachedPrimary == null && repo != null && requestedPrewarmPackages.add(item.packageName)) {
+                coroutineScope.launch {
+                    val resolved = runCatching { repo.resolveAppIcon(item.packageName, item.activityName) }.getOrNull()
+                    if (resolved != null) {
+                        refreshMemoryIcons(renderState.items, minOf(renderState.items.size, MAX_RENDER_ITEMS))
+                        syncFrostedHaloNodeIfNeeded()
+                        invalidate()
+                    }
+                }
+            }
+
+            val secPkg = item.secondaryPackageName
+            if (secPkg != null) {
+                val cachedSec = repo?.peekMemoryIcon(secPkg, null)
+                secondaryBitmaps[i] = cachedSec?.bitmap
+                if (cachedSec == null && repo != null && requestedPrewarmPackages.add(secPkg)) {
+                    coroutineScope.launch {
+                        val resolved = runCatching { repo.resolveAppIcon(secPkg, null) }.getOrNull()
+                        if (resolved != null) {
+                            refreshMemoryIcons(renderState.items, minOf(renderState.items.size, MAX_RENDER_ITEMS))
+                            invalidate()
+                        }
+                    }
+                }
+            } else {
+                secondaryBitmaps[i] = null
+            }
+        }
+    }
+
+    private fun syncFrostedHaloNodeIfNeeded() {
+        if (visualConfig.slidePreset != SlideVisualPreset.FROSTED_GLASS) return
+        val state = renderState
+        val idx = state.selectedIndex
+        val item = state.items.getOrNull(idx) ?: return
+        val bmp = if (idx in 0 until MAX_RENDER_ITEMS) primaryBitmaps[idx] else null
+        val accent = if (idx in 0 until MAX_RENDER_ITEMS) itemAccentColors[idx] else sysPrimary
+        val sizePx = (140f * density).roundToInt().coerceAtLeast(64)
+        val blurPx = (24f * density).coerceIn(4f, 64f)
+
+        if (frostedHaloRecordedPkg == item.packageName &&
+            frostedHaloRecordedBitmap === bmp &&
+            frostedHaloRecordedAccent == accent &&
+            frostedHaloSizePx == sizePx &&
+            frostedBlurRadiusPx == blurPx
+        ) {
+            return
+        }
+        frostedHaloRecordedPkg = item.packageName
+        frostedHaloRecordedBitmap = bmp
+        frostedHaloRecordedAccent = accent
+        frostedHaloSizePx = sizePx
+        frostedBlurRadiusPx = blurPx
+
+        frostedHaloNode.setPosition(0, 0, sizePx, sizePx)
+        frostedHaloNode.setRenderEffect(
+            RenderEffect.createBlurEffect(blurPx, blurPx, Shader.TileMode.CLAMP),
+        )
+        val rec = frostedHaloNode.beginRecording(sizePx, sizePx)
+        val half = sizePx * 0.5f
+        if (bmp != null && !bmp.isRecycled) {
+            bitmapSrcRect.set(0, 0, bmp.width, bmp.height)
+            iconDstRectF.set(half - 34f * density, half - 34f * density, half + 34f * density, half + 34f * density)
+            bitmapPaint.alpha = 185
+            rec.drawBitmap(bmp, bitmapSrcRect, iconDstRectF, bitmapPaint)
+            bitmapPaint.alpha = 255
+        } else {
+            fillPaint.color = accent
+            fillPaint.alpha = 160
+            rec.drawCircle(half, half, 36f * density, fillPaint)
+            fillPaint.alpha = 255
+        }
+        frostedHaloNode.endRecording()
+    }
+
+    private fun ensureGlassSpecularShader(width: Float, height: Float, accent: Int) {
+        if (cachedGlassSpecularShader != null &&
+            cachedGlassSpecularAccent == accent &&
+            abs(cachedGlassSpecularWidth - width) < 0.5f &&
+            abs(cachedGlassSpecularHeight - height) < 0.5f
+        ) {
+            return
+        }
+        cachedGlassSpecularAccent = accent
+        cachedGlassSpecularWidth = width
+        cachedGlassSpecularHeight = height
+        val tintedAccent = (accent and 0x00FFFFFF) or 0xCC000000.toInt()
+        val midGlass = if (isDarkMode) 0x55FFFFFF else 0x88FFFFFF.toInt()
+        val subtleEdge = (accent and 0x00FFFFFF) or 0x33000000
+        cachedGlassSpecularShader = LinearGradient(
+            cardRectF.left,
+            cardRectF.top,
+            cardRectF.right,
+            cardRectF.bottom,
+            intArrayOf(midGlass, tintedAccent, subtleEdge),
+            floatArrayOf(0f, 0.5f, 1f),
+            Shader.TileMode.CLAMP,
+        )
+    }
+
+    private fun startLocalAnimations() {
+        if (!localAnimRunning) {
+            localAnimRunning = true
+            lastLocalFrameNanos = 0L
+            choreographer.removeFrameCallback(localFrameCallback)
+            choreographer.postFrameCallback(localFrameCallback)
+        }
+    }
+
+    private fun resolveSysColor(resId: Int, fallback: Int): Int =
+        runCatching { context.getColor(resId) }.getOrDefault(fallback)
+
+    private fun verticalActionLabel(action: SlideVerticalAction): String = when (action) {
+        SlideVerticalAction.NONE -> ""
+        SlideVerticalAction.HOME -> LABEL_HOME
+        SlideVerticalAction.BACK -> LABEL_BACK
+        SlideVerticalAction.RECENTS -> LABEL_RECENTS
+        SlideVerticalAction.OPEN_SLIDEBAR -> LABEL_OPEN_SLIDEBAR
+        SlideVerticalAction.LOCK_SCREEN -> LABEL_LOCK_SCREEN
+    }
+
+    private val monogramCharsBuf = CharArray(1)
+
+    private companion object {
+        const val MAX_RENDER_ITEMS: Int = 64
+        const val DEFAULT_ACCENT_COLOR: Int = 0xFF0061A4.toInt()
+        const val QUICK_FLIP_FLASH_DURATION_MS: Long = 180L
+        const val CLOSE_UNSUPPORTED_DURATION_MS: Long = 1400L
+
+        const val LABEL_HOME = "Home"
+        const val LABEL_BACK = "Back"
+        const val LABEL_RECENTS = "Recents"
+        const val LABEL_OPEN_SLIDEBAR = "Slidebar"
+        const val LABEL_LOCK_SCREEN = "Lock"
+        const val LABEL_CLOSE_APP = "Close App"
+        const val LABEL_CLOSE_REQUIRES_SHIZUKU = "Needs Shizuku"
+        const val LABEL_NO_RECENT_APPS = "No Recent Apps"
+
+        val BADGE_LABELS: Array<String> = arrayOf(
+            "", "1", "2", "3", "4", "5", "6", "7", "8", "9", "9+",
+        )
+
+        fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t
+
+        fun blendArgb(from: Int, to: Int, fraction: Float): Int {
+            val t = fraction.coerceIn(0f, 1f)
+            val inv = 1f - t
+            val a = ((from ushr 24) and 0xFF) * inv + ((to ushr 24) and 0xFF) * t
+            val r = ((from ushr 16) and 0xFF) * inv + ((to ushr 16) and 0xFF) * t
+            val g = ((from ushr 8) and 0xFF) * inv + ((to ushr 8) and 0xFF) * t
+            val b = (from and 0xFF) * inv + (to and 0xFF) * t
+            return (a.roundToInt().coerceIn(0, 255) shl 24) or
+                (r.roundToInt().coerceIn(0, 255) shl 16) or
+                (g.roundToInt().coerceIn(0, 255) shl 8) or
+                b.roundToInt().coerceIn(0, 255)
+        }
+    }
+}
+
+/**
+ * Hardware-accelerated TYPE_ACCESSIBILITY_OVERLAY implementation of [SwitcherRenderer]
+ * enforcing fail-closed FLAG_NOT_TOUCHABLE semantics whenever Slidebar is not latched interactive.
+ */
+internal class AndroidWindowSwitcherRenderer(
+    private val service: AccessibilityService,
+    private val iconPackRepoProvider: () -> IconPackRepository<Bitmap>?,
+    private val coroutineScope: CoroutineScope,
+    private val onErrorLogger: (String, Exception) -> Unit = { _, _ -> },
+) : SwitcherRenderer {
+
+    private val windowManager: WindowManager? by lazy {
+        service.getSystemService(WindowManager::class.java)
+    }
+
+    private val overlayView: SwitcherOverlayView = SwitcherOverlayView(
+        context = service,
+        iconPackRepoProvider = iconPackRepoProvider,
+        coroutineScope = coroutineScope,
+        onVisualEffectsIdle = { syncWindowVisibilityAndAttachment() },
+    )
+
+    @Volatile
+    override var currentState: SwitcherRenderState = SwitcherRenderState()
+        private set
+
+    private var committedParams: WindowManager.LayoutParams? = null
+    private var isAttached: Boolean = false
+    private var isInteractive: Boolean = false
+
+    override fun render(state: SwitcherRenderState) {
+        currentState = state
+        overlayView.render(state)
+        syncWindowVisibilityAndAttachment()
+    }
+
+    override fun triggerQuickFlipFeedback(edge: EdgeSide, targetItem: SwitcherItemModel) {
+        overlayView.triggerQuickFlipFeedback(edge, targetItem)
+        syncWindowVisibilityAndAttachment()
+    }
+
+    override fun applyVisualConfig(config: SwitcherConfig) {
+        overlayView.applyVisualConfig(config)
+    }
+
+    override fun setSlidebarViewportState(viewport: SlidebarViewportSnapshot) {
+        overlayView.setSlidebarViewportState(viewport)
+    }
+
+    override fun renderDelegatedBack(state: DelegatedBackVisualState) {
+        overlayView.renderDelegatedBack(state)
+        syncWindowVisibilityAndAttachment()
+    }
+
+    override fun triggerCloseUnsupportedFeedback(edge: EdgeSide, targetItem: SwitcherItemModel) {
+        overlayView.triggerCloseUnsupportedFeedback(targetItem)
+        syncWindowVisibilityAndAttachment()
+    }
+
+    override fun setOverlayInteractive(interactive: Boolean) {
+        if (isInteractive == interactive && (!interactive || isAttached)) {
+            return
+        }
+        val wm = windowManager ?: run {
+            isInteractive = false
+            return
+        }
+        if (!isAttached) {
+            if (!interactive) {
+                isInteractive = false
+                return
+            }
+            val candidate = createLayoutParams(interactive = true)
+            overlayView.visibility = View.VISIBLE
+            try {
+                wm.addView(overlayView, candidate)
+                committedParams = candidate
+                isAttached = true
+                isInteractive = true
+            } catch (e: Exception) {
+                onErrorLogger("Failed adding interactive SwitcherOverlayView", e)
+                failClosedDetach(wm)
+            }
+            return
+        }
+
+        val candidate = createLayoutParams(interactive = interactive)
+        try {
+            wm.updateViewLayout(overlayView, candidate)
+            committedParams = candidate
+            isInteractive = interactive
+        } catch (e: Exception) {
+            onErrorLogger("Failed updating SwitcherOverlayView touchability ($interactive)", e)
+            if (!interactive) {
+                failClosedDetach(wm)
+            }
+        }
+    }
+
+    override fun setOverlayTouchListener(listener: OverlayTouchListener?) {
+        overlayView.setOverlayTouchListener(listener)
+    }
+
+    override fun dismiss() {
+        currentState = SwitcherRenderState()
+        setOverlayInteractive(false)
+        overlayView.clearTransientState()
+        syncWindowVisibilityAndAttachment()
+    }
+
+    fun onIconPackGenerationChanged(generation: Long) {
+        overlayView.onIconPackGenerationChanged(generation)
+    }
+
+    fun onConfigurationChanged() {
+        overlayView.refreshThemePalette()
+    }
+
+    fun teardown() {
+        overlayView.setOverlayTouchListener(null)
+        currentState = SwitcherRenderState()
+        isInteractive = false
+        overlayView.clearTransientState()
+        val wm = windowManager
+        if (wm != null) {
+            failClosedDetach(wm)
+        } else {
+            isAttached = false
+            committedParams = null
+        }
+    }
+
+    private fun syncWindowVisibilityAndAttachment() {
+        val wm = windowManager ?: return
+        val needsVisible = overlayView.hasActiveVisuals()
+        if (!needsVisible) {
+            if (isInteractive) {
+                setOverlayInteractive(false)
+            }
+            if (isAttached && overlayView.visibility != View.GONE) {
+                overlayView.visibility = View.GONE
+            }
+            return
+        }
+
+        if (!isAttached) {
+            val candidate = createLayoutParams(interactive = isInteractive)
+            overlayView.visibility = View.VISIBLE
+            try {
+                wm.addView(overlayView, candidate)
+                committedParams = candidate
+                isAttached = true
+            } catch (e: Exception) {
+                onErrorLogger("Failed attaching SwitcherOverlayView", e)
+                failClosedDetach(wm)
+            }
+        } else if (overlayView.visibility != View.VISIBLE) {
+            overlayView.visibility = View.VISIBLE
+        }
+    }
+
+    private fun failClosedDetach(wm: WindowManager) {
+        overlayView.visibility = View.GONE
+        if (isAttached) {
+            runCatching { wm.removeViewImmediate(overlayView) }
+        }
+        isAttached = false
+        committedParams = null
+        isInteractive = false
+    }
+
+    @SuppressLint("RtlHardcoded")
+    private fun createLayoutParams(interactive: Boolean): WindowManager.LayoutParams {
+        val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+        val flags = if (interactive) {
+            baseFlags
+        } else {
+            baseFlags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+        return WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            flags,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.LEFT
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            setFitInsetsTypes(0)
+        }
+    }
+}

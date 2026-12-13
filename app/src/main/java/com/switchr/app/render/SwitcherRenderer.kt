@@ -2,16 +2,300 @@ package com.switchr.app.render
 
 import com.switchr.app.model.EdgeSide
 import com.switchr.app.model.SwitcherItemModel
+import com.switchr.app.model.SwitcherMode
 import com.switchr.app.model.SwitcherRenderState
+import com.switchr.app.mru.SystemGlobalAction
+
+enum class SlideVisualPreset {
+    MATERIAL_YOU_TONAL,
+    FROSTED_GLASS,
+    PURE_ICON,
+}
+
+enum class SlideVerticalAction {
+    NONE,
+    HOME,
+    BACK,
+    RECENTS,
+    OPEN_SLIDEBAR,
+    LOCK_SCREEN,
+    ;
+
+    fun toSystemGlobalActionOrNull(): SystemGlobalAction? = when (this) {
+        NONE,
+        OPEN_SLIDEBAR,
+        -> null
+        HOME -> SystemGlobalAction.HOME
+        BACK -> SystemGlobalAction.BACK
+        RECENTS -> SystemGlobalAction.RECENTS
+        LOCK_SCREEN -> SystemGlobalAction.LOCK_SCREEN
+    }
+}
+
+/**
+ * Immutable configuration for Slide visual preset, configurable vertical Slide actions,
+ * Live Switching, 1D bottom-up Slidebar ordering, and 1A Quick Flip.
+ * Opposite-edge swipe is intentionally fixed to CLOSE_APP per GEMINI.md and is not configurable.
+ */
+class SwitcherConfig private constructor(
+    val slidePreset: SlideVisualPreset,
+    val swipeDownAction: SlideVerticalAction,
+    val swipeUpAction: SlideVerticalAction,
+    val liveSwitchingEnabled: Boolean,
+    val bottomUpOrder: Boolean,
+    val quickFlipEnabled: Boolean,
+) {
+    fun copy(
+        slidePreset: SlideVisualPreset = this.slidePreset,
+        swipeDownAction: SlideVerticalAction = this.swipeDownAction,
+        swipeUpAction: SlideVerticalAction = this.swipeUpAction,
+        liveSwitchingEnabled: Boolean = this.liveSwitchingEnabled,
+        bottomUpOrder: Boolean = this.bottomUpOrder,
+        quickFlipEnabled: Boolean = this.quickFlipEnabled,
+    ): SwitcherConfig = invoke(
+        slidePreset = slidePreset,
+        swipeDownAction = swipeDownAction,
+        swipeUpAction = swipeUpAction,
+        liveSwitchingEnabled = liveSwitchingEnabled,
+        bottomUpOrder = bottomUpOrder,
+        quickFlipEnabled = quickFlipEnabled,
+    )
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is SwitcherConfig) return false
+        return slidePreset == other.slidePreset &&
+            swipeDownAction == other.swipeDownAction &&
+            swipeUpAction == other.swipeUpAction &&
+            liveSwitchingEnabled == other.liveSwitchingEnabled &&
+            bottomUpOrder == other.bottomUpOrder &&
+            quickFlipEnabled == other.quickFlipEnabled
+    }
+
+    override fun hashCode(): Int {
+        var result = slidePreset.hashCode()
+        result = 31 * result + swipeDownAction.hashCode()
+        result = 31 * result + swipeUpAction.hashCode()
+        result = 31 * result + liveSwitchingEnabled.hashCode()
+        result = 31 * result + bottomUpOrder.hashCode()
+        result = 31 * result + quickFlipEnabled.hashCode()
+        return result
+    }
+
+    override fun toString(): String =
+        "SwitcherConfig(slidePreset=$slidePreset, swipeDownAction=$swipeDownAction, " +
+            "swipeUpAction=$swipeUpAction, liveSwitchingEnabled=$liveSwitchingEnabled, " +
+            "bottomUpOrder=$bottomUpOrder, quickFlipEnabled=$quickFlipEnabled)"
+
+    companion object {
+        operator fun invoke(
+            slidePreset: SlideVisualPreset = SlideVisualPreset.MATERIAL_YOU_TONAL,
+            swipeDownAction: SlideVerticalAction = SlideVerticalAction.HOME,
+            swipeUpAction: SlideVerticalAction = SlideVerticalAction.NONE,
+            liveSwitchingEnabled: Boolean = false,
+            bottomUpOrder: Boolean = false,
+            quickFlipEnabled: Boolean = true,
+        ): SwitcherConfig = SwitcherConfig(
+            slidePreset = slidePreset,
+            swipeDownAction = swipeDownAction,
+            swipeUpAction = swipeUpAction,
+            liveSwitchingEnabled = liveSwitchingEnabled,
+            bottomUpOrder = bottomUpOrder,
+            quickFlipEnabled = quickFlipEnabled,
+        )
+    }
+}
+
+sealed interface SwitcherConfigMutationResult {
+    data object Committed : SwitcherConfigMutationResult
+    data class ValidationRejected(val reason: String) : SwitcherConfigMutationResult
+    data class PersistenceFailed(val reason: String) : SwitcherConfigMutationResult
+}
+
+enum class SwitcherGesturePhase {
+    IDLE,
+    EDGE_TRACKING,
+    SLIDE_ACTIVE,
+    SHUFFLE_BUMP,
+    EDGE_DWELL,
+    SLIDEBAR_OPEN,
+    COMMIT,
+    CANCEL,
+}
+
+enum class SwitcherHapticCue {
+    QUICK_FLIP_TICK,
+    SLIDE_ACTIVATE_TICK,
+    SHUFFLE_LOW_TICK,
+    DWELL_SLIDEBAR_CLICK,
+    SLIDEBAR_ITEM_TICK,
+    DIRECTIONAL_ARM_TICK,
+    COMMIT_CLICK,
+    CLOSE_THRESHOLD_THUD,
+    DELEGATED_BACK_TICK,
+}
+
+sealed interface SwitcherCommitAction {
+    data object None : SwitcherCommitAction
+    data class LaunchItem(val item: SwitcherItemModel, val alreadyLiveSwitched: Boolean) : SwitcherCommitAction
+    data class QuickFlip(val edge: EdgeSide, val targetItem: SwitcherItemModel) : SwitcherCommitAction
+    data class CloseItem(val edge: EdgeSide, val targetItem: SwitcherItemModel) : SwitcherCommitAction
+    data class GlobalAction(val action: SystemGlobalAction) : SwitcherCommitAction
+}
 
 data class QuickFlipEvent(
     val edge: EdgeSide,
     val targetItem: SwitcherItemModel,
 )
 
+data class DelegatedBackVisualState(
+    val isActive: Boolean = false,
+    val edge: EdgeSide = EdgeSide.LEFT,
+    val anchorY: Float = 0f,
+    val progress: Float = 0f,
+    val isArmed: Boolean = false,
+) {
+    init {
+        require(anchorY.isFinite()) { "anchorY ($anchorY) must be finite" }
+        require(progress.isFinite() && progress in 0f..1f) {
+            "progress ($progress) must be finite and in 0f..1f"
+        }
+    }
+}
+
+data class SlidebarViewportSnapshot(
+    val capsuleLeftPx: Float = 0f,
+    val capsuleTopPx: Float = 0f,
+    val capsuleRightPx: Float = 0f,
+    val capsuleBottomPx: Float = 0f,
+    val scrollOffsetPx: Float = 0f,
+    val maxScrollPx: Float = 0f,
+    val topFadeStrength: Float = 0f,
+    val bottomFadeStrength: Float = 0f,
+    val topOverscrollPull: Float = 0f,
+    val bottomOverscrollPull: Float = 0f,
+    val isHomeAnchorSelected: Boolean = false,
+    val isLatchedInteractive: Boolean = false,
+    val activeVerticalActionPreview: SlideVerticalAction = SlideVerticalAction.NONE,
+    val isForceCloseSupported: Boolean = false,
+) {
+    init {
+        require(capsuleLeftPx.isFinite()) { "capsuleLeftPx must be finite" }
+        require(capsuleTopPx.isFinite()) { "capsuleTopPx must be finite" }
+        require(capsuleRightPx.isFinite() && capsuleRightPx >= capsuleLeftPx) {
+            "capsuleRightPx ($capsuleRightPx) must be >= capsuleLeftPx ($capsuleLeftPx)"
+        }
+        require(capsuleBottomPx.isFinite() && capsuleBottomPx >= capsuleTopPx) {
+            "capsuleBottomPx ($capsuleBottomPx) must be >= capsuleTopPx ($capsuleTopPx)"
+        }
+        require(scrollOffsetPx.isFinite() && scrollOffsetPx >= 0f) {
+            "scrollOffsetPx ($scrollOffsetPx) must be finite and >= 0f"
+        }
+        require(maxScrollPx.isFinite() && maxScrollPx >= 0f) {
+            "maxScrollPx ($maxScrollPx) must be finite and >= 0f"
+        }
+        require(topFadeStrength.isFinite() && topFadeStrength in 0f..1f) {
+            "topFadeStrength ($topFadeStrength) must be in 0f..1f"
+        }
+        require(bottomFadeStrength.isFinite() && bottomFadeStrength in 0f..1f) {
+            "bottomFadeStrength ($bottomFadeStrength) must be in 0f..1f"
+        }
+        require(topOverscrollPull.isFinite() && topOverscrollPull in 0f..1f) {
+            "topOverscrollPull ($topOverscrollPull) must be in 0f..1f"
+        }
+        require(bottomOverscrollPull.isFinite() && bottomOverscrollPull in 0f..1f) {
+            "bottomOverscrollPull ($bottomOverscrollPull) must be in 0f..1f"
+        }
+    }
+}
+
+data class SwitcherTelemetryState(
+    val isHydrated: Boolean = false,
+    val isPersistenceDegraded: Boolean = false,
+    val activePhase: SwitcherGesturePhase = SwitcherGesturePhase.IDLE,
+    val activeMode: SwitcherMode = SwitcherMode.HIDDEN,
+    val isSlidebarLatched: Boolean = false,
+    val quickFlipCommits: Int = 0,
+    val slideCommits: Int = 0,
+    val slidebarCommits: Int = 0,
+    val closeAttempts: Int = 0,
+    val liveSwitchesExecuted: Int = 0,
+    val liveRollbacksExecuted: Int = 0,
+    val delegatedBackCommits: Int = 0,
+    val delegatedBackCancels: Int = 0,
+    val lastActionSummary: String? = null,
+) {
+    init {
+        require(quickFlipCommits >= 0) { "quickFlipCommits must be >= 0" }
+        require(slideCommits >= 0) { "slideCommits must be >= 0" }
+        require(slidebarCommits >= 0) { "slidebarCommits must be >= 0" }
+        require(closeAttempts >= 0) { "closeAttempts must be >= 0" }
+        require(liveSwitchesExecuted >= 0) { "liveSwitchesExecuted must be >= 0" }
+        require(liveRollbacksExecuted >= 0) { "liveRollbacksExecuted must be >= 0" }
+        require(delegatedBackCommits >= 0) { "delegatedBackCommits must be >= 0" }
+        require(delegatedBackCancels >= 0) { "delegatedBackCancels must be >= 0" }
+    }
+}
+
+enum class TimerToken {
+    QUICK_FLIP_HOLD,
+    EDGE_DWELL_START,
+    EDGE_DWELL_COMPLETE,
+    LIVE_SWITCH_DEBOUNCE,
+}
+
+fun interface SwitcherClock {
+    fun nowUptimeMs(): Long
+}
+
+fun interface FrameTickCallback {
+    fun onFrame(frameTimeNanos: Long)
+}
+
+interface FrameClockDriver {
+    val isRunning: Boolean
+    fun start(callback: FrameTickCallback)
+    fun stop()
+}
+
+fun interface HapticCuePerformer {
+    fun performHaptic(cue: SwitcherHapticCue)
+}
+
+interface GestureTimerScheduler {
+    fun scheduleAt(token: TimerToken, uptimeMs: Long)
+    fun cancel(token: TimerToken)
+    fun cancelAll()
+}
+
+interface ScrollerPhysicsPort {
+    val isFinished: Boolean
+    val currentY: Int
+    fun forceFinished(finished: Boolean)
+    fun startFling(startY: Int, velocityY: Int, minY: Int, maxY: Int)
+    fun computeScrollOffset(): Boolean
+    fun currentVelocity(): Float
+}
+
+interface SwitcherConfigPersistenceStore {
+    suspend fun readConfig(): SwitcherConfig
+    suspend fun writeConfig(config: SwitcherConfig)
+}
+
+fun interface OverlayTouchListener {
+    fun onOverlayTouch(action: Int, rawX: Float, rawY: Float, eventTimeMs: Long): Boolean
+
+    companion object {
+        const val ACTION_DOWN: Int = 0
+        const val ACTION_UP: Int = 1
+        const val ACTION_MOVE: Int = 2
+        const val ACTION_CANCEL: Int = 3
+    }
+}
+
 /**
  * Hardware-accelerated 120 Hz overlay rendering contract.
- * Implementations in TKT-005+ must use native View/Canvas primitives rather than Jetpack Compose overlay views.
+ * Implementations in TKT-005+ must use native View/Canvas primitives rather than non-native UI toolkits.
  */
 interface SwitcherRenderer {
     val currentState: SwitcherRenderState
@@ -21,6 +305,18 @@ interface SwitcherRenderer {
     fun triggerQuickFlipFeedback(edge: EdgeSide, targetItem: SwitcherItemModel)
 
     fun dismiss()
+
+    fun applyVisualConfig(config: SwitcherConfig) {}
+
+    fun setSlidebarViewportState(viewport: SlidebarViewportSnapshot) {}
+
+    fun renderDelegatedBack(state: DelegatedBackVisualState) {}
+
+    fun triggerCloseUnsupportedFeedback(edge: EdgeSide, targetItem: SwitcherItemModel) {}
+
+    fun setOverlayInteractive(interactive: Boolean) {}
+
+    fun setOverlayTouchListener(listener: OverlayTouchListener?) {}
 }
 
 class NoOpSwitcherRenderer : SwitcherRenderer {
@@ -32,6 +328,30 @@ class NoOpSwitcherRenderer : SwitcherRenderer {
     var lastQuickFlip: QuickFlipEvent? = null
         private set
 
+    @Volatile
+    var appliedConfig: SwitcherConfig = SwitcherConfig()
+        private set
+
+    @Volatile
+    var lastViewportState: SlidebarViewportSnapshot = SlidebarViewportSnapshot()
+        private set
+
+    @Volatile
+    var lastDelegatedBackState: DelegatedBackVisualState = DelegatedBackVisualState()
+        private set
+
+    @Volatile
+    var lastCloseUnsupportedItem: QuickFlipEvent? = null
+        private set
+
+    @Volatile
+    var isOverlayInteractive: Boolean = false
+        private set
+
+    @Volatile
+    var overlayTouchListener: OverlayTouchListener? = null
+        private set
+
     override fun render(state: SwitcherRenderState) {
         currentState = state
     }
@@ -40,8 +360,36 @@ class NoOpSwitcherRenderer : SwitcherRenderer {
         lastQuickFlip = QuickFlipEvent(edge = edge, targetItem = targetItem)
     }
 
+    override fun applyVisualConfig(config: SwitcherConfig) {
+        appliedConfig = config
+    }
+
+    override fun setSlidebarViewportState(viewport: SlidebarViewportSnapshot) {
+        lastViewportState = viewport
+    }
+
+    override fun renderDelegatedBack(state: DelegatedBackVisualState) {
+        lastDelegatedBackState = state
+    }
+
+    override fun triggerCloseUnsupportedFeedback(edge: EdgeSide, targetItem: SwitcherItemModel) {
+        lastCloseUnsupportedItem = QuickFlipEvent(edge = edge, targetItem = targetItem)
+    }
+
+    override fun setOverlayInteractive(interactive: Boolean) {
+        isOverlayInteractive = interactive
+    }
+
+    override fun setOverlayTouchListener(listener: OverlayTouchListener?) {
+        overlayTouchListener = listener
+    }
+
     override fun dismiss() {
         currentState = SwitcherRenderState()
         lastQuickFlip = null
+        lastViewportState = SlidebarViewportSnapshot()
+        lastDelegatedBackState = DelegatedBackVisualState()
+        lastCloseUnsupportedItem = null
+        isOverlayInteractive = false
     }
 }

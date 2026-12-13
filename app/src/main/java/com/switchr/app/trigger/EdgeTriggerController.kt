@@ -13,10 +13,29 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import com.switchr.app.model.EdgeSide
+import com.switchr.app.render.OverlayTouchListener
+
+/**
+ * Zero-boxing high-frequency touch stream callback for 120 Hz edge trigger windows.
+ */
+fun interface EdgeTouchStreamListener {
+    fun onEdgeTouch(
+        edge: EdgeSide,
+        role: EdgeRole,
+        action: Int,
+        rawX: Float,
+        rawY: Float,
+        eventTimeMs: Long,
+        switchrBounds: ScreenRect,
+        delegatedBackZones: List<ScreenRect>,
+        screenBounds: ScreenRect,
+        density: Float,
+    ): Boolean
+}
 
 /**
  * Native 120 Hz Canvas/View edge trigger strip attached via TYPE_ACCESSIBILITY_OVERLAY.
- * Supports unified split SWITCHER + DELEGATED_BACK zones with zero Jetpack Compose, zero I/O,
+ * Supports unified split SWITCHER + DELEGATED_BACK zones with zero native toolkit leakage, zero I/O,
  * and zero object allocations in onDraw() or ACTION_MOVE.
  */
 @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
@@ -24,6 +43,7 @@ internal class EdgeTriggerStripView(
     context: Context,
     private val edge: EdgeSide,
     private val onSwipeCaptured: (EdgeSwipeCapture, EdgeRole) -> Unit,
+    private val touchStreamListener: EdgeTouchStreamListener? = null,
 ) : View(context) {
 
     private val gestureDetector = EdgeSwipeGestureDetector(edge = edge)
@@ -52,7 +72,9 @@ internal class EdgeTriggerStripView(
     private var currentSwitchrBounds: ScreenRect = ScreenRect.EMPTY
     private var currentWindowBounds: ScreenRect = ScreenRect.EMPTY
     private var currentDelegatedBackZones: List<ScreenRect> = emptyList()
+    private var currentScreenBounds: ScreenRect = ScreenRect.EMPTY
     private var currentScreenHeightPx: Int = 0
+    private var currentDensity: Float = 1f
     private var currentRole: EdgeRole = EdgeRole.SLIDE
     private var currentDiagnosticVisible: Boolean = false
     private var currentRequestGestureExclusion: Boolean = true
@@ -70,7 +92,7 @@ internal class EdgeTriggerStripView(
         switchrBounds: ScreenRect,
         windowBounds: ScreenRect,
         delegatedBackZones: List<ScreenRect>,
-        screenHeightPx: Int,
+        screenBounds: ScreenRect,
         role: EdgeRole,
         diagnosticVisible: Boolean,
         requestGestureExclusion: Boolean,
@@ -85,7 +107,9 @@ internal class EdgeTriggerStripView(
         currentSwitchrBounds = switchrBounds
         currentWindowBounds = windowBounds
         currentDelegatedBackZones = java.util.List.copyOf(delegatedBackZones)
-        currentScreenHeightPx = screenHeightPx
+        currentScreenBounds = screenBounds
+        currentScreenHeightPx = screenBounds.height
+        currentDensity = if (density.isFinite() && density > 0f) density else 1f
         currentRole = role
         currentDiagnosticVisible = diagnosticVisible
         currentRequestGestureExclusion = requestGestureExclusion
@@ -186,6 +210,32 @@ internal class EdgeTriggerStripView(
         if (visibility != VISIBLE && event.actionMasked == MotionEvent.ACTION_DOWN) {
             return false
         }
+        val streamListener = touchStreamListener
+        if (streamListener != null) {
+            val streamAction = when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> OverlayTouchListener.ACTION_DOWN
+                MotionEvent.ACTION_MOVE -> OverlayTouchListener.ACTION_MOVE
+                MotionEvent.ACTION_UP -> {
+                    performClick()
+                    OverlayTouchListener.ACTION_UP
+                }
+                MotionEvent.ACTION_CANCEL -> OverlayTouchListener.ACTION_CANCEL
+                else -> return false
+            }
+            return streamListener.onEdgeTouch(
+                edge = edge,
+                role = currentRole,
+                action = streamAction,
+                rawX = event.rawX,
+                rawY = event.rawY,
+                eventTimeMs = event.eventTime,
+                switchrBounds = currentSwitchrBounds,
+                delegatedBackZones = currentDelegatedBackZones,
+                screenBounds = currentScreenBounds,
+                density = currentDensity,
+            )
+        }
+
         val action = when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> TouchAction.DOWN
             MotionEvent.ACTION_MOVE -> TouchAction.MOVE
@@ -278,6 +328,7 @@ internal class WindowManagerEdgeTriggerController(
     private val service: AccessibilityService,
     private val onSwipeCaptured: (EdgeSwipeCapture, EdgeRole) -> Unit,
     private val onErrorLogger: (String, Exception) -> Unit,
+    private val touchStreamListener: EdgeTouchStreamListener? = null,
 ) : OverlayStripPlatformBridge {
 
     private val windowManager: WindowManager? by lazy {
@@ -334,6 +385,7 @@ internal class WindowManagerEdgeTriggerController(
                     context = service,
                     edge = edge,
                     onSwipeCaptured = onSwipeCaptured,
+                    touchStreamListener = touchStreamListener,
                 )
             },
             createLayoutParams = ::createLayoutParams,
@@ -394,7 +446,7 @@ internal class WindowManagerEdgeTriggerController(
                     switchrBounds = stripEval.bounds,
                     windowBounds = stripEval.windowBounds,
                     delegatedBackZones = stripEval.delegatedBackZones,
-                    screenHeightPx = screenBounds.height,
+                    screenBounds = screenBounds,
                     role = stripEval.role,
                     diagnosticVisible = config.diagnosticOverlayVisible,
                     requestGestureExclusion = config.requestSystemGestureExclusion,
