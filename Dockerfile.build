@@ -1,0 +1,61 @@
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    openjdk-21-jdk-headless \
+    curl \
+    unzip \
+    ca-certificates \
+    git \
+    bash \
+    libstdc++6 \
+    zlib1g \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sfn "$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")" /usr/lib/jvm/java-21-openjdk
+
+ENV JAVA_HOME=/usr/lib/jvm/java-21-openjdk
+ENV PATH="${JAVA_HOME}/bin:${PATH}"
+
+RUN java -version && javac -version
+
+ARG GRADLE_VERSION=8.13
+ARG GRADLE_SHA256=20f1b1176237254a6fc204d8434196fa11a4cfb387567519c61556e8710aed78
+
+RUN mkdir -p /opt/gradle /opt/gradle-dist \
+    && curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" \
+       -o "/opt/gradle-dist/gradle-${GRADLE_VERSION}-bin.zip" \
+    && curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip.sha256" \
+       -o "/tmp/gradle-${GRADLE_VERSION}-bin.zip.sha256" \
+    && echo "${GRADLE_SHA256}  /opt/gradle-dist/gradle-${GRADLE_VERSION}-bin.zip" | sha256sum -c - \
+    && test "$(cat "/tmp/gradle-${GRADLE_VERSION}-bin.zip.sha256" | tr -d '[:space:]')" = "${GRADLE_SHA256}" \
+    && unzip -q "/opt/gradle-dist/gradle-${GRADLE_VERSION}-bin.zip" -d /opt/gradle \
+    && rm -f "/tmp/gradle-${GRADLE_VERSION}-bin.zip.sha256" \
+    && /opt/gradle/gradle-${GRADLE_VERSION}/bin/gradle --version
+
+ENV PATH="/opt/gradle/gradle-8.13/bin:${PATH}"
+
+ENV ANDROID_HOME=/opt/android-sdk
+ENV ANDROID_SDK_ROOT=/opt/android-sdk
+
+ARG CMDLINE_TOOLS_URL=https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+ARG CMDLINE_TOOLS_SHA256=2d2d50857e4eb553af5a6dc3ad507a17adf43d115264b1afc116f95c92e5e258
+
+RUN mkdir -p /opt/android-sdk /tmp/cmdline-bootstrap \
+    && curl -fsSL "${CMDLINE_TOOLS_URL}" -o /tmp/cmdline.zip \
+    && echo "${CMDLINE_TOOLS_SHA256}  /tmp/cmdline.zip" | sha256sum -c - \
+    && unzip -q /tmp/cmdline.zip -d /tmp/cmdline-bootstrap \
+    && yes | /tmp/cmdline-bootstrap/cmdline-tools/bin/sdkmanager --sdk_root=/opt/android-sdk --licenses >/dev/null \
+    && /tmp/cmdline-bootstrap/cmdline-tools/bin/sdkmanager --sdk_root=/opt/android-sdk \
+       "cmdline-tools;latest" \
+       "platform-tools" \
+       "platforms;android-36" \
+       "build-tools;36.0.0" \
+    && rm -rf /tmp/cmdline.zip /tmp/cmdline-bootstrap \
+    && test -f /opt/android-sdk/platforms/android-36/android.jar \
+    && test -x /opt/android-sdk/build-tools/36.0.0/aapt2 \
+    && chmod -R a+rX /opt/android-sdk
+
+ENV PATH="${ANDROID_HOME}/cmdline-tools/latest/bin:${ANDROID_HOME}/platform-tools:${ANDROID_HOME}/build-tools/36.0.0:${PATH}"
+
+WORKDIR /workspace

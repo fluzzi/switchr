@@ -1,0 +1,130 @@
+# GEMINI.md — Constitución Arquitectónica de Switchr
+
+> **Documento Rector Obligatorio.** Toda especificación técnica, implementación, refactorización y auditoría en este repositorio (`switchr`, `com.switchr.app`) debe cumplir estrictamente con las invariantes codificadas aquí. En caso de conflicto con convenciones genéricas, este documento prevalece.
+
+---
+
+## 1. Identidad del Proyecto y Lecciones Forenses (`v5.0` → Android 16/17)
+
+- **Proyecto:** Switchr (`com.switchr.app`), reconstrucción limpia y moderna en Kotlin inspirada en el análisis forense del APK legado `v5.0` (`mohammad.adib.switchr`).
+- **Dispositivo Objetivo y SDK:**
+  - Dispositivo de referencia: **Google Pixel 9** (Android 16–17, pantalla 120 Hz, motor háptico LRA).
+  - Toolchain determinístico fijado en **`compileSdk = 36`**, **`targetSdk = 36`**, **`buildToolsVersion = "36.0.0"`** y **`minSdk = 31`**, con compatibilidad plena de runtime en **Android 17 (API 37)**.
+  - **Regla de evolución de SDK:** La migración futura de `compileSdk`/`targetSdk` de `36` a `37` debe realizarse mediante un commit explícito y atómico que actualice simultáneamente `Dockerfile.build` (`platforms;android-37`, `build-tools;37.0.0`), `gradle/libs.versions.toml` (AGP compatible) y `app/build.gradle.kts` — **jamás** mediante detección dinámica del entorno.
+- **Lecciones Forenses Aplicadas sobre `Switchr v5.0`:**
+  1. **Erradicación total de telemetría y red:** Se eliminan Crashlytics, Fabric, SDKs HTTP y todo permiso de red.
+  2. **Sustitución de APIs deprecadas:** Se elimina el polling obsoleto de `ActivityManager.getRunningTasks()` en favor de un motor MRU reactivo (`AccessibilityService` + `UsageStatsManager`).
+  3. **Corrección del bug `return-void` en Apps Fijadas (`TKT-003`):** Cuando una app fijada aparece también en recientes, jamás debe abortarse la construcción de la lista; debe deduplicarse preservando orden y prioridad sin truncar el historial.
+  4. **Ventanas modernas de sistema:** Todo overlay de triggers y conmutación vive bajo `WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY` (sin `SYSTEM_ALERT_WINDOW` legado).
+
+---
+
+## 2. Invariante 1 — Privacidad Absoluta, Cero Red y Cero Exfiltración
+
+1. **Prohibición Absoluta de Permisos de Red y Visibilidad Universal:**
+   - **Cero** `android.permission.INTERNET`.
+   - **Cero** `android.permission.ACCESS_NETWORK_STATE`.
+   - **Cero** `android.permission.QUERY_ALL_PACKAGES`.
+   - Esta prohibición aplica al manifiesto fuente (`app/src/main/AndroidManifest.xml`), al manifiesto fusionado (`processDebugManifest`) y al APK final (auditado fail-closed por `ManifestSecurityTest` y por `aapt2 dump permissions` en `scripts/verify.sh --check-apk`).
+2. **Cero Telemetría:** Prohibido incluir analytics, crash reporters remotos, clientes HTTP, WebSockets o `WebView` con acceso a red.
+3. **Aislamiento de Backups y Transferencias:**
+   - `android:allowBackup="false"` obligatorio en `<application>`.
+   - `android:dataExtractionRules="@xml/data_extraction_rules"` obligatorio excluyendo todos los dominios (`root`, `file`, `database`, `sharedpref`, `external`) tanto en `<cloud-backup>` como en `<device-transfer>`.
+4. **Visibilidad Explícita de Paquetes (`<queries>`):**
+   - Toda consulta a apps instaladas en `targetSdk >= 30` debe declararse explícitamente mediante `<queries>` en `AndroidManifest.xml`:
+     - Intent `android.intent.action.MAIN` + categoría `android.intent.category.LAUNCHER` (para `StandardController` y motor MRU).
+     - En `TKT-004`, los 5 intents estándar de Icon Packs (`org.adw.launcher.THEMES`, `com.novalauncher.THEME`, `com.anddoes.launcher.THEME`, `com.teslacoilsw.launcher.THEME`, `com.fede.launcher.THEME_ICONPACK`).
+
+---
+
+## 3. Invariante 2 — Separación Estricta de UI (Compose M3 vs. Views/Canvas 120 Hz)
+
+1. **Superficie Settings, Editor Visual y Onboarding (`Activity` UI — `TKT-006`):**
+   - Construida exclusivamente con **Jetpack Compose + Material 3 Dynamic Color** bajo el paquete `com.switchr.app.ui.*`.
+   - Debe observar el estado del servicio mediante APIs lifecycle-aware (`collectAsStateWithLifecycle()`).
+2. **Superficie Triggers y Overlays en Tiempo Real (`TYPE_ACCESSIBILITY_OVERLAY` — `TKT-002`, `TKT-005`, `TKT-008`):**
+   - Construida **exclusivamente** con `android.view.View` + `android.graphics.Canvas` nativos optimizados para **120 Hz (`8.33 ms`/frame)**, físicas `SpringAnimation`, scroll `OverScroller` con stretch overscroll nativo de Android 12+ y háptica LRA del Pixel 9 (`PRIMITIVE_TICK`, `PRIMITIVE_LOW_TICK`, `PRIMITIVE_CLICK`, `PRIMITIVE_THUD`).
+   - **Prohibición estricta de `ComposeView`** dentro de `SwitchrAccessibilityService` y en cualquier overlay de `TYPE_ACCESSIBILITY_OVERLAY`.
+   - **Cero I/O, cero decodificación de bitmaps y cero asignaciones pesadas** dentro de `onDraw()` o `onTouchEvent()`.
+
+---
+
+## 4. Invariante 3 — Política de Accesibilidad, Triggers y Coexistencia con Gestos (`TKT-002`)
+
+1. **Frontera Estricta de Privacidad en `SwitchrAccessibilityService`:**
+   - `android:canRetrieveWindowContent="true"`, `android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows"` y `android:accessibilityEventTypes="typeWindowStateChanged|typeWindowsChanged"` se habilitan **única y exclusivamente** para consultar geometría de ventanas del sistema mediante `getWindows()` (`AccessibilityWindowInfo.TYPE_INPUT_METHOD` para altura/visibilidad del teclado IME en `1B`, y `TYPE_APPLICATION` para detección de pantalla completa o dividida).
+   - **Prohibición absoluta** de invocar `rootInActiveWindow`, `getRootInActiveWindow()`, `event.source`, `getSource()`, `findAccessibilityNodeInfos*` o inspeccionar árboles/texto de `AccessibilityNodeInfo` del usuario (auditado automáticamente en `ManifestSecurityTest`).
+   - El `companion object` de `SwitchrAccessibilityService` **jamás** debe retener referencias a `Context`, `Service` o `View`; solo expone `StateFlow<ServiceConnectionState>` inmutable.
+   - Los eventos de ciclo de vida y teardown (`onUnbind` / `onDestroy`) están coordinados mediante un token monotónico `sessionId` (`AccessibilitySessionCoordinator`) para impedir que un teardown tardío de una instancia previa sobrescriba una sesión activa nueva y garantizar `0` excepciones propagadas ante fallos del renderer.
+2. **Coexistencia con Gestos del Sistema (Predictive Back / `EdgeBackGestureHandler`):**
+   - Franja activa de Switchr sobre los **2/3 superiores** del borde (`~612 dp` en Pixel 9) vía `TYPE_ACCESSIBILITY_OVERLAY`, dejando intacto el **1/3 inferior** para Predictive Back nativo.
+   - Plan B calibrable vía `setTouchExplorationPassthroughRegion` / `setGestureDetectionPassthroughRegion` si SystemUI intercepta por encima de `200 dp`.
+3. **Mejoras Aprobadas de Triggers (`1B`, `1C`, `5A`, `5B`):**
+   - **`1B` (`Trim above IME`):** Modos `DISABLED | HIDE | TRIM_ABOVE_IME` recortando dinámicamente la franja activa por encima del teclado Gboard y restaurándola al cerrarse (*liveness* garantizado vía `TYPE_WINDOWS_CHANGED`).
+   - **`1C` (Bordes Independientes Izq./Der.):** Soporte de roles (`Slide` vs. `Slidebar` directa) y sets de Apps Fijadas compartidos o diferenciados por `EdgeSide` (`LEFT`, `RIGHT`).
+   - **`5A` (Whitelist Granular por Borde):** Evaluación `O(1)` en memoria (`NONE | LEFT_ONLY | RIGHT_ONLY | BOTH`) para convivir con *Navigation Drawers*.
+   - **`5B` (Perfiles Vertical / Horizontal):** Posición, altura y grosor independientes para `portrait` vs. `landscape`, más opción de auto-pausa en horizontal/juegos.
+
+---
+
+## 5. Invariante 4 — Motor MRU Híbrido, Icon Packs, Acentos `Palette` y Overrides (`TKT-003`, `TKT-004`)
+
+1. **Motor MRU Híbrido (`TKT-003`):**
+   - Actualización reactiva ante `TYPE_WINDOW_STATE_CHANGED` filtrando IME, SystemUI, overlays propios y actividades no lanzables, con persistencia en DataStore.
+   - Fallback/bootstrap mediante `UsageStatsManager` (`UsageEvents.Event.ACTIVITY_RESUMED`) validado previamente con `AppOpsManager`.
+   - Catálogo de acciones nativas de `AccessibilityService` sin root: `HOME`, `BACK`, `RECENTS`, `LOCK_SCREEN`, `TOGGLE_SPLIT_SCREEN` + lanzamiento adyacente (`FLAG_ACTIVITY_LAUNCH_ADJACENT`).
+2. **Motor de Icon Packs (`TKT-004`):**
+   - Parser dual de `appfilter.xml` (`res/xml/` compilado + `assets/` crudo + soporte `<calendar>`), composición `PorterDuff` (`iconback`/`scale`/`iconmask`/`iconupon`), fallback `AdaptiveIconDrawable`/Material You, escucha `LauncherApps.Callback` y doble caché (`LruCache` + disco).
+   - **`2A` (`Palette` en Background):** Extracción asíncrona fuera del hilo UI del color de acento dominante (`accentColorArgb`) cacheado junto al bitmap.
+   - **`2D` (Override Individual por App):** Mapeo manual `ComponentName -> drawableName` persistido en DataStore con invalidación selectiva y fallback limpio ante actualizaciones o desinstalaciones.
+
+---
+
+## 6. Invariante 5 — Máquina de Estados, `SwitcherRenderer`, 120 Hz y Power-Features (`TKT-005`, `TKT-008`)
+
+1. **Máquina de Estados Pura y Contrato `SwitcherRenderer` (`TKT-005`):**
+   - Estados determinísticos: `IDLE → EDGE_TRACKING → SLIDE_ACTIVE ↔ SHUFFLE_BUMP → EDGE_DWELL → SLIDEBAR_OPEN → COMMIT / CANCEL`.
+   - `Live Switching` con debounce de `110 ms` y rollback automático a `App_0` ante `CANCEL`.
+   - 3 presets visuales de `Slide`: `Material You Tonal`, `Frosted Glass` y `Pure Icon`.
+   - Contrato desacoplado `SwitcherRenderer` operando sobre modelos inmutables (`SwitcherRenderState` con copia defensiva de `items` y validación estricta de `anchorY`, `morphProgress`, `closeGestureProgress` y `selectedIndex`, más `SwitcherItemModel` con validación de `packageName`, `unreadBadgeCount`, `AppPair` no degenerado y `taskId`).
+2. **Reglas de Gestos Direccionales en `Slide`:**
+   - **Cruzar al borde opuesto (`Swipe to opposite edge`):** **SIEMPRE fijo = `CLOSE_APP`** vía `PrivilegedController` (degradación limpia sin crashes ni bloqueo cuando Shizuku no está activo).
+   - **Deslizar hacia abajo (`Swipe Down`):** Configurable; default = **`HOME`**.
+   - **Deslizar hacia arriba (`Swipe Up`):** Configurable; default = **`NONE`**.
+   - **Catálogo configurable para Arriba/Abajo:** `NONE`, `HOME`, `BACK`, `RECENTS`, `OPEN_SLIDEBAR`, `LOCK_SCREEN`.
+3. **Mejoras de Renderizado y Experiencia (`1A`, `1D`, `2B`, `2C`, `2E`, `3A`–`3C`):**
+   - **`1A` (`Quick Flip` `<100 ms`):** Flick rápido (`<~80 ms`) sin shuffle conmuta directo a `App_1` con micro-destello y `PRIMITIVE_TICK` (`triggerQuickFlipFeedback`).
+   - **`1D` (`Slidebar` Scrollable Anclada al Pulgar + *Bottom-Up*):** Cápsula alineada a `downY` clampada en pantalla, orden *bottom-up* opcional, scroll inercial 120 Hz (`OverScroller` + stretch overscroll + *fading edges*), auto-scroll continuo a `~48 dp` de los extremos, zoom `1.18x`, píldora lateral con nombre y ancla `Home` fija.
+   - **`2B` (*Morphing* `Slide → Slidebar`):** Transición física continua Shared-Bounds (`SpringAnimation` 120 Hz, `morphProgress` en `0f..1f`).
+   - **`2C` (Feedback Progresivo de Cierre):** Interpolación continua (`closeGestureProgress` en `0f..1f`) hacia `errorContainer` + ícono `✕` + pulso háptico `PRIMITIVE_THUD`.
+   - **`2E` (Micro-Badges Locales):** `SwitchrNotificationListenerService` opcional (estrictamente `0` `INTERNET`) exponiendo `StateFlow<Map<String, Int>>` para `unreadBadgeCount`.
+   - **`3A` (Acciones Directas en `Slidebar`):** Swipe horizontal para cerrar/remover app y *long-press* popover (*Fijar/Desfijar*, *Pantalla Dividida*, *Info de la App*).
+   - **`3B` (*App Pairs*):** Pares de apps fijadas (`secondaryPackageName != packageName`) lanzadas en pantalla dividida.
+   - **`3C` (Búsqueda Rápida `🔍`):** Botón discreto opcional en `Slidebar` para filtrar y abrir apps instaladas instantáneamente.
+
+---
+
+## 7. Invariante 6 — Contrato `PrivilegedController` y Resiliencia Shizuku (`TKT-007`)
+
+1. **Modo Estándar por Defecto:**
+   - `StandardController` es la implementación activa por defecto y no requiere Shizuku ni privilegios especiales.
+   - Usa el seam puro `AppLaunchStrategy` para mantener la lógica de lanzamiento desacoplada y testeable en JVM pura sin `android.jar` mockeado.
+   - `closeApp` retorna `CloseAppResult.UnsupportedInStandardMode` y `queryRunningPackages` retorna `emptySet()` de forma segura.
+2. **Shizuku Opt-In con *Circuit Breaker* (`TKT-007` — `4A`–`4C`):**
+   - `ShizukuController` (detrás de `PrivilegedController`) es estrictamente opt-in y debe implementar un *circuit breaker* que atrape `LinkageError`, `DeadObjectException` y `SecurityException` en Android 17 (API 37), degradando inmediatamente a `StandardController` con `0` crashes.
+   - **`4A`:** Lanzamiento privilegiado eliminando la pausa `stop-app-switches` de 5s post-Home.
+   - **`4B`:** Consulta acotada con caché TTL corta de apps vivas en RAM para `isRunningInMemory`.
+   - **`4C`:** Cierre completo (`force-stop` + `removeTask(taskId)` cuando esté soportado en API 37, degradando limpio a `force-stop`).
+
+---
+
+## 8. Invariante 7 — Toolchain Docker Determinístico, Serialización `flock` y Gobernanza
+
+1. **Compilación y Verificación Hermética:**
+   - Toda compilación, lint, tests unitarios y auditoría de permisos ocurre dentro de Docker (`Dockerfile.build`: Ubuntu 24.04, JDK 21, Gradle `8.13` verificado por SHA-256, Android SDK `platforms;android-36`, `build-tools;36.0.0`, `platform-tools`, con `android.builder.sdkDownload=false`).
+   - Gate oficial único: `bash scripts/verify.sh` (ejecuta `bash -n`, construye/reutiliza imagen por SHA-256 de `Dockerfile.build`, serializa acceso a `switchr-gradle-cache` en el host mediante `flock -w 240`, ejecuta `./gradlew --no-daemon --build-cache testDebugUnitTest lintDebug assembleDebug` con re-ejecución garantizada de `Test` sin falsos `UP-TO-DATE`/`FROM-CACHE`, y valida el APK con `verify.sh --check-apk`).
+2. **Despliegue Desacoplado:**
+   - El despliegue a Google Pixel 9 por ADB WiFi se realiza exclusivamente vía `bash scripts/deploy.sh` envolviendo `/usr/local/lib/android-platform-tools/adb` con validación fail-closed de flags, puertos `1..65535` y respuestas de estado/instalación.
+3. **Portabilidad y Worktrees:**
+   - Prohibido hardcodear rutas absolutas del repositorio en scripts, configuración Gradle o tests.
+   - Prohibido incluir `.agents` o `AGENTS.md` en `.gitignore` (el aislamiento de herramientas de agentes vive exclusivamente en `.git/info/exclude`).

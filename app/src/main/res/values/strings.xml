@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Switchr</string>
+    <string name="accessibility_service_label">Switchr Edge Switcher</string>
+    <string name="accessibility_service_summary">Detects active app transitions and system window bounds for edge gestures.</string>
+    <string name="accessibility_service_description">Switchr uses Accessibility exclusively to detect foreground app changes, query system window geometry for keyboard coexistence, and draw edge-switcher overlays. It has zero network access and never reads screen text or UI node content.</string>
+    <string name="main_privacy_badge">100% Offline • Zero Network Permissions</string>
+    <string name="main_service_connected">Accessibility Service: Connected</string>
+    <string name="main_service_disconnected">Accessibility Service: Disconnected</string>
+    <string name="main_last_package_label">Last foreground package: %1$s</string>
+    <string name="main_last_package_none">None recorded yet</string>
+    <string name="main_open_accessibility_settings">Open Accessibility Settings</string>
+</resources>
