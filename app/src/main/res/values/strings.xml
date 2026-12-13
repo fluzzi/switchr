@@ -103,4 +103,30 @@
     <string name="mru_switcher_preview_line">Combined %1$s (%2$d): %3$s</string>
     <string name="mru_bool_yes">Yes</string>
     <string name="mru_bool_no">No</string>
+
+    <string name="iconpack_card_title">Icon Packs, PorterDuff &amp; Accent Cache (2A/2D)</string>
+    <string name="iconpack_status_summary">Hydrated: %1$s • Installed packs: %2$d • Active: %3$s</string>
+    <string name="iconpack_system_default">System Default</string>
+    <string name="iconpack_persistence_degraded">Storage warning: Icon Pack DataStore persistence degraded</string>
+    <string name="iconpack_rescan_packs">Rescan Packs</string>
+    <string name="iconpack_monochrome_toggle">Material You Monochrome Fallback (API 33+)</string>
+    <string name="iconpack_appfilter_summary">appfilter.xml [%1$s]: items=%2$d • cal=%3$d • backs=%4$d • mask=%5$s • upon=%6$s • scale=%7$.2f • drawables=%8$d</string>
+    <string name="iconpack_cache_summary">RAM hits=%1$d misses=%2$d evict=%3$d (%4$d entries, %5$d KB) • Disk hits=%6$d misses=%7$d writes=%8$d corrupt=%9$d</string>
+    <string name="iconpack_ui_io_summary">UI-thread I/O violations: %1$d • Last RAM peek: %2$s</string>
+    <string name="iconpack_evict_ram_only">Evict RAM Only</string>
+    <string name="iconpack_clear_ram_disk">Clear RAM + Disk</string>
+    <string name="iconpack_verify_zero_io">Verify 0 UI-Thread I/O</string>
+    <string name="iconpack_peek_ok">OK (%1$d/%2$d RAM hits)</string>
+    <string name="iconpack_peek_none">Not checked</string>
+    <string name="iconpack_preview_header">Resolved Icon &amp; 2A Accent Preview (Up to 6)</string>
+    <string name="iconpack_preview_empty">No apps available for icon preview yet</string>
+    <string name="iconpack_preview_row_meta">Origin: %1$s • Tier: %2$s • Accent: %3$s%4$s</string>
+    <string name="iconpack_override_fallback_suffix"> (Override Fallback)</string>
+    <string name="iconpack_btn_pick_override">Pick Override</string>
+    <string name="iconpack_btn_force_system">Force System</string>
+    <string name="iconpack_btn_clear_override">Clear Override</string>
+    <string name="iconpack_picker_title">Pick Drawable Override: %1$s</string>
+    <string name="iconpack_picker_search_label">Search pack drawables</string>
+    <string name="iconpack_picker_empty">No matching drawables found</string>
+    <string name="iconpack_picker_close">Close</string>
 </resources>

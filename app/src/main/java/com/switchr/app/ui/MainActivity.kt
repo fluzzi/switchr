@@ -1,13 +1,17 @@
 package com.switchr.app.ui
 
 import android.content.Intent
+import android.graphics.Bitmap
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -15,9 +19,13 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -25,26 +33,39 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.switchr.app.R
+import com.switchr.app.iconpack.AppIconOverride
+import com.switchr.app.iconpack.CachedAppIcon
+import com.switchr.app.iconpack.IconPackRepository
+import com.switchr.app.iconpack.IconPackRuntimeSnapshot
+import com.switchr.app.iconpack.NormalizedComponent
+import com.switchr.app.iconpack.SwitchrIconPackStoreProvider
 import com.switchr.app.model.EdgeSide
 import com.switchr.app.mru.MruEngine
 import com.switchr.app.mru.MruRuntimeCommand
@@ -68,12 +89,16 @@ import com.switchr.app.trigger.OrientationTriggerProfile
 import com.switchr.app.trigger.PinnedSetBinding
 import com.switchr.app.trigger.PinnedSetSlot
 import com.switchr.app.trigger.ScreenOrientation
+import java.util.Locale
 import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val mruEngine: MruEngine by lazy {
         SwitchrMruStoreProvider.getOrCreateEngine(applicationContext)
+    }
+    private val iconPackRepository: IconPackRepository<Bitmap> by lazy {
+        SwitchrIconPackStoreProvider.getOrCreateRepository(applicationContext)
     }
     private val fallbackController: StandardController by lazy {
         StandardController(applicationContext)
@@ -89,17 +114,35 @@ class MainActivity : ComponentActivity() {
             val hydrated = mruEngine.hydrate()
             seedTriggerHubIfDisconnected(hydrated)
         }
+        lifecycleScope.launch {
+            val iconSnap = iconPackRepository.refreshInstalledPacks()
+            syncAccentsIfServiceDisconnected(iconSnap)
+        }
         setContent {
             SwitchrTheme {
                 val connectionState by SwitchrAccessibilityService.connectionState.collectAsStateWithLifecycle()
                 val triggerConfig by SwitchrAccessibilityService.triggerConfig.collectAsStateWithLifecycle()
                 val triggerDiagnostics by SwitchrAccessibilityService.triggerDiagnostics.collectAsStateWithLifecycle()
                 val mruState by SwitchrAccessibilityService.mruState.collectAsStateWithLifecycle()
+                val iconPackState by SwitchrAccessibilityService.iconPackState.collectAsStateWithLifecycle()
+
+                LaunchedEffect(
+                    iconPackState.isHydrated,
+                    iconPackState.resolvedAccentsByPackage,
+                    connectionState.isConnected,
+                ) {
+                    if (!connectionState.isConnected && iconPackState.isHydrated) {
+                        mruEngine.updateAccentColors(iconPackState.resolvedAccentsByPackage)
+                    }
+                }
+
                 MainStatusScreen(
                     connectionState = connectionState,
                     triggerConfig = triggerConfig,
                     triggerDiagnostics = triggerDiagnostics,
                     mruState = mruState,
+                    iconPackState = iconPackState,
+                    iconPackRepository = iconPackRepository,
                     ownPackageName = packageName,
                     onOpenAccessibilitySettings = {
                         runCatching {
@@ -215,6 +258,16 @@ class MainActivity : ComponentActivity() {
             val refreshed = mruEngine.refreshBootstrap()
             seedTriggerHubIfDisconnected(refreshed)
         }
+        lifecycleScope.launch {
+            val iconSnap = iconPackRepository.refreshInstalledPacks()
+            syncAccentsIfServiceDisconnected(iconSnap)
+        }
+    }
+
+    private suspend fun syncAccentsIfServiceDisconnected(snapshot: IconPackRuntimeSnapshot) {
+        if (!snapshot.isHydrated) return
+        if (SwitchrAccessibilityService.connectionState.value.isConnected) return
+        mruEngine.updateAccentColors(snapshot.resolvedAccentsByPackage)
     }
 
     private fun seedTriggerHubIfDisconnected(snapshot: MruRuntimeSnapshot) {
@@ -258,6 +311,8 @@ private fun MainStatusScreen(
     triggerConfig: EdgeTriggerConfig,
     triggerDiagnostics: EdgeTriggerDiagnosticsState,
     mruState: MruRuntimeSnapshot,
+    iconPackState: IconPackRuntimeSnapshot,
+    iconPackRepository: IconPackRepository<Bitmap>,
     ownPackageName: String,
     onOpenAccessibilitySettings: () -> Unit,
     onOpenUsageAccessSettings: () -> Unit,
@@ -314,6 +369,12 @@ private fun MainStatusScreen(
                     onTogglePin = onTogglePin,
                     onToggleBlacklist = onToggleBlacklist,
                     onCycleEdgeExclusion = onCycleEdgeExclusion,
+                )
+
+                IconPacksDiagnosticCard(
+                    iconPackState = iconPackState,
+                    mruState = mruState,
+                    iconPackRepository = iconPackRepository,
                 )
 
                 EmpiricalTelemetryCard(diagnostics = triggerDiagnostics)
@@ -681,6 +742,468 @@ private fun MruAndActionsCard(
                 }
             }
         }
+    }
+}
+
+private data class PreviewAppTarget(
+    val packageName: String,
+    val activityName: String?,
+    val label: String,
+    val component: NormalizedComponent,
+)
+
+@Composable
+private fun IconPacksDiagnosticCard(
+    iconPackState: IconPackRuntimeSnapshot,
+    mruState: MruRuntimeSnapshot,
+    iconPackRepository: IconPackRepository<Bitmap>,
+) {
+    val coroutineScope = rememberCoroutineScope()
+    val yesLabel = stringResource(R.string.mru_bool_yes)
+    val noLabel = stringResource(R.string.mru_bool_no)
+    val systemDefaultLabel = stringResource(R.string.iconpack_system_default)
+    val notCheckedLabel = stringResource(R.string.iconpack_peek_none)
+
+    var previewRefreshNonce by remember { mutableIntStateOf(0) }
+    var resolvedIcons by remember { mutableStateOf<Map<String, CachedAppIcon<Bitmap>>>(emptyMap()) }
+    var lastPeekStatus by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    var pickerTarget by remember { mutableStateOf<PreviewAppTarget?>(null) }
+    var searchQuery by remember { mutableStateOf("") }
+    var searchResults by remember { mutableStateOf<List<String>>(emptyList()) }
+
+    val previewTargets = remember(mruState.leftSwitcherItems, mruState.rightSwitcherItems, mruState.mruHistory) {
+        val seen = LinkedHashSet<String>()
+        val targets = ArrayList<PreviewAppTarget>(6)
+        val orderedItems = mruState.leftSwitcherItems + mruState.rightSwitcherItems
+        for (item in orderedItems) {
+            if (seen.add(item.packageName)) {
+                val act = item.activityName ?: "${item.packageName}.MainActivity"
+                val comp = runCatching { NormalizedComponent(item.packageName, act) }.getOrNull() ?: continue
+                targets += PreviewAppTarget(
+                    packageName = item.packageName,
+                    activityName = item.activityName,
+                    label = item.label,
+                    component = comp,
+                )
+                if (targets.size >= 6) break
+            }
+        }
+        if (targets.size < 6) {
+            for (entry in mruState.mruHistory) {
+                if (seen.add(entry.packageName)) {
+                    val act = entry.activityName ?: "${entry.packageName}.MainActivity"
+                    val comp = runCatching { NormalizedComponent(entry.packageName, act) }.getOrNull() ?: continue
+                    targets += PreviewAppTarget(
+                        packageName = entry.packageName,
+                        activityName = entry.activityName,
+                        label = entry.packageName,
+                        component = comp,
+                    )
+                    if (targets.size >= 6) break
+                }
+            }
+        }
+        targets
+    }
+
+    val structuralKeys = remember(previewTargets) {
+        previewTargets.map { it.packageName to it.activityName }
+    }
+
+    LaunchedEffect(
+        structuralKeys,
+        iconPackState.activePackPackageName,
+        iconPackState.activePackInfo?.versionCode,
+        iconPackState.themedMonochromeFallback,
+        iconPackState.overrides,
+        previewRefreshNonce,
+    ) {
+        if (previewTargets.isEmpty()) {
+            resolvedIcons = emptyMap()
+        } else {
+            val resolvedMap = LinkedHashMap<String, CachedAppIcon<Bitmap>>(previewTargets.size)
+            for (target in previewTargets) {
+                iconPackRepository.resolveAppIcon(target.packageName, target.activityName)?.let { cached ->
+                    resolvedMap[target.packageName] = cached
+                }
+            }
+            resolvedIcons = resolvedMap
+        }
+    }
+
+    LaunchedEffect(pickerTarget, iconPackState.activePackPackageName, searchQuery) {
+        val activePack = iconPackState.activePackPackageName
+        if (pickerTarget != null && activePack != null) {
+            searchResults = iconPackRepository.searchActivePackDrawables(searchQuery, limit = 40)
+        } else {
+            searchResults = emptyList()
+        }
+    }
+
+    val activePackLabel = iconPackState.activePackInfo?.let { "${it.label} (${it.packageName})" }
+        ?: iconPackState.activePackPackageName
+        ?: systemDefaultLabel
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.iconpack_card_title),
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Text(
+                text = stringResource(
+                    R.string.iconpack_status_summary,
+                    if (iconPackState.isHydrated) yesLabel else noLabel,
+                    iconPackState.installedPacks.size,
+                    activePackLabel,
+                ),
+                style = MaterialTheme.typography.bodySmall,
+            )
+            if (iconPackState.isPersistenceDegraded) {
+                Text(
+                    text = stringResource(R.string.iconpack_persistence_degraded),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+
+            OutlinedButton(
+                onClick = {
+                    coroutineScope.launch {
+                        iconPackRepository.refreshInstalledPacks()
+                        previewRefreshNonce++
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(text = stringResource(R.string.iconpack_rescan_packs))
+            }
+
+            SelectableOptionButton(
+                label = systemDefaultLabel,
+                selected = iconPackState.activePackPackageName == null,
+                modifier = Modifier.fillMaxWidth(),
+                onClick = {
+                    coroutineScope.launch {
+                        iconPackRepository.setActiveIconPack(null)
+                    }
+                },
+            )
+
+            iconPackState.installedPacks.forEach { pack ->
+                SelectableOptionButton(
+                    label = "${pack.label} (${pack.packageName})",
+                    selected = iconPackState.activePackPackageName == pack.packageName,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = {
+                        coroutineScope.launch {
+                            iconPackRepository.setActiveIconPack(pack.packageName)
+                        }
+                    },
+                )
+            }
+
+            SwitchRow(
+                label = stringResource(R.string.iconpack_monochrome_toggle),
+                checked = iconPackState.themedMonochromeFallback,
+                onCheckedChange = { enabled ->
+                    coroutineScope.launch {
+                        iconPackRepository.setThemedMonochromeFallback(enabled)
+                    }
+                },
+            )
+
+            Text(
+                text = stringResource(
+                    R.string.iconpack_appfilter_summary,
+                    iconPackState.activeFilterXmlOrigin.name,
+                    iconPackState.activeFilterItemCount,
+                    iconPackState.activeFilterCalendarCount,
+                    iconPackState.activeFilterBackCount,
+                    if (iconPackState.hasActiveMask) yesLabel else noLabel,
+                    if (iconPackState.hasActiveUpon) yesLabel else noLabel,
+                    iconPackState.activeScaleFactor,
+                    iconPackState.searchableDrawableCount,
+                ),
+                style = MaterialTheme.typography.bodySmall,
+            )
+
+            val metrics = iconPackState.cacheMetrics
+            Text(
+                text = stringResource(
+                    R.string.iconpack_cache_summary,
+                    metrics.ramHits,
+                    metrics.ramMisses,
+                    metrics.ramEvictions,
+                    metrics.ramEntries,
+                    metrics.ramBytes / 1024L,
+                    metrics.diskHits,
+                    metrics.diskMisses,
+                    metrics.diskWrites,
+                    metrics.diskCorruptRecovered,
+                ),
+                style = MaterialTheme.typography.bodySmall,
+            )
+
+            val peekDisplay = lastPeekStatus?.let { (hits, total) ->
+                stringResource(R.string.iconpack_peek_ok, hits, total)
+            } ?: notCheckedLabel
+            Text(
+                text = stringResource(
+                    R.string.iconpack_ui_io_summary,
+                    metrics.uiThreadIoViolations,
+                    peekDisplay,
+                ),
+                style = MaterialTheme.typography.bodySmall,
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        coroutineScope.launch {
+                            iconPackRepository.evictMemoryCacheOnly()
+                            previewRefreshNonce++
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.iconpack_evict_ram_only),
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+                OutlinedButton(
+                    onClick = {
+                        coroutineScope.launch {
+                            iconPackRepository.clearCaches()
+                            previewRefreshNonce++
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.iconpack_clear_ram_disk),
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+            }
+
+            FilledTonalButton(
+                onClick = {
+                    var ramHits = 0
+                    for (target in previewTargets) {
+                        if (iconPackRepository.peekMemoryIcon(target.packageName, target.activityName) != null) {
+                            ramHits++
+                        }
+                    }
+                    lastPeekStatus = ramHits to previewTargets.size
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(text = stringResource(R.string.iconpack_verify_zero_io))
+            }
+
+            HorizontalDivider()
+
+            Text(
+                text = stringResource(R.string.iconpack_preview_header),
+                style = MaterialTheme.typography.labelLarge,
+            )
+
+            if (previewTargets.isEmpty()) {
+                Text(
+                    text = stringResource(R.string.iconpack_preview_empty),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            } else {
+                previewTargets.forEach { target ->
+                    val cached = resolvedIcons[target.packageName]
+                    val accentHex = cached?.let { String.format(Locale.US, "#%08X", it.accentColorArgb) }
+                        ?: stringResource(R.string.spike_value_none)
+                    val fallbackSuffix = if (cached?.overrideFallbackActive == true) {
+                        stringResource(R.string.iconpack_override_fallback_suffix)
+                    } else {
+                        ""
+                    }
+
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = MaterialTheme.shapes.small,
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                val boxBg = cached?.let { Color(it.accentColorArgb).copy(alpha = 0.25f) }
+                                    ?: MaterialTheme.colorScheme.surface
+                                Box(
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .background(boxBg, RoundedCornerShape(12.dp))
+                                        .padding(6.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (cached != null) {
+                                        Image(
+                                            bitmap = cached.bitmap.asImageBitmap(),
+                                            contentDescription = target.label,
+                                            modifier = Modifier.fillMaxSize(),
+                                        )
+                                    }
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = stringResource(
+                                            R.string.mru_app_row_title,
+                                            target.label,
+                                            target.packageName,
+                                        ),
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                    Text(
+                                        text = stringResource(
+                                            R.string.iconpack_preview_row_meta,
+                                            cached?.resolutionOrigin?.name ?: notCheckedLabel,
+                                            cached?.cacheTier?.name ?: notCheckedLabel,
+                                            accentHex,
+                                            fallbackSuffix,
+                                        ),
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        searchQuery = ""
+                                        pickerTarget = target
+                                    },
+                                    enabled = iconPackState.activePackPackageName != null,
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.iconpack_btn_pick_override),
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        coroutineScope.launch {
+                                            iconPackRepository.setAppOverride(
+                                                component = target.component,
+                                                override = AppIconOverride.ForceSystemDefault,
+                                            )
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.iconpack_btn_force_system),
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        coroutineScope.launch {
+                                            iconPackRepository.clearAppOverride(target.component)
+                                        }
+                                    },
+                                    enabled = target.component in iconPackState.overrides,
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.iconpack_btn_clear_override),
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val currentPickerTarget = pickerTarget
+    val activePack = iconPackState.activePackPackageName
+    if (currentPickerTarget != null && activePack != null) {
+        AlertDialog(
+            onDismissRequest = { pickerTarget = null },
+            title = {
+                Text(text = stringResource(R.string.iconpack_picker_title, currentPickerTarget.label))
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        label = { Text(text = stringResource(R.string.iconpack_picker_search_label)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (searchResults.isEmpty()) {
+                        Text(
+                            text = stringResource(R.string.iconpack_picker_empty),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 260.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            searchResults.forEach { drawableName ->
+                                OutlinedButton(
+                                    onClick = {
+                                        val selectedTarget = currentPickerTarget
+                                        pickerTarget = null
+                                        coroutineScope.launch {
+                                            iconPackRepository.setAppOverride(
+                                                component = selectedTarget.component,
+                                                override = AppIconOverride.CustomPackDrawable(
+                                                    packPackageName = activePack,
+                                                    drawableName = drawableName,
+                                                ),
+                                            )
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(text = drawableName, style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { pickerTarget = null }) {
+                    Text(text = stringResource(R.string.iconpack_picker_close))
+                }
+            },
+        )
     }
 }
 

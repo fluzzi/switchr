@@ -1033,4 +1033,85 @@ class MruEngineTest {
         assertTrue(engine.pinApp(PinnedSetSlot.SHARED, nova) is MruMutationResult.ValidationRejected)
         engine.close()
     }
+
+    @Test
+    fun updateAccentColorsPerformsCompleteReplacementAndUninstallPrunesStaleAccents() = runTest {
+        val chrome = "com.android.chrome"
+        val telegram = "org.telegram.messenger"
+        val signal = "org.signal.android"
+        val nova = "com.teslacoilsw.launcher"
+        val catalog = FakeCatalog(standardCatalog(chrome, telegram, signal))
+        val homeResolver = FakeHomeResolver(setOf(nova))
+        val persistence = FakePersistenceStore(
+            MruPersistedState(
+                mruEntries = listOf(
+                    MruEntry(chrome, lastActiveEpochMs = 3000L),
+                    MruEntry(telegram, lastActiveEpochMs = 2000L),
+                    MruEntry(signal, lastActiveEpochMs = 1000L),
+                ),
+                pinnedApps = PinnedAppsConfig(
+                    sharedPinned = listOf(PinnedItemSpec(chrome, secondaryPackageName = signal)),
+                ),
+            ),
+        )
+        val engine = MruEngine(
+            ownPackageName = "com.switchr.app",
+            catalog = catalog,
+            imeResolver = FakeImeResolver(),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = persistence,
+            homeResolver = homeResolver,
+            clock = { 4000L },
+            engineScope = backgroundScope,
+        )
+        engine.hydrate()
+
+        val initialWrites = persistence.writeStateCount
+        val initialMruWrites = persistence.writeMruCount
+
+        // 1. Initial accent population filters out ownPackageName and CATEGORY_HOME packages.
+        engine.updateAccentColors(
+            mapOf(
+                chrome to 0xFF112233.toInt(),
+                telegram to 0xFF445566.toInt(),
+                "com.switchr.app" to 0xFFAAAAAA.toInt(),
+                nova to 0xFFBBBBBB.toInt(),
+            ),
+        )
+        assertEquals(initialWrites, persistence.writeStateCount)
+        assertEquals(initialMruWrites, persistence.writeMruCount)
+
+        val snap1 = engine.state.value
+        assertEquals(0xFF112233.toInt(), snap1.leftSwitcherItems.first { it.packageName == chrome && it.isAppPair }.accentColorArgb)
+        assertEquals(0xFF445566.toInt(), snap1.leftSwitcherItems.first { it.packageName == telegram }.accentColorArgb)
+        assertNull(snap1.leftSwitcherItems.first { it.packageName == signal }.accentColorArgb)
+        assertEquals(0xFF112233.toInt(), snap1.quickSwitchTarget?.accentColorArgb)
+
+        // 2. Complete replacement (omitting chrome) purges chrome's stale accent immediately.
+        engine.updateAccentColors(
+            mapOf(
+                telegram to 0xFFABCDEF.toInt(),
+                signal to 0xFF654321.toInt(),
+            ),
+        )
+        val snap2 = engine.state.value
+        assertNull(snap2.leftSwitcherItems.first { it.packageName == chrome && it.isAppPair }.accentColorArgb)
+        assertNull(snap2.quickSwitchTarget?.accentColorArgb)
+        assertEquals(0xFFABCDEF.toInt(), snap2.leftSwitcherItems.first { it.packageName == telegram }.accentColorArgb)
+        assertEquals(0xFF654321.toInt(), snap2.leftSwitcherItems.first { it.packageName == signal }.accentColorArgb)
+
+        // 3. Uninstalling telegram removes it and clears cached accent even if re-installed before accent re-resolves.
+        catalog.snapshot = standardCatalog(chrome, signal)
+        engine.onPackageRemoved(telegram)
+        catalog.snapshot = standardCatalog(chrome, telegram, signal)
+        engine.onPackageAdded(telegram)
+        engine.recordWindowStateChanged(
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 1,
+            eventPackageName = telegram,
+            observedWindows = listOf(ObservedWindow(1, WindowKind.APPLICATION, ScreenRect(0, 0, 1080, 2400))),
+        )
+        assertNull(engine.state.value.leftSwitcherItems.first { it.packageName == telegram }.accentColorArgb)
+        engine.close()
+    }
 }

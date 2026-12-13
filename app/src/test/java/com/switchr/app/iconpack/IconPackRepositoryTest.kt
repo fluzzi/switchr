@@ -1,0 +1,768 @@
+@file:OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+
+package com.switchr.app.iconpack
+
+import com.switchr.app.mru.CatalogSnapshot
+import com.switchr.app.mru.ImePackageResolver
+import com.switchr.app.mru.LaunchableAppCatalog
+import com.switchr.app.mru.LaunchableAppInfo
+import com.switchr.app.mru.MruEngine
+import com.switchr.app.mru.MruEntry
+import com.switchr.app.mru.MruPersistedState
+import com.switchr.app.mru.MruPersistenceStore
+import com.switchr.app.mru.PinnedAppsConfig
+import com.switchr.app.mru.PinnedItemSpec
+import com.switchr.app.mru.UsageResumeEvent
+import com.switchr.app.mru.UsageStatsGateway
+import com.switchr.app.mru.UsageStatsPermissionState
+import java.io.File
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class IconPackRepositoryTest {
+
+    @Rule
+    @JvmField
+    val tempFolder = TemporaryFolder()
+
+    private class FakeBitmap(
+        val label: String,
+        val widthPx: Int,
+        val heightPx: Int,
+        val pixels: IntArray,
+    )
+
+    private class FakeBitmapCodec : BitmapCodecPort<FakeBitmap> {
+        override fun decodeFromBytes(
+            bytes: ByteArray,
+            expectedWidthPx: Int,
+            expectedHeightPx: Int,
+        ): RawBitmapData<FakeBitmap>? {
+            val buf = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
+            if (bytes.size < 12) return null
+            val labelLen = buf.getInt()
+            if (labelLen < 0 || labelLen > 1024) return null
+            val labelBytes = ByteArray(labelLen)
+            buf.get(labelBytes)
+            val w = buf.getInt()
+            val h = buf.getInt()
+            if (w <= 0 || h <= 0 || buf.remaining() != w * h * 4) return null
+            val px = IntArray(w * h)
+            for (i in px.indices) {
+                px[i] = buf.getInt()
+            }
+            val bmp = FakeBitmap(String(labelBytes, Charsets.UTF_8), w, h, px)
+            return RawBitmapData(bmp, w, h, px)
+        }
+
+        override fun encodeToBytes(bitmap: FakeBitmap): ByteArray {
+            val labelBytes = bitmap.label.toByteArray(Charsets.UTF_8)
+            val buf = ByteBuffer.allocate(12 + labelBytes.size + bitmap.pixels.size * 4)
+                .order(ByteOrder.BIG_ENDIAN)
+            buf.putInt(labelBytes.size)
+            buf.put(labelBytes)
+            buf.putInt(bitmap.widthPx)
+            buf.putInt(bitmap.heightPx)
+            for (p in bitmap.pixels) {
+                buf.putInt(p)
+            }
+            return buf.array()
+        }
+
+        override fun estimateByteSize(bitmap: FakeBitmap, widthPx: Int, heightPx: Int): Long =
+            (bitmap.pixels.size.toLong() * 4L).coerceAtLeast(256L)
+    }
+
+    private class FakePackGateway : ExternalIconPackGateway<FakeBitmap> {
+        var packs: List<IconPackInfo> = emptyList()
+        val filtersByPack = LinkedHashMap<String, AppFilterDefinition>()
+        val searchableByPack = LinkedHashMap<String, Set<String>>()
+        val drawablesByKey = LinkedHashMap<Pair<String, String>, RawBitmapData<FakeBitmap>>()
+        val loadPackDrawableCalls = AtomicInteger(0)
+        var onLoadDrawableHook: ((String, String) -> Unit)? = null
+
+        override fun discoverInstalledIconPacks(): List<IconPackInfo> = packs
+
+        override fun getPackVersionCode(packPackageName: String): Long? =
+            packs.firstOrNull { it.packageName == packPackageName }?.versionCode
+
+        override fun loadAppFilter(packPackageName: String): AppFilterDefinition =
+            filtersByPack[packPackageName] ?: AppFilterDefinition.EMPTY
+
+        override fun loadSearchableDrawableCatalog(
+            packPackageName: String,
+            appFilter: AppFilterDefinition,
+        ): Set<String> = searchableByPack[packPackageName] ?: appFilter.referencedDrawables
+
+        override fun hasPackDrawable(packPackageName: String, drawableName: String): Boolean =
+            (packPackageName to drawableName) in drawablesByKey
+
+        override fun loadPackDrawable(
+            packPackageName: String,
+            drawableName: String,
+            targetSizePx: Int,
+        ): RawBitmapData<FakeBitmap>? {
+            loadPackDrawableCalls.incrementAndGet()
+            onLoadDrawableHook?.invoke(packPackageName, drawableName)
+            return drawablesByKey[packPackageName to drawableName]
+        }
+    }
+
+    private class FakeSystemGateway : SystemAppIconGateway<FakeBitmap> {
+        val versionCodes = LinkedHashMap<String, Long>()
+        val icons = LinkedHashMap<String, RawBitmapData<FakeBitmap>>()
+        val monochromeIcons = LinkedHashMap<String, RawBitmapData<FakeBitmap>>()
+        val loadCalls = AtomicInteger(0)
+
+        override fun getInstalledAppVersionCode(packageName: String): Long? = versionCodes[packageName]
+
+        override fun loadSystemAppIcon(
+            packageName: String,
+            activityName: String?,
+            targetSizePx: Int,
+            preferMonochrome: Boolean,
+        ): RawBitmapData<FakeBitmap>? {
+            loadCalls.incrementAndGet()
+            return if (preferMonochrome) {
+                monochromeIcons[packageName] ?: icons[packageName]
+            } else {
+                icons[packageName]
+            }
+        }
+    }
+
+    private class FakePersistence(
+        var config: IconPackPersistedConfig = IconPackPersistedConfig(),
+    ) : IconPackPersistenceStore {
+        var readError: Exception? = null
+        var writeError: Exception? = null
+        var readCount: Int = 0
+        var writeCount: Int = 0
+
+        override suspend fun readConfig(): IconPackPersistedConfig {
+            readCount++
+            readError?.let { throw it }
+            return config
+        }
+
+        override suspend fun writeConfig(config: IconPackPersistedConfig) {
+            writeCount++
+            writeError?.let { throw it }
+            this.config = config
+        }
+    }
+
+    private class FakeCalendarDayProvider(
+        var day: Int = 13,
+        var tag: String = "cal20261213",
+    ) : CalendarDayProvider {
+        override fun currentDayOfMonth(): Int = day
+        override fun currentCalendarTag(): String = tag
+    }
+
+    private fun solidBitmapData(
+        label: String,
+        argb: Int,
+        size: Int = 16,
+    ): RawBitmapData<FakeBitmap> {
+        val px = IntArray(size * size) { argb }
+        return RawBitmapData(FakeBitmap(label, size, size, px), size, size, px)
+    }
+
+    @Test
+    fun diskHitOnFreshRepoAndEvictMemoryOnlyRestores2AAccentsAndPropagatesToMru() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val diskDir = File(tempFolder.root, "disk_hit_2a")
+        val codec = FakeBitmapCodec()
+        val packPkg = "com.example.pack"
+        val chrome = "com.android.chrome"
+
+        val packGateway = FakePackGateway().apply {
+            packs = listOf(IconPackInfo(packPkg, "Example Pack", versionCode = 1L))
+            filtersByPack[packPkg] = AppFilterDefinition(
+                xmlOrigin = AppFilterXmlOrigin.RES_XML,
+                exactItems = mapOf(NormalizedComponent(chrome, "$chrome.Main") to "ic_chrome"),
+            )
+            drawablesByKey[packPkg to "ic_chrome"] = solidBitmapData("pack_chrome", 0xFF00AAFF.toInt())
+        }
+        val sysGateway = FakeSystemGateway().apply {
+            versionCodes[chrome] = 10L
+            icons[chrome] = solidBitmapData("sys_chrome", 0xFFFF0000.toInt())
+        }
+        val persistence = FakePersistence(IconPackPersistedConfig(activePackPackageName = packPkg))
+
+        // 1. Cold compute populates RAM + disk + resolvedAccentsByPackage
+        val repo1 = IconPackRepository(
+            packGateway = packGateway,
+            systemGateway = sysGateway,
+            bitmapCodec = codec,
+            iconCompositor = PureJvmArgbIconCompositor { w, h, px -> FakeBitmap("composed", w, h, px) },
+            persistence = persistence,
+            diskCache = FileIconDiskCache(diskDir, codec),
+            repositoryScope = backgroundScope,
+            ioDispatcher = dispatcher,
+            computeDispatcher = dispatcher,
+            targetIconSizePx = 192,
+        )
+        val cold = repo1.resolveAppIcon(chrome, "$chrome.Main")!!
+        assertEquals(CacheHitTier.COLD_COMPUTED, cold.cacheTier)
+        assertEquals(IconResolutionOrigin.PACK_DEDICATED, cold.resolutionOrigin)
+        assertEquals(1, packGateway.loadPackDrawableCalls.get())
+        val expectedAccent = cold.accentColorArgb
+        assertEquals(expectedAccent, repo1.state.value.resolvedAccentsByPackage[chrome])
+
+        // 2. evictMemoryCacheOnly() purges RAM & resolvedAccentsByPackage while leaving disk warm;
+        //    next resolve hits DISK_HIT with 0 gateway calls and restores resolvedAccentsByPackage!
+        repo1.evictMemoryCacheOnly()
+        assertNull(repo1.peekMemoryIcon(chrome, "$chrome.Main"))
+        assertTrue(repo1.state.value.resolvedAccentsByPackage.isEmpty())
+
+        val diskHit1 = repo1.resolveAppIcon(chrome, "$chrome.Main")!!
+        assertEquals(CacheHitTier.DISK_HIT, diskHit1.cacheTier)
+        assertEquals(1, packGateway.loadPackDrawableCalls.get())
+        assertEquals(expectedAccent, diskHit1.accentColorArgb)
+        assertEquals(expectedAccent, repo1.state.value.resolvedAccentsByPackage[chrome])
+
+        // 3. Brand-new IconPackRepository over warm FileIconDiskCache hits DISK_HIT with 0 cold loads
+        //    and restores 2A accent into MruEngine.
+        val failingColdPackGateway = FakePackGateway().apply {
+            packs = listOf(IconPackInfo(packPkg, "Example Pack", versionCode = 1L))
+            filtersByPack[packPkg] = AppFilterDefinition(
+                xmlOrigin = AppFilterXmlOrigin.RES_XML,
+                exactItems = mapOf(NormalizedComponent(chrome, "$chrome.Main") to "ic_chrome"),
+            )
+            onLoadDrawableHook = { _, _ -> throw AssertionError("Cold pack drawable load must not run on DISK_HIT") }
+        }
+        val repo2 = IconPackRepository(
+            packGateway = failingColdPackGateway,
+            systemGateway = sysGateway,
+            bitmapCodec = codec,
+            iconCompositor = PureJvmArgbIconCompositor { w, h, px -> FakeBitmap("composed", w, h, px) },
+            persistence = persistence,
+            diskCache = FileIconDiskCache(diskDir, codec),
+            repositoryScope = backgroundScope,
+            ioDispatcher = dispatcher,
+            computeDispatcher = dispatcher,
+            targetIconSizePx = 192,
+        )
+        val freshDiskHit = repo2.resolveAppIcon(chrome, "$chrome.Main")!!
+        assertEquals(CacheHitTier.DISK_HIT, freshDiskHit.cacheTier)
+        assertEquals(expectedAccent, freshDiskHit.accentColorArgb)
+        assertEquals(expectedAccent, repo2.state.value.resolvedAccentsByPackage[chrome])
+        assertEquals(0, failingColdPackGateway.loadPackDrawableCalls.get())
+
+        val mruEngine = MruEngine(
+            catalog = object : LaunchableAppCatalog {
+                override fun queryLaunchableApps(): CatalogSnapshot = CatalogSnapshot(
+                    mapOf(chrome to LaunchableAppInfo(chrome, "$chrome.Main", "Chrome")),
+                )
+            },
+            imeResolver = object : ImePackageResolver {
+                override fun queryImePackages(): Set<String> = emptySet()
+            },
+            usageStatsGateway = object : UsageStatsGateway {
+                override fun checkPermission(): UsageStatsPermissionState = UsageStatsPermissionState.DENIED
+                override fun queryResumeEvents(beginEpochMs: Long, endEpochMs: Long): List<UsageResumeEvent> = emptyList()
+            },
+            persistence = object : MruPersistenceStore {
+                override suspend fun readState(): MruPersistedState =
+                    MruPersistedState(mruEntries = listOf(MruEntry(chrome, "$chrome.Main", 1000L)))
+                override suspend fun writeState(state: MruPersistedState) = Unit
+                override suspend fun writeMruEntries(entries: List<MruEntry>) = Unit
+            },
+            engineScope = backgroundScope,
+        )
+        mruEngine.hydrate()
+        mruEngine.updateAccentColors(repo2.state.value.resolvedAccentsByPackage)
+        assertEquals(expectedAccent, mruEngine.state.value.leftSwitcherItems.single().accentColorArgb)
+        mruEngine.close()
+    }
+
+    @Test
+    fun calendarMidnightRolloverInvalidatesPeekMemoryIconWithoutIoAndReloadsNextDay() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val calPkg = "com.google.android.calendar"
+        val packPkg = "com.example.pack"
+        val codec = FakeBitmapCodec()
+        val calendarProvider = FakeCalendarDayProvider(day = 13, tag = "cal20261213")
+        val diskDir = File(tempFolder.root, "cal_rollover")
+        var mainThreadIoTriggered = false
+
+        val packGateway = FakePackGateway().apply {
+            packs = listOf(IconPackInfo(packPkg, "Example Pack", 1L))
+            filtersByPack[packPkg] = AppFilterDefinition(
+                xmlOrigin = AppFilterXmlOrigin.ASSETS_XML,
+                packageCalendars = mapOf(calPkg to CalendarIconRule("calendar_")),
+            )
+            drawablesByKey[packPkg to "calendar_13"] = solidBitmapData("day13", 0xFF1976D2.toInt())
+            drawablesByKey[packPkg to "calendar_14"] = solidBitmapData("day14", 0xFFE64A19.toInt())
+        }
+        val repo = IconPackRepository(
+            packGateway = packGateway,
+            systemGateway = FakeSystemGateway().apply { versionCodes[calPkg] = 1L },
+            bitmapCodec = codec,
+            iconCompositor = PureJvmArgbIconCompositor { w, h, px -> FakeBitmap("composed", w, h, px) },
+            persistence = FakePersistence(IconPackPersistedConfig(activePackPackageName = packPkg)),
+            diskCache = FileIconDiskCache(diskDir, codec),
+            calendarDayProvider = calendarProvider,
+            mainThreadCheck = { mainThreadIoTriggered },
+            repositoryScope = backgroundScope,
+            ioDispatcher = dispatcher,
+            computeDispatcher = dispatcher,
+        )
+
+        val day13 = repo.resolveAppIcon(calPkg, null)!!
+        assertEquals("day13", day13.bitmap.label)
+        assertEquals(IconResolutionOrigin.PACK_CALENDAR, day13.resolutionOrigin)
+
+        // O(1) RAM peek even if mainThreadCheck is true (zero I/O violation!)
+        mainThreadIoTriggered = true
+        val peek13 = repo.peekMemoryIcon(calPkg, null)!!
+        assertEquals("day13", peek13.bitmap.label)
+        assertEquals(CacheHitTier.RAM_HIT, peek13.cacheTier)
+
+        // Cross midnight -> peekMemoryIcon immediately returns null without I/O and evicts stale RAM entry
+        calendarProvider.day = 14
+        calendarProvider.tag = "cal20261214"
+        assertNull(repo.peekMemoryIcon(calPkg, null))
+        assertEquals(0L, repo.state.value.cacheMetrics.uiThreadIoViolations)
+
+        mainThreadIoTriggered = false
+        val day14 = repo.resolveAppIcon(calPkg, null)!!
+        assertEquals("day14", day14.bitmap.label)
+        assertEquals(CacheHitTier.COLD_COMPUTED, day14.cacheTier)
+        assertEquals(0L, repo.state.value.cacheMetrics.uiThreadIoViolations)
+    }
+
+    @Test
+    fun reactivePrewarmCoversAppPairsWithoutFeedbackLoops() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appA = "com.app.a"
+        val appB = "com.app.b"
+        val appC = "com.app.c"
+        val appD = "com.app.d"
+        val packPkg = "com.example.pack"
+        val codec = FakeBitmapCodec()
+
+        val sysGateway = FakeSystemGateway().apply {
+            for (pkg in listOf(appA, appB, appC, appD)) {
+                versionCodes[pkg] = 1L
+                icons[pkg] = solidBitmapData("sys_$pkg", 0xFF33AA55.toInt())
+            }
+        }
+        val packGateway = FakePackGateway().apply {
+            packs = listOf(IconPackInfo(packPkg, "Pack", 1L))
+            filtersByPack[packPkg] = AppFilterDefinition(
+                xmlOrigin = AppFilterXmlOrigin.RES_XML,
+                exactItems = mapOf(
+                    NormalizedComponent(appA, "$appA.Main") to "ic_a",
+                    NormalizedComponent(appB, "$appB.Main") to "ic_b",
+                ),
+            )
+            drawablesByKey[packPkg to "ic_a"] = solidBitmapData("pack_a", 0xFF1565C0.toInt())
+            drawablesByKey[packPkg to "ic_b"] = solidBitmapData("pack_b", 0xFFD81B60.toInt())
+        }
+
+        val syncSupervisor = SupervisorJob(coroutineContext[Job])
+        val syncScope = CoroutineScope(coroutineContext + syncSupervisor)
+        val mruCatalog = object : LaunchableAppCatalog {
+            override fun queryLaunchableApps(): CatalogSnapshot = CatalogSnapshot(
+                listOf(appA, appB, appC, appD).associateWith {
+                    LaunchableAppInfo(it, "$it.Main", it)
+                },
+            )
+        }
+        val mruEngine = MruEngine(
+            catalog = mruCatalog,
+            imeResolver = object : ImePackageResolver { override fun queryImePackages(): Set<String> = emptySet() },
+            usageStatsGateway = object : UsageStatsGateway {
+                override fun checkPermission(): UsageStatsPermissionState = UsageStatsPermissionState.DENIED
+                override fun queryResumeEvents(beginEpochMs: Long, endEpochMs: Long): List<UsageResumeEvent> = emptyList()
+            },
+            persistence = object : MruPersistenceStore {
+                var persisted = MruPersistedState(
+                    mruEntries = listOf(MruEntry(appC, "$appC.Main", 1000L)),
+                    pinnedApps = PinnedAppsConfig(
+                        sharedPinned = listOf(PinnedItemSpec(appA, secondaryPackageName = appB)),
+                    ),
+                )
+                override suspend fun readState(): MruPersistedState = persisted
+                override suspend fun writeState(state: MruPersistedState) { persisted = state }
+                override suspend fun writeMruEntries(entries: List<MruEntry>) {
+                    persisted = persisted.copy(mruEntries = entries)
+                }
+            },
+            engineScope = syncScope,
+        )
+        val repo = IconPackRepository(
+            packGateway = packGateway,
+            systemGateway = sysGateway,
+            bitmapCodec = codec,
+            iconCompositor = PureJvmArgbIconCompositor { w, h, px -> FakeBitmap("composed", w, h, px) },
+            persistence = FakePersistence(IconPackPersistedConfig(activePackPackageName = packPkg)),
+            diskCache = FileIconDiskCache(File(tempFolder.root, "prewarm"), codec),
+            repositoryScope = syncScope,
+            ioDispatcher = dispatcher,
+            computeDispatcher = dispatcher,
+        )
+
+        val coordJob = IconPackMruPrewarmCoordinator.start(syncScope, mruEngine, repo)
+        try {
+            mruEngine.hydrate()
+            repo.hydrate()
+            advanceUntilIdle()
+
+            // Primary AppPair (appA), Secondary AppPair (appB), and MRU (appC) all prewarmed!
+            assertNotNull(repo.peekMemoryIcon(appA, "$appA.Main"))
+            assertNotNull(repo.peekMemoryIcon(appB, null))
+            assertNotNull(repo.peekMemoryIcon(appC, "$appC.Main"))
+            assertNull(repo.peekMemoryIcon(appD, "$appD.Main"))
+
+            val packLoadsAfterWave1 = packGateway.loadPackDrawableCalls.get()
+            val sysLoadsAfterWave1 = sysGateway.loadCalls.get()
+
+            // Verify MruEngine received accent propagation without triggering any feedback loop
+            assertNotNull(mruEngine.state.value.leftSwitcherItems.first { it.packageName == appA }.accentColorArgb)
+            advanceUntilIdle()
+            assertEquals(packLoadsAfterWave1, packGateway.loadPackDrawableCalls.get())
+            assertEquals(sysLoadsAfterWave1, sysGateway.loadCalls.get())
+
+            // Structural change (new MRU appD) wakes coordinator and prewarms appD
+            mruEngine.recordWindowStateChanged(
+                eventType = com.switchr.app.trigger.WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                eventWindowId = 1,
+                eventPackageName = appD,
+            )
+            advanceUntilIdle()
+            assertNotNull(repo.peekMemoryIcon(appD, "$appD.Main"))
+        } finally {
+            coordJob.cancel()
+            mruEngine.close()
+            syncSupervisor.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun preHydrationSetAppOverrideHydratesFirstWithoutToctouAndRejectsInvalidInputs() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val packA = "com.pack.a"
+        val appA = "com.app.a"
+        val compA = NormalizedComponent(appA, "$appA.Main")
+        val codec = FakeBitmapCodec()
+
+        val packGateway = FakePackGateway().apply {
+            packs = listOf(IconPackInfo(packA, "Pack A", 1L))
+            drawablesByKey[packA to "ic_alt"] = solidBitmapData("alt", 0xFF00FF00.toInt())
+        }
+        val persistence = FakePersistence(IconPackPersistedConfig(activePackPackageName = packA))
+
+        val repo = IconPackRepository(
+            packGateway = packGateway,
+            systemGateway = FakeSystemGateway(),
+            bitmapCodec = codec,
+            iconCompositor = PureJvmArgbIconCompositor { w, h, px -> FakeBitmap("c", w, h, px) },
+            persistence = persistence,
+            diskCache = FileIconDiskCache(File(tempFolder.root, "toctou"), codec),
+            repositoryScope = backgroundScope,
+            ioDispatcher = dispatcher,
+            computeDispatcher = dispatcher,
+        )
+
+        // Calling setAppOverride BEFORE hydrate() must hydrate first under stateMutex and accept ic_alt
+        val okRes = repo.setAppOverride(compA, AppIconOverride.CustomPackDrawable(packA, "ic_alt"))
+        assertEquals(IconPackMutationResult.Committed, okRes)
+        assertTrue(repo.state.value.isHydrated)
+        assertEquals(
+            AppIconOverride.CustomPackDrawable(packA, "ic_alt"),
+            repo.state.value.overrides[compA],
+        )
+
+        val writesBeforeReject = persistence.writeCount
+        assertTrue(
+            repo.setAppOverride(compA, AppIconOverride.CustomPackDrawable(packA, "missing_drawable"))
+                is IconPackMutationResult.ValidationRejected,
+        )
+        assertTrue(
+            repo.setAppOverride(compA, AppIconOverride.CustomPackDrawable("com.other.pack", "ic_alt"))
+                is IconPackMutationResult.ValidationRejected,
+        )
+        assertTrue(
+            repo.setActiveIconPack("   ") is IconPackMutationResult.ValidationRejected,
+        )
+        val rejectedEvilDrawable = try {
+            AppIconOverride.CustomPackDrawable(packA, "../evil")
+            false
+        } catch (_: IllegalArgumentException) {
+            true
+        }
+        assertTrue("CustomPackDrawable must reject path-traversal drawableName", rejectedEvilDrawable)
+        assertEquals(writesBeforeReject, persistence.writeCount)
+
+        // Pre-hydration readError returns PersistenceFailed without touching disk
+        val failingReadStore = FakePersistence(IconPackPersistedConfig(activePackPackageName = packA)).apply {
+            readError = IOException("read_failed")
+        }
+        val failingRepo = IconPackRepository(
+            packGateway = packGateway,
+            systemGateway = FakeSystemGateway(),
+            bitmapCodec = codec,
+            iconCompositor = PureJvmArgbIconCompositor { w, h, px -> FakeBitmap("c", w, h, px) },
+            persistence = failingReadStore,
+            diskCache = FileIconDiskCache(File(tempFolder.root, "toctou_fail"), codec),
+            repositoryScope = backgroundScope,
+            ioDispatcher = dispatcher,
+            computeDispatcher = dispatcher,
+        )
+        assertTrue(
+            failingRepo.setAppOverride(compA, AppIconOverride.ForceSystemDefault)
+                is IconPackMutationResult.PersistenceFailed,
+        )
+        assertEquals(0, failingReadStore.writeCount)
+        assertFalse(failingRepo.state.value.isHydrated)
+        assertTrue(failingRepo.state.value.isPersistenceDegraded)
+    }
+
+    @Test
+    fun singleFlightEpochTokenPreventsStaleJoinAndStaleDiskRamAccentPoisoning() {
+        val executor = Executors.newFixedThreadPool(4)
+        val dispatcher = executor.asCoroutineDispatcher()
+        val supervisor = SupervisorJob()
+        val scope = CoroutineScope(supervisor + dispatcher)
+        try {
+            runBlocking {
+                val packA = "com.pack.a"
+                val appA = "com.app.a"
+                val compA = NormalizedComponent(appA, "$appA.Main")
+                val codec = FakeBitmapCodec()
+                val diskDir = File(tempFolder.root, "single_flight")
+                val diskCache = FileIconDiskCache(diskDir, codec)
+
+                val enteredOrigLatch = CountDownLatch(1)
+                val releaseOrigLatch = CountDownLatch(1)
+
+                val packGateway = FakePackGateway().apply {
+                    packs = listOf(IconPackInfo(packA, "Pack A", 1L))
+                    filtersByPack[packA] = AppFilterDefinition(
+                        xmlOrigin = AppFilterXmlOrigin.RES_XML,
+                        exactItems = mapOf(compA to "ic_orig"),
+                    )
+                    drawablesByKey[packA to "ic_orig"] = solidBitmapData("orig", 0xFFFF0000.toInt())
+                    drawablesByKey[packA to "ic_gold"] = solidBitmapData("gold", 0xFFFFD700.toInt())
+                    onLoadDrawableHook = { _, drawableName ->
+                        if (drawableName == "ic_orig") {
+                            enteredOrigLatch.countDown()
+                            assertTrue(releaseOrigLatch.await(5, TimeUnit.SECONDS))
+                        }
+                    }
+                }
+                val repo = IconPackRepository(
+                    packGateway = packGateway,
+                    systemGateway = FakeSystemGateway().apply { versionCodes[appA] = 1L },
+                    bitmapCodec = codec,
+                    iconCompositor = PureJvmArgbIconCompositor { w, h, px -> FakeBitmap("c", w, h, px) },
+                    persistence = FakePersistence(IconPackPersistedConfig(activePackPackageName = packA)),
+                    diskCache = diskCache,
+                    repositoryScope = scope,
+                    ioDispatcher = dispatcher,
+                    computeDispatcher = dispatcher,
+                )
+
+                // Coroutine 1 starts slow resolve (ic_orig)
+                val job1 = async(dispatcher) { repo.resolveAppIcon(appA, "$appA.Main") }
+                assertTrue(enteredOrigLatch.await(5, TimeUnit.SECONDS))
+
+                // While Coroutine 1 is blocked mid-flight, user sets override -> ic_gold
+                assertEquals(
+                    IconPackMutationResult.Committed,
+                    repo.setAppOverride(compA, AppIconOverride.CustomPackDrawable(packA, "ic_gold")),
+                )
+
+                // Coroutine 2 resolves immediately without joining Coroutine 1's Deferred
+                val res2 = repo.resolveAppIcon(appA, "$appA.Main")!!
+                assertEquals("gold", res2.bitmap.label)
+                assertEquals(IconResolutionOrigin.OVERRIDE_PACK_DRAWABLE, res2.resolutionOrigin)
+                val goldAccent = res2.accentColorArgb
+
+                // Release Coroutine 1 -> returns cleanly without poisoning RAM, disk, or resolvedAccentsByPackage
+                releaseOrigLatch.countDown()
+                val res1 = job1.await()!!
+                assertEquals("orig", res1.bitmap.label)
+
+                assertEquals("gold", repo.peekMemoryIcon(appA, "$appA.Main")?.bitmap?.label)
+                assertEquals(goldAccent, repo.state.value.resolvedAccentsByPackage[appA])
+
+                // Verify stale ic_orig disk key was never written
+                val staleKey = IconCacheKey(
+                    packageName = appA,
+                    activityName = "$appA.Main",
+                    targetAppVersionCode = 1L,
+                    packIdentity = "PACK:$packA@1:s=${1.0f.toRawBits()}:m=0",
+                    overrideIdentity = IconCacheKey.OVERRIDE_AUTO,
+                    calendarTag = IconCacheKey.STATIC_CALENDAR_TAG,
+                    targetSizePx = IconPackRepository.DEFAULT_TARGET_ICON_SIZE_PX,
+                )
+                assertNull(diskCache.read(staleKey))
+            }
+        } finally {
+            supervisor.cancel()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun offlinePackReconciliationReplacingVsUninstallOverridesFallbackAndIoRollback() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val packA = "com.pack.a"
+        val appA = "com.app.a"
+        val appB = "com.app.b"
+        val compA = NormalizedComponent(appA, "$appA.Main")
+        val compB = NormalizedComponent(appB, "$appB.Main")
+        val codec = FakeBitmapCodec()
+
+        val packGateway = FakePackGateway().apply {
+            packs = listOf(IconPackInfo(packA, "Pack A", versionCode = 1L))
+            filtersByPack[packA] = AppFilterDefinition(
+                xmlOrigin = AppFilterXmlOrigin.RES_XML,
+                exactItems = mapOf(compA to "ic_a_default"),
+                iconMasks = listOf("corrupt_mask"),
+            )
+            drawablesByKey[packA to "ic_gold"] = solidBitmapData("gold", 0xFFFFD700.toInt())
+            drawablesByKey[packA to "ic_a_default"] = solidBitmapData("a_def", 0xFF00BFA5.toInt())
+            drawablesByKey[packA to "corrupt_mask"] = solidBitmapData("corrupt", 0xFF000000.toInt())
+        }
+        val sysGateway = FakeSystemGateway().apply {
+            versionCodes[appA] = 1L
+            versionCodes[appB] = 1L
+            icons[appA] = solidBitmapData("sys_a", 0xFF222222.toInt())
+            icons[appB] = solidBitmapData("sys_b", 0xFF7B1FA2.toInt())
+        }
+        val persistence = FakePersistence(
+            IconPackPersistedConfig(
+                activePackPackageName = packA,
+                overrides = mapOf(
+                    compA to AppIconOverride.CustomPackDrawable(packA, "ic_gold"),
+                    compB to AppIconOverride.ForceSystemDefault,
+                ),
+            ),
+        )
+        val repo = IconPackRepository(
+            packGateway = packGateway,
+            systemGateway = sysGateway,
+            bitmapCodec = codec,
+            iconCompositor = PureJvmArgbIconCompositor { w, h, px -> FakeBitmap("c", w, h, px) },
+            persistence = persistence,
+            diskCache = FileIconDiskCache(File(tempFolder.root, "lifecycle"), codec),
+            repositoryScope = backgroundScope,
+            ioDispatcher = dispatcher,
+            computeDispatcher = dispatcher,
+        )
+        repo.hydrate()
+
+        // 1. Corrupt mask producing 0 visible pixels degrades cleanly to SYSTEM_FALLBACK (with ForceSystem removed on appB)
+        assertEquals(IconPackMutationResult.Committed, repo.clearAppOverride(compB))
+        val maskedFallback = repo.resolveAppIcon(appB, "$appB.Main")!!
+        assertEquals(IconResolutionOrigin.SYSTEM_FALLBACK, maskedFallback.resolutionOrigin)
+        assertEquals("sys_b", maskedFallback.bitmap.label)
+
+        // 2. Pack update in-place (replacing = true) drops "ic_gold" -> override kept & overrideFallbackActive = true
+        packGateway.packs = listOf(IconPackInfo(packA, "Pack A", versionCode = 2L))
+        packGateway.drawablesByKey.remove(packA to "ic_gold")
+        repo.onPackagesUnavailable(listOf(packA), replacing = true)
+        repo.onPackagesAvailable(listOf(packA), replacing = true)
+        assertEquals(packA, repo.state.value.activePackPackageName)
+        assertTrue(compA in repo.state.value.overrides)
+
+        val fallbackResolved = repo.resolveAppIcon(appA, "$appA.Main")!!
+        assertTrue(fallbackResolved.overrideFallbackActive)
+        assertEquals(IconResolutionOrigin.PACK_DEDICATED, fallbackResolved.resolutionOrigin)
+        assertEquals("a_def", fallbackResolved.bitmap.label)
+
+        // 3. Persistence IOException rollback leaves memory, accents, and DataStore intact
+        persistence.writeError = IOException("disk_full")
+        val rollbackRes = repo.setThemedMonochromeFallback(true)
+        assertTrue(rollbackRes is IconPackMutationResult.PersistenceFailed)
+        assertFalse(repo.state.value.themedMonochromeFallback)
+        assertFalse(persistence.config.themedMonochromeFallback)
+        assertNotNull(repo.state.value.resolvedAccentsByPackage[appA])
+        persistence.writeError = null
+
+        // 4. Uninstalling appA prunes compA override and purges appA accent
+        repo.onPackageRemoved(appA)
+        assertFalse(compA in repo.state.value.overrides)
+        assertNull(repo.state.value.resolvedAccentsByPackage[appA])
+
+        // 5. Offline uninstall of packA reconciled by refreshInstalledPacks()
+        assertEquals(
+            IconPackMutationResult.Committed,
+            repo.setAppOverride(compB, AppIconOverride.CustomPackDrawable(packA, "ic_a_default")),
+        )
+        packGateway.packs = emptyList()
+        val reconciled = repo.refreshInstalledPacks()
+        assertNull(reconciled.activePackPackageName)
+        assertTrue(reconciled.overrides.isEmpty())
+        assertTrue(reconciled.resolvedAccentsByPackage.isEmpty())
+    }
+
+    @Test
+    fun realDataStorePersistsAndRecoversFromProtobufCorruption() = runTest {
+        val storeFile = File(tempFolder.root, "ds/switchr_icon_packs.preferences_pb")
+        val packA = "com.pack.a"
+        val compA = NormalizedComponent("com.app.a", "com.app.a.Main")
+        val compB = NormalizedComponent("com.app.b", "com.app.b.Main")
+
+        val job1 = SupervisorJob()
+        val scope1 = CoroutineScope(job1 + Dispatchers.IO)
+        val ds1 = createFileBackedIconPackDataStore(storeFile, scope1)
+        val store1 = DataStoreIconPackPersistence(ds1)
+        val expected = IconPackPersistedConfig(
+            activePackPackageName = packA,
+            themedMonochromeFallback = true,
+            overrides = mapOf(
+                compA to AppIconOverride.CustomPackDrawable(packA, "ic_custom"),
+                compB to AppIconOverride.ForceSystemDefault,
+            ),
+        )
+        store1.writeConfig(expected)
+        job1.cancelAndJoin()
+
+        val job2 = SupervisorJob()
+        val scope2 = CoroutineScope(job2 + Dispatchers.IO)
+        val ds2 = createFileBackedIconPackDataStore(storeFile, scope2)
+        val readBack = DataStoreIconPackPersistence(ds2).readConfig()
+        assertEquals(expected, readBack)
+        job2.cancelAndJoin()
+
+        // Corrupt protobuf file heals via ReplaceFileCorruptionHandler
+        storeFile.writeBytes(byteArrayOf(0x00, 0xFF.toByte(), 0x42, 0x13))
+        val job3 = SupervisorJob()
+        val scope3 = CoroutineScope(job3 + Dispatchers.IO)
+        val ds3 = createFileBackedIconPackDataStore(storeFile, scope3)
+        val recovered = DataStoreIconPackPersistence(ds3).readConfig()
+        assertEquals(IconPackPersistedConfig(), recovered)
+        job3.cancelAndJoin()
+    }
+}

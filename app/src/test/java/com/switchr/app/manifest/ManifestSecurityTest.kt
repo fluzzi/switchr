@@ -224,6 +224,23 @@ class ManifestSecurityTest {
             "missing BIND_ACCESSIBILITY_SERVICE",
         )
 
+        for (token in REQUIRED_ICON_PACK_QUERY_TOKENS) {
+            assertManifestRejected(
+                validManifest.replace(
+                    """<action android:name="$token" />""",
+                    """<action android:name="$token.MISSING" />""",
+                ),
+                "missing direct icon pack action query $token",
+            )
+            assertManifestRejected(
+                validManifest.replace(
+                    """<category android:name="$token" />""",
+                    """<category android:name="$token.MISSING" />""",
+                ),
+                "missing MAIN+category icon pack query $token",
+            )
+        }
+
         assertAccessibilityConfigRejected(
             validA11y.replace("typeWindowStateChanged|typeWindowsChanged", "typeAllMask"),
             "typeAllMask",
@@ -345,6 +362,36 @@ class ManifestSecurityTest {
         }
         assertTrue("$label <queries> must allow MAIN/HOME visibility for launcher exclusion", hasHomeQuery)
 
+        for (token in REQUIRED_ICON_PACK_QUERY_TOKENS) {
+            val hasDirectActionQuery = queries.any { q ->
+                childElements(q, "intent").any { intent ->
+                    val actions = childElements(intent, "action")
+                    val categories = childElements(intent, "category")
+                    actions.any { androidAttr(it, "name") == token } && categories.isEmpty()
+                }
+            }
+            assertTrue(
+                "$label <queries> must declare direct action query for Icon Pack token $token",
+                hasDirectActionQuery,
+            )
+
+            val hasMainCategoryQuery = queries.any { q ->
+                childElements(q, "intent").any { intent ->
+                    val hasMain = childElements(intent, "action").any {
+                        androidAttr(it, "name") == "android.intent.action.MAIN"
+                    }
+                    val hasTokenCategory = childElements(intent, "category").any {
+                        androidAttr(it, "name") == token
+                    }
+                    hasMain && hasTokenCategory
+                }
+            }
+            assertTrue(
+                "$label <queries> must declare MAIN + category query for headless Icon Pack token $token",
+                hasMainCategoryQuery,
+            )
+        }
+
         val a11yService = elementsByTag(doc, "service").firstOrNull { el ->
             val name = androidAttr(el, "name")
             name == ".service.SwitchrAccessibilityService" ||
@@ -409,6 +456,16 @@ class ManifestSecurityTest {
         assertTrue(
             "settingsActivity must point to com.switchr.app.ui.MainActivity",
             androidAttr(root, "settingsActivity") == "com.switchr.app.ui.MainActivity",
+        )
+    }
+
+    private companion object {
+        val REQUIRED_ICON_PACK_QUERY_TOKENS = listOf(
+            "org.adw.launcher.THEMES",
+            "com.novalauncher.THEME",
+            "com.anddoes.launcher.THEME",
+            "com.teslacoilsw.launcher.THEME",
+            "com.fede.launcher.THEME_ICONPACK",
         )
     }
 }

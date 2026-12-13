@@ -33,6 +33,7 @@ object MruListCombiner {
         catalog: Map<String, LaunchableAppInfo>,
         ownPackageName: String,
         homePackages: Set<String> = emptySet(),
+        accentColorsByPackage: Map<String, Int> = emptyMap(),
     ): List<SwitcherItemModel> {
         val slotItems = pinnedApps.itemsForSlot(pinnedSlot)
         val result = ArrayList<SwitcherItemModel>(slotItems.size + mruEntries.size)
@@ -65,6 +66,7 @@ object MruListCombiner {
                     label = "${primaryInfo.label} + ${secondaryInfo.label}",
                     isPinned = true,
                     secondaryPackageName = secondaryPkg,
+                    accentColorArgb = accentColorsByPackage[primaryInfo.packageName],
                 )
             } else {
                 if (!seenSingles.add(pin.packageName)) {
@@ -75,6 +77,7 @@ object MruListCombiner {
                     activityName = pin.activityName ?: primaryInfo.activityName,
                     label = primaryInfo.label,
                     isPinned = true,
+                    accentColorArgb = accentColorsByPackage[primaryInfo.packageName],
                 )
             }
         }
@@ -94,6 +97,7 @@ object MruListCombiner {
                 activityName = entry.activityName ?: appInfo.activityName,
                 label = appInfo.label,
                 isPinned = false,
+                accentColorArgb = accentColorsByPackage[appInfo.packageName],
             )
         }
 
@@ -107,6 +111,7 @@ object MruListCombiner {
         catalog: Map<String, LaunchableAppInfo>,
         ownPackageName: String,
         homePackages: Set<String> = emptySet(),
+        accentColorsByPackage: Map<String, Int> = emptyMap(),
     ): SwitcherItemModel? {
         val eligible = ArrayList<SwitcherItemModel>(mruEntries.size)
         for (entry in mruEntries) {
@@ -120,6 +125,7 @@ object MruListCombiner {
                 activityName = entry.activityName ?: appInfo.activityName,
                 label = appInfo.label,
                 isPinned = false,
+                accentColorArgb = accentColorsByPackage[appInfo.packageName],
             )
         }
         if (eligible.isEmpty()) return null
@@ -176,6 +182,7 @@ class MruEngine(
     private var cachedCatalog: CatalogSnapshot = CatalogSnapshot(isAuthoritative = false)
     private var cachedImePackages: Set<String> = emptySet()
     private var cachedHomePackages: Set<String> = emptySet()
+    private var cachedAccentColorsByPackage: Map<String, Int> = emptyMap()
     private var cachedPermissionState: UsageStatsPermissionState = UsageStatsPermissionState.UNAVAILABLE
     private var currentExternalForegroundPackage: String? = null
     private var pendingLastValidForegroundPackage: String? = null
@@ -435,6 +442,27 @@ class MruEngine(
         }
     }
 
+    suspend fun updateAccentColors(accentsByPackage: Map<String, Int>) {
+        mutex.withLock {
+            val filtered = buildMap<String, Int>(accentsByPackage.size) {
+                for ((rawPkg, argb) in accentsByPackage) {
+                    val trimmed = rawPkg.trim()
+                    if (trimmed.isNotEmpty() &&
+                        trimmed != ownPackageName &&
+                        trimmed !in cachedHomePackages
+                    ) {
+                        put(trimmed, argb)
+                    }
+                }
+            }
+            val nextMap = java.util.Map.copyOf(filtered)
+            if (nextMap != cachedAccentColorsByPackage) {
+                cachedAccentColorsByPackage = nextMap
+                publishSnapshotLocked()
+            }
+        }
+    }
+
     suspend fun onPackageRemoved(packageName: String) {
         onPackagesUnavailable(listOf(packageName), replacing = false)
     }
@@ -482,6 +510,18 @@ class MruEngine(
             }
             if (pendingPreHydrationHomePackage in removed) {
                 pendingPreHydrationHomePackage = null
+            }
+            if (cachedAccentColorsByPackage.isNotEmpty()) {
+                val remainingAccents = LinkedHashMap(cachedAccentColorsByPackage)
+                var removedAccent = false
+                for (pkg in removed) {
+                    if (remainingAccents.remove(pkg) != null) {
+                        removedAccent = true
+                    }
+                }
+                if (removedAccent) {
+                    cachedAccentColorsByPackage = java.util.Map.copyOf(remainingAccents)
+                }
             }
 
             val prunedState = committedState.copy(
@@ -916,6 +956,7 @@ class MruEngine(
             catalog = catalogMap,
             ownPackageName = ownPackageName,
             homePackages = cachedHomePackages,
+            accentColorsByPackage = cachedAccentColorsByPackage,
         )
         val rightItems = MruListCombiner.buildItems(
             pinnedSlot = rightSlot,
@@ -925,6 +966,7 @@ class MruEngine(
             catalog = catalogMap,
             ownPackageName = ownPackageName,
             homePackages = cachedHomePackages,
+            accentColorsByPackage = cachedAccentColorsByPackage,
         )
         val quickTarget = MruListCombiner.resolveQuickSwitchTarget(
             mruEntries = committedState.mruEntries,
@@ -933,6 +975,7 @@ class MruEngine(
             catalog = catalogMap,
             ownPackageName = ownPackageName,
             homePackages = cachedHomePackages,
+            accentColorsByPackage = cachedAccentColorsByPackage,
         )
 
         val snapshot = MruRuntimeSnapshot(

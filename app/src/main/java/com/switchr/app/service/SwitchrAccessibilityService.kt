@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.content.pm.LauncherApps
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
@@ -15,6 +16,11 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.InputMethodManager
+import com.switchr.app.iconpack.IconPackMruPrewarmCoordinator
+import com.switchr.app.iconpack.IconPackRepository
+import com.switchr.app.iconpack.IconPackRuntimeHub
+import com.switchr.app.iconpack.IconPackRuntimeSnapshot
+import com.switchr.app.iconpack.SwitchrIconPackStoreProvider
 import com.switchr.app.mru.AndroidGlobalActionPerformer
 import com.switchr.app.mru.AppSwitcherActionCoordinator
 import com.switchr.app.mru.ImePackageExtractor
@@ -152,6 +158,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
     private var serviceScope: CoroutineScope? = null
     private var overlayCoordinator: EdgeTriggerOverlayCoordinator? = null
     private var mruEngine: MruEngine? = null
+    private var iconPackRepository: IconPackRepository<Bitmap>? = null
     private var actionCoordinator: AppSwitcherActionCoordinator? = null
     private var registeredLauncherApps: LauncherApps? = null
     private var launcherAppsCallback: LauncherApps.Callback? = null
@@ -201,23 +208,42 @@ class SwitchrAccessibilityService : AccessibilityService() {
 
         val engine = SwitchrMruStoreProvider.getOrCreateEngine(applicationContext)
         mruEngine = engine
+        val iconRepo = SwitchrIconPackStoreProvider.getOrCreateRepository(applicationContext)
+        iconPackRepository = iconRepo
+        scope.launch {
+            iconRepo.refreshInstalledPacks()
+        }
         actionCoordinator = AppSwitcherActionCoordinator(
             sessionId = sessionId,
             isSessionActive = { id -> instanceSessionId == id },
             globalActionPerformer = AndroidGlobalActionPerformer(this),
             privilegedController = StandardController(applicationContext),
             onPackageNotFound = { missingPkg ->
-                scope.launch { engine.onPackageRemoved(missingPkg) }
+                scope.launch {
+                    engine.onPackageRemoved(missingPkg)
+                    iconRepo.onPackageRemoved(missingPkg)
+                }
             },
             onErrorLogger = { message, error -> Log.e(TAG, message, error) },
         )
 
-        registerLauncherAppsCallback(scope = scope, engine = engine, sessionId = sessionId)
+        registerLauncherAppsCallback(
+            scope = scope,
+            engine = engine,
+            iconRepo = iconRepo,
+            sessionId = sessionId,
+        )
 
         TriggerMruSyncCoordinator.start(
             scope = scope,
             mruEngine = engine,
             triggerHub = runtimeHub,
+            isSessionValid = { instanceSessionId == sessionId },
+        )
+        IconPackMruPrewarmCoordinator.start(
+            scope = scope,
+            mruEngine = engine,
+            iconPackRepo = iconRepo,
             isSessionValid = { instanceSessionId == sessionId },
         )
 
@@ -352,25 +378,35 @@ class SwitchrAccessibilityService : AccessibilityService() {
     private fun registerLauncherAppsCallback(
         scope: CoroutineScope,
         engine: MruEngine,
+        iconRepo: IconPackRepository<Bitmap>,
         sessionId: Long,
     ) {
         val launcherApps = runCatching { getSystemService(LauncherApps::class.java) }.getOrNull() ?: return
         val callback = object : LauncherApps.Callback() {
             override fun onPackageRemoved(packageName: String, user: UserHandle) {
                 if (instanceSessionId == sessionId) {
-                    scope.launch { engine.onPackageRemoved(packageName) }
+                    scope.launch {
+                        engine.onPackageRemoved(packageName)
+                        iconRepo.onPackageRemoved(packageName)
+                    }
                 }
             }
 
             override fun onPackageAdded(packageName: String, user: UserHandle) {
                 if (instanceSessionId == sessionId) {
-                    scope.launch { engine.onPackageAdded(packageName) }
+                    scope.launch {
+                        engine.onPackageAdded(packageName)
+                        iconRepo.onPackageAdded(packageName)
+                    }
                 }
             }
 
             override fun onPackageChanged(packageName: String, user: UserHandle) {
                 if (instanceSessionId == sessionId) {
-                    scope.launch { engine.onPackageChanged(packageName) }
+                    scope.launch {
+                        engine.onPackageChanged(packageName)
+                        iconRepo.onPackageChanged(packageName)
+                    }
                 }
             }
 
@@ -380,7 +416,11 @@ class SwitchrAccessibilityService : AccessibilityService() {
                 replacing: Boolean,
             ) {
                 if (instanceSessionId == sessionId) {
-                    scope.launch { engine.onPackagesAvailable(packageNames.toList(), replacing) }
+                    val list = packageNames.toList()
+                    scope.launch {
+                        engine.onPackagesAvailable(list, replacing)
+                        iconRepo.onPackagesAvailable(list, replacing)
+                    }
                 }
             }
 
@@ -390,7 +430,11 @@ class SwitchrAccessibilityService : AccessibilityService() {
                 replacing: Boolean,
             ) {
                 if (instanceSessionId == sessionId) {
-                    scope.launch { engine.onPackagesUnavailable(packageNames.toList(), replacing) }
+                    val list = packageNames.toList()
+                    scope.launch {
+                        engine.onPackagesUnavailable(list, replacing)
+                        iconRepo.onPackagesUnavailable(list, replacing)
+                    }
                 }
             }
         }
@@ -534,6 +578,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
         launcherAppsCallback = null
         actionCoordinator = null
         mruEngine = null
+        iconPackRepository = null
 
         try {
             if (launcherAppsToUnregister != null && callbackToUnregister != null) {
@@ -561,6 +606,9 @@ class SwitchrAccessibilityService : AccessibilityService() {
 
         internal val mruRuntimeHub = MruRuntimeHub()
         val mruState: StateFlow<MruRuntimeSnapshot> = mruRuntimeHub.stateFlow.asStateFlow()
+
+        internal val iconPackRuntimeHub = IconPackRuntimeHub()
+        val iconPackState: StateFlow<IconPackRuntimeSnapshot> = iconPackRuntimeHub.stateFlow.asStateFlow()
 
         fun dispatchMruCommand(command: MruRuntimeCommand): Boolean =
             mruRuntimeHub.tryDispatch(command)

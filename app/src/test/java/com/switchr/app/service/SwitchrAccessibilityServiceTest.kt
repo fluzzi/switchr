@@ -5,8 +5,17 @@ package com.switchr.app.service
 import android.accessibilityservice.AccessibilityService
 import android.app.Activity
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.drawable.Drawable
 import android.view.View
 import android.view.WindowManager
+import com.switchr.app.iconpack.AppFilterXmlOrigin
+import com.switchr.app.iconpack.AppIconOverride
+import com.switchr.app.iconpack.IconCacheMetrics
+import com.switchr.app.iconpack.IconPackInfo
+import com.switchr.app.iconpack.IconPackRepository
+import com.switchr.app.iconpack.IconPackRuntimeSnapshot
+import com.switchr.app.iconpack.NormalizedComponent
 import com.switchr.app.model.EdgeSide
 import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.model.SwitcherRenderState
@@ -285,6 +294,24 @@ class SwitchrAccessibilityServiceTest {
                 rightSwitcherItems = listOf(SwitcherItemModel(packageName = "com.android.chrome", label = "Chrome", isPinned = true)),
             ),
         )
+        SwitchrAccessibilityService.iconPackRuntimeHub.publishSnapshot(
+            IconPackRuntimeSnapshot(
+                isHydrated = true,
+                activePackPackageName = "com.example.pack",
+                activePackInfo = IconPackInfo("com.example.pack", "Example Pack", versionCode = 3L),
+                installedPacks = listOf(IconPackInfo("com.example.pack", "Example Pack", versionCode = 3L)),
+                themedMonochromeFallback = true,
+                activeFilterXmlOrigin = AppFilterXmlOrigin.RES_XML,
+                activeFilterItemCount = 42,
+                overrides = mapOf(
+                    NormalizedComponent("com.android.chrome", "com.google.android.apps.chrome.Main") to
+                        AppIconOverride.CustomPackDrawable("com.example.pack", "chrome_alt"),
+                ),
+                resolvedAccentsByPackage = mapOf("com.android.chrome" to 0xFF336699.toInt()),
+                cacheMetrics = IconCacheMetrics(ramHits = 5L, diskHits = 2L),
+                generation = 7L,
+            ),
+        )
         assertTrue(
             SwitchrAccessibilityService.dispatchMruCommand(
                 MruRuntimeCommand.PerformGlobalAction(SystemGlobalAction.HOME),
@@ -301,6 +328,9 @@ class SwitchrAccessibilityServiceTest {
             View::class.java,
             WindowManager::class.java,
             MruEngine::class.java,
+            IconPackRepository::class.java,
+            Bitmap::class.java,
+            Drawable::class.java,
         )
 
         val visited = IdentityHashMap<Any, Boolean>()
@@ -609,5 +639,29 @@ class SwitchrAccessibilityServiceTest {
             engine.close()
             syncSupervisor.cancelAndJoin()
         }
+    }
+
+    @Test
+    fun iconPackHubRemainsLiveAcrossTriggerSessionDisconnect() {
+        val snapshot = IconPackRuntimeSnapshot(
+            isHydrated = true,
+            activePackPackageName = "com.example.pack",
+            installedPacks = listOf(IconPackInfo("com.example.pack", "Example Pack", 1L)),
+            resolvedAccentsByPackage = mapOf("com.android.chrome" to 0xFF123456.toInt()),
+            generation = 4L,
+        )
+        SwitchrAccessibilityService.iconPackRuntimeHub.publishSnapshot(snapshot)
+
+        val hub = EdgeTriggerRuntimeHub(ownPackageName = "com.switchr.app")
+        hub.onSessionConnected(sessionId = 9L)
+        hub.onSessionDisconnected(closingSessionId = 9L)
+
+        assertFalse(hub.diagnosticsFlow.value.isServiceConnected)
+        assertTrue(SwitchrAccessibilityService.iconPackState.value.isHydrated)
+        assertEquals("com.example.pack", SwitchrAccessibilityService.iconPackState.value.activePackPackageName)
+        assertEquals(
+            0xFF123456.toInt(),
+            SwitchrAccessibilityService.iconPackState.value.resolvedAccentsByPackage["com.android.chrome"],
+        )
     }
 }
