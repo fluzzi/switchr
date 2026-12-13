@@ -33,6 +33,7 @@
 4. **Visibilidad Explícita de Paquetes (`<queries>`):**
    - Toda consulta a apps instaladas en `targetSdk >= 30` debe declararse explícitamente mediante `<queries>` en `AndroidManifest.xml`:
      - Intent `android.intent.action.MAIN` + categoría `android.intent.category.LAUNCHER` (para `StandardController` y motor MRU).
+     - Intent `android.intent.action.MAIN` + categoría `android.intent.category.HOME` (exclusivamente para resolver y excluir launchers de terceros como Nova Launcher del catálogo, historial MRU y apps fijadas evitando el diálogo *"Default launcher resetting"*).
      - En `TKT-004`, los 5 intents estándar de Icon Packs (`org.adw.launcher.THEMES`, `com.novalauncher.THEME`, `com.anddoes.launcher.THEME`, `com.teslacoilsw.launcher.THEME`, `com.fede.launcher.THEME_ICONPACK`).
 
 ---
@@ -72,9 +73,9 @@
 ## 5. Invariante 4 — Motor MRU Híbrido, Icon Packs, Acentos `Palette` y Overrides (`TKT-003`, `TKT-004`)
 
 1. **Motor MRU Híbrido (`TKT-003`):**
-   - Actualización reactiva ante `TYPE_WINDOW_STATE_CHANGED` filtrando IME, SystemUI, overlays propios y actividades no lanzables, con persistencia en DataStore.
+   - Actualización reactiva ante `TYPE_WINDOW_STATE_CHANGED` filtrando IME, SystemUI, overlays propios, actividades no lanzables y todos los paquetes `Intent.CATEGORY_HOME` (`HomePackageResolver`), con persistencia en DataStore. Al regresar a un launcher `CATEGORY_HOME`, `MruEngine` actualiza `currentExternalForegroundPackage` sin insertarlo en `mruEntries` para que `Quick Switch` apunte a `App_0` mientras la navegación a Inicio usa exclusivamente `GLOBAL_ACTION_HOME`.
    - Fallback/bootstrap mediante `UsageStatsManager` (`UsageEvents.Event.ACTIVITY_RESUMED`) validado previamente con `AppOpsManager`.
-   - Catálogo de acciones nativas de `AccessibilityService` sin root: `HOME`, `BACK`, `RECENTS`, `LOCK_SCREEN`, `TOGGLE_SPLIT_SCREEN` + lanzamiento adyacente (`FLAG_ACTIVITY_LAUNCH_ADJACENT`).
+   - Catálogo de acciones nativas sin root y hallazgos empíricos en Google Pixel 9 (Android 17): `HOME`, `BACK`, `RECENTS` y `LOCK_SCREEN` operan de forma nativa vía `AccessibilityService.performGlobalAction`. Empíricamente, `GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN` retorna `false` (`UnsupportedOrRejected`) desde pantalla completa e `Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT` invocado desde `applicationContext` / `AccessibilityService` carece de `Activity` `sourceRecord` en AOSP `ActivityStarter` (abriendo en pantalla completa), por lo que el lanzamiento adyacente estándar requiere un host `Activity` ya en modo multi-ventana (`StandardController.forActivity(activity)`).
 2. **Motor de Icon Packs (`TKT-004`):**
    - Parser dual de `appfilter.xml` (`res/xml/` compilado + `assets/` crudo + soporte `<calendar>`), composición `PorterDuff` (`iconback`/`scale`/`iconmask`/`iconupon`), fallback `AdaptiveIconDrawable`/Material You, escucha `LauncherApps.Callback` y doble caché (`LruCache` + disco).
    - **`2A` (`Palette` en Background):** Extracción asíncrona fuera del hilo UI del color de acento dominante (`accentColorArgb`) cacheado junto al bitmap.
@@ -101,7 +102,7 @@
    - **`2C` (Feedback Progresivo de Cierre):** Interpolación continua (`closeGestureProgress` en `0f..1f`) hacia `errorContainer` + ícono `✕` + pulso háptico `PRIMITIVE_THUD`.
    - **`2E` (Micro-Badges Locales):** `SwitchrNotificationListenerService` opcional (estrictamente `0` `INTERNET`) exponiendo `StateFlow<Map<String, Int>>` para `unreadBadgeCount`.
    - **`3A` (Acciones Directas en `Slidebar`):** Swipe horizontal para cerrar/remover app y *long-press* popover (*Fijar/Desfijar*, *Pantalla Dividida*, *Info de la App*).
-   - **`3B` (*App Pairs*):** Pares de apps fijadas (`secondaryPackageName != packageName`) lanzadas en pantalla dividida.
+   - **`3B` (*App Pairs*):** Pares de apps fijadas (`secondaryPackageName != packageName`) lanzadas en pantalla dividida. El inicio programático de Split-Screen desde pantalla completa en Android 17 (Pixel 9) queda diferido a investigación privilegiada en `TKT-007` (Shizuku) / `TKT-008` tras verificarse que `GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN` retorna `false` desde fullscreen.
    - **`3C` (Búsqueda Rápida `🔍`):** Botón discreto opcional en `Slidebar` para filtrar y abrir apps instaladas instantáneamente.
 
 ---

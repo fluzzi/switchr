@@ -32,6 +32,7 @@ object MruListCombiner {
         blacklistedPackages: Set<String>,
         catalog: Map<String, LaunchableAppInfo>,
         ownPackageName: String,
+        homePackages: Set<String> = emptySet(),
     ): List<SwitcherItemModel> {
         val slotItems = pinnedApps.itemsForSlot(pinnedSlot)
         val result = ArrayList<SwitcherItemModel>(slotItems.size + mruEntries.size)
@@ -39,13 +40,19 @@ object MruListCombiner {
         val seenPairs = HashSet<Pair<String, String>>()
 
         for (pin in slotItems) {
-            if (pin.packageName == ownPackageName || pin.packageName in blacklistedPackages) {
+            if (pin.packageName == ownPackageName ||
+                pin.packageName in blacklistedPackages ||
+                pin.packageName in homePackages
+            ) {
                 continue
             }
             val primaryInfo = catalog[pin.packageName] ?: continue
             val secondaryPkg = pin.secondaryPackageName
             if (secondaryPkg != null) {
-                if (secondaryPkg == ownPackageName || secondaryPkg in blacklistedPackages) {
+                if (secondaryPkg == ownPackageName ||
+                    secondaryPkg in blacklistedPackages ||
+                    secondaryPkg in homePackages
+                ) {
                     continue
                 }
                 val secondaryInfo = catalog[secondaryPkg] ?: continue
@@ -74,7 +81,7 @@ object MruListCombiner {
 
         for (entry in mruEntries) {
             val pkg = entry.packageName
-            if (pkg == ownPackageName || pkg in blacklistedPackages) {
+            if (pkg == ownPackageName || pkg in blacklistedPackages || pkg in homePackages) {
                 continue
             }
             val appInfo = catalog[pkg] ?: continue
@@ -99,11 +106,12 @@ object MruListCombiner {
         blacklistedPackages: Set<String>,
         catalog: Map<String, LaunchableAppInfo>,
         ownPackageName: String,
+        homePackages: Set<String> = emptySet(),
     ): SwitcherItemModel? {
         val eligible = ArrayList<SwitcherItemModel>(mruEntries.size)
         for (entry in mruEntries) {
             val pkg = entry.packageName
-            if (pkg == ownPackageName || pkg in blacklistedPackages) {
+            if (pkg == ownPackageName || pkg in blacklistedPackages || pkg in homePackages) {
                 continue
             }
             val appInfo = catalog[pkg] ?: continue
@@ -115,7 +123,10 @@ object MruListCombiner {
             )
         }
         if (eligible.isEmpty()) return null
-        if (currentExternalForegroundPackage != null && currentExternalForegroundPackage in catalog) {
+        if (currentExternalForegroundPackage != null &&
+            currentExternalForegroundPackage !in homePackages &&
+            currentExternalForegroundPackage in catalog
+        ) {
             return eligible.firstOrNull { it.packageName != currentExternalForegroundPackage }
         }
         return eligible.first()
@@ -134,6 +145,7 @@ class MruEngine(
     private val imeResolver: ImePackageResolver,
     private val usageStatsGateway: UsageStatsGateway,
     private val persistence: MruPersistenceStore,
+    private val homeResolver: HomePackageResolver = HomePackageResolver { emptySet() },
     private val clock: MruClock = MruClock { System.currentTimeMillis() },
     engineScope: CoroutineScope,
     private val lookbackWindowMs: Long = DEFAULT_USAGE_STATS_LOOKBACK_MS,
@@ -163,9 +175,11 @@ class MruEngine(
     private var committedState: MruPersistedState = MruPersistedState()
     private var cachedCatalog: CatalogSnapshot = CatalogSnapshot(isAuthoritative = false)
     private var cachedImePackages: Set<String> = emptySet()
+    private var cachedHomePackages: Set<String> = emptySet()
     private var cachedPermissionState: UsageStatsPermissionState = UsageStatsPermissionState.UNAVAILABLE
     private var currentExternalForegroundPackage: String? = null
     private var pendingLastValidForegroundPackage: String? = null
+    private var pendingPreHydrationHomePackage: String? = null
     private var lastBootstrapMergedCount: Int = 0
     private var lastPersistenceError: String? = null
     private val pendingPreHydrationEntries = ArrayList<MruEntry>()
@@ -255,14 +269,19 @@ class MruEngine(
     suspend fun pinApp(
         slot: PinnedSetSlot,
         item: PinnedItemSpec,
-    ): MruMutationResult = commitConfigMutationLocked { current ->
-        val existing = current.pinnedApps.itemsForSlot(slot)
-        if (existing.any { it.packageName == item.packageName && it.secondaryPackageName == item.secondaryPackageName }) {
-            current
-        } else {
-            current.copy(pinnedApps = current.pinnedApps.withSlot(slot, existing + item))
-        }
-    }
+    ): MruMutationResult = commitConfigMutationLocked(
+        validateCandidate = {
+            if (isExcludedFromPinning(item)) "home_or_own_package_not_pinnable" else null
+        },
+        transform = { current ->
+            val existing = current.pinnedApps.itemsForSlot(slot)
+            if (existing.any { it.packageName == item.packageName && it.secondaryPackageName == item.secondaryPackageName }) {
+                current
+            } else {
+                current.copy(pinnedApps = current.pinnedApps.withSlot(slot, existing + item))
+            }
+        },
+    )
 
     suspend fun pinApp(
         slot: PinnedSetSlot,
@@ -332,9 +351,17 @@ class MruEngine(
     }
 
     suspend fun setPinnedApps(pinnedApps: PinnedAppsConfig): MruMutationResult =
-        commitConfigMutationLocked { current ->
-            current.copy(pinnedApps = pinnedApps)
-        }
+        commitConfigMutationLocked(
+            validateCandidate = {
+                val hasInvalid = PinnedSetSlot.entries.any { slot ->
+                    pinnedApps.itemsForSlot(slot).any(::isExcludedFromPinning)
+                }
+                if (hasInvalid) "home_or_own_package_not_pinnable" else null
+            },
+            transform = { current ->
+                current.copy(pinnedApps = pinnedApps)
+            },
+        )
 
     suspend fun setPinnedSetBinding(binding: PinnedSetBinding): MruMutationResult =
         commitConfigMutationLocked { current ->
@@ -428,6 +455,12 @@ class MruEngine(
 
         mutex.withLock {
             val hydrated = ensureHydratedLocked()
+            if (cachedHomePackages.isNotEmpty()) {
+                val remainingHome = cachedHomePackages - removed
+                if (remainingHome.size != cachedHomePackages.size) {
+                    cachedHomePackages = java.util.Set.copyOf(remainingHome)
+                }
+            }
             if (cachedCatalog.appsByPackage.isNotEmpty()) {
                 val updatedMap = LinkedHashMap(cachedCatalog.appsByPackage)
                 var removedFromCatalog = false
@@ -446,6 +479,9 @@ class MruEngine(
             }
             if (pendingLastValidForegroundPackage in removed) {
                 pendingLastValidForegroundPackage = null
+            }
+            if (pendingPreHydrationHomePackage in removed) {
+                pendingPreHydrationHomePackage = null
             }
 
             val prunedState = committedState.copy(
@@ -499,18 +535,30 @@ class MruEngine(
 
     private suspend fun refreshCatalogAfterPackageChange() {
         mutex.withLock {
-            val queriedCatalog = safeQueryCatalog()
-            if (queriedCatalog.isAuthoritative || !cachedCatalog.isAuthoritative) {
-                cachedCatalog = queriedCatalog
+            val activeHome = refreshHomePackagesLocked()
+            val queriedCatalog = stripExcludedFromCatalog(safeQueryCatalog(), activeHome)
+            cachedCatalog = if (queriedCatalog.isAuthoritative || !cachedCatalog.isAuthoritative) {
+                queriedCatalog
+            } else {
+                stripExcludedFromCatalog(cachedCatalog, activeHome)
             }
             cachedImePackages = safeQueryImePackages()
 
-            if (isHydrated && queriedCatalog.isAuthoritative) {
-                val filteredMru = committedState.mruEntries.filter { it.packageName in queriedCatalog.appsByPackage }
-                if (filteredMru != committedState.mruEntries) {
-                    val nextState = committedState.copy(mruEntries = filteredMru)
+            if (isHydrated) {
+                val excluded = activeHome + ownPackageName
+                val filteredMru = committedState.mruEntries.filter { entry ->
+                    entry.packageName !in excluded &&
+                        (!queriedCatalog.isAuthoritative || entry.packageName in queriedCatalog.appsByPackage)
+                }
+                val filteredPinned = committedState.pinnedApps.withoutPackages(excluded)
+                if (filteredMru != committedState.mruEntries || filteredPinned != committedState.pinnedApps) {
+                    val pinsChanged = filteredPinned != committedState.pinnedApps
+                    val nextState = committedState.copy(
+                        mruEntries = filteredMru,
+                        pinnedApps = filteredPinned,
+                    )
                     try {
-                        if (isPersistenceDegraded) {
+                        if (pinsChanged || isPersistenceDegraded) {
                             persistence.writeState(nextState)
                         } else {
                             persistence.writeMruEntries(filteredMru)
@@ -518,6 +566,7 @@ class MruEngine(
                         committedState = nextState
                         mruDirty = false
                         isPersistenceDegraded = false
+                        lastPersistenceError = null
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -538,12 +587,15 @@ class MruEngine(
     }
 
     private suspend fun hydrateOrRefreshLocked(): Boolean {
-        val queriedCatalog = safeQueryCatalog()
+        val activeHome = refreshHomePackagesLocked()
+        val queriedCatalog = stripExcludedFromCatalog(safeQueryCatalog(), activeHome)
         val queriedIme = safeQueryImePackages()
         val permState = safeCheckUsagePermission()
 
-        if (queriedCatalog.isAuthoritative || !cachedCatalog.isAuthoritative) {
-            cachedCatalog = queriedCatalog
+        cachedCatalog = if (queriedCatalog.isAuthoritative || !cachedCatalog.isAuthoritative) {
+            queriedCatalog
+        } else {
+            stripExcludedFromCatalog(cachedCatalog, activeHome)
         }
         cachedImePackages = queriedIme
         cachedPermissionState = permState
@@ -574,6 +626,7 @@ class MruEngine(
         }
 
         val wasHydrated = isHydrated
+        val excludedPackages = activeHome + ownPackageName
         val authoritativeInMemoryMru = committedState.mruEntries
         val mergeOutcome = mergePersistedAndUsageEvents(
             inMemoryMru = authoritativeInMemoryMru,
@@ -582,21 +635,24 @@ class MruEngine(
             pendingPreHydrationEntries = pendingPreHydrationEntries,
             catalogSnapshot = queriedCatalog,
             ownPackageName = ownPackageName,
-            knownNonAppPackages = queriedIme,
+            knownNonAppPackages = queriedIme + activeHome,
             nowMs = nowMs,
         )
 
         val candidateState = if (!wasHydrated) {
             MruPersistedState(
                 mruEntries = mergeOutcome.mergedEntries,
-                pinnedApps = diskState.pinnedApps,
+                pinnedApps = diskState.pinnedApps.withoutPackages(excludedPackages),
                 pinnedSetBinding = diskState.pinnedSetBinding,
                 blacklistedPackages = diskState.blacklistedPackages,
                 edgeExclusions = diskState.edgeExclusions,
             )
         } else {
-            // Preserve authoritative in-memory config across bootstrap refresh
-            committedState.copy(mruEntries = mergeOutcome.mergedEntries)
+            // Preserve authoritative in-memory config across bootstrap refresh while pruning CATEGORY_HOME packages.
+            committedState.copy(
+                mruEntries = mergeOutcome.mergedEntries,
+                pinnedApps = committedState.pinnedApps.withoutPackages(excludedPackages),
+            )
         }
 
         lastBootstrapMergedCount = mergeOutcome.mergedUsageCount
@@ -605,14 +661,21 @@ class MruEngine(
             isHydrated = true
             committedState = candidateState
             fastExclusionsMap = candidateState.edgeExclusions
-            val survivingPendingFg = pendingPreHydrationEntries
-                .asReversed()
-                .firstOrNull { pending ->
-                    candidateState.mruEntries.any { it.packageName == pending.packageName }
+            if (currentExternalForegroundPackage == null) {
+                val pendingHome = pendingPreHydrationHomePackage
+                if (pendingHome != null && pendingHome in activeHome) {
+                    currentExternalForegroundPackage = pendingHome
+                } else {
+                    val survivingPendingFg = pendingPreHydrationEntries
+                        .asReversed()
+                        .firstOrNull { pending ->
+                            candidateState.mruEntries.any { it.packageName == pending.packageName }
+                        }
+                        ?.packageName
+                    if (survivingPendingFg != null) {
+                        currentExternalForegroundPackage = survivingPendingFg
+                    }
                 }
-                ?.packageName
-            if (currentExternalForegroundPackage == null && survivingPendingFg != null) {
-                currentExternalForegroundPackage = survivingPendingFg
             }
         } else {
             committedState = candidateState
@@ -620,8 +683,10 @@ class MruEngine(
         }
         pendingPreHydrationEntries.clear()
         pendingLastValidForegroundPackage = null
+        pendingPreHydrationHomePackage = null
 
-        val shouldPersistFull = isPersistenceDegraded || mruDirty
+        val pinsChangedOnDisk = candidateState.pinnedApps != diskState.pinnedApps
+        val shouldPersistFull = isPersistenceDegraded || mruDirty || pinsChangedOnDisk
         val shouldPersistMruOnly = !shouldPersistFull && candidateState.mruEntries != diskState.mruEntries
         if (shouldPersistFull || shouldPersistMruOnly) {
             try {
@@ -652,12 +717,20 @@ class MruEngine(
     }
 
     private suspend fun commitConfigMutationLocked(
+        validateCandidate: (() -> String?)? = null,
         transform: (MruPersistedState) -> MruPersistedState,
     ): MruMutationResult = mutex.withLock {
         if (!ensureHydratedLocked()) {
             return@withLock MruMutationResult.PersistenceFailed(
                 lastPersistenceError ?: "hydration_read_failed",
             )
+        }
+        if (cachedHomePackages.isEmpty()) {
+            refreshHomePackagesLocked()
+        }
+        val validationError = validateCandidate?.invoke()
+        if (validationError != null) {
+            return@withLock MruMutationResult.ValidationRejected(validationError)
         }
 
         val candidateState = transform(committedState)
@@ -703,8 +776,35 @@ class MruEngine(
             if (cachedImePackages.isEmpty()) {
                 cachedImePackages = safeQueryImePackages()
             }
+            var prunedByHotHomeRecovery = false
+            if (cachedHomePackages.isEmpty()) {
+                val recoveredHome = refreshHomePackagesLocked()
+                if (recoveredHome.isNotEmpty()) {
+                    cachedCatalog = stripExcludedFromCatalog(cachedCatalog, recoveredHome)
+                    if (isHydrated) {
+                        prunedByHotHomeRecovery = pruneExcludedHomeOnHotRecoveryLocked(recoveredHome)
+                    }
+                }
+            }
             val allIme = cachedImePackages + signal.dynamicImePackages
             if (pkg in allIme) {
+                if (prunedByHotHomeRecovery) {
+                    publishSnapshotLocked()
+                }
+                return@withLock
+            }
+
+            if (pkg in cachedHomePackages) {
+                if (!isHydrated) {
+                    pendingPreHydrationHomePackage = pkg
+                    pendingLastValidForegroundPackage = null
+                    return@withLock
+                }
+                val foregroundChanged = currentExternalForegroundPackage != pkg
+                if (foregroundChanged || prunedByHotHomeRecovery) {
+                    currentExternalForegroundPackage = pkg
+                    publishSnapshotLocked()
+                }
                 return@withLock
             }
 
@@ -724,6 +824,7 @@ class MruEngine(
                     pendingPreHydrationEntries.removeAt(0)
                 }
                 pendingLastValidForegroundPackage = pkg
+                pendingPreHydrationHomePackage = null
                 return@withLock
             }
 
@@ -733,6 +834,9 @@ class MruEngine(
                 pkg in cachedCatalog.appsByPackage || committedState.mruEntries.any { it.packageName == pkg }
             }
             if (!isKnownLaunchable) {
+                if (prunedByHotHomeRecovery) {
+                    publishSnapshotLocked()
+                }
                 return@withLock
             }
 
@@ -811,6 +915,7 @@ class MruEngine(
             blacklistedPackages = committedState.blacklistedPackages,
             catalog = catalogMap,
             ownPackageName = ownPackageName,
+            homePackages = cachedHomePackages,
         )
         val rightItems = MruListCombiner.buildItems(
             pinnedSlot = rightSlot,
@@ -819,6 +924,7 @@ class MruEngine(
             blacklistedPackages = committedState.blacklistedPackages,
             catalog = catalogMap,
             ownPackageName = ownPackageName,
+            homePackages = cachedHomePackages,
         )
         val quickTarget = MruListCombiner.resolveQuickSwitchTarget(
             mruEntries = committedState.mruEntries,
@@ -826,6 +932,7 @@ class MruEngine(
             blacklistedPackages = committedState.blacklistedPackages,
             catalog = catalogMap,
             ownPackageName = ownPackageName,
+            homePackages = cachedHomePackages,
         )
 
         val snapshot = MruRuntimeSnapshot(
@@ -846,6 +953,81 @@ class MruEngine(
         )
         mutableState.value = snapshot
         onSnapshotPublished(snapshot)
+    }
+
+    private fun isExcludedFromPinning(item: PinnedItemSpec): Boolean =
+        item.referencesPackage(ownPackageName) ||
+            cachedHomePackages.any { item.referencesPackage(it) }
+
+    private fun refreshHomePackagesLocked(): Set<String> {
+        val queried = try {
+            homeResolver.queryHomePackages()
+        } catch (e: Exception) {
+            onErrorLogger("Failed to query CATEGORY_HOME packages", e)
+            emptySet()
+        }
+        val normalized = LinkedHashSet<String>(queried.size)
+        for (raw in queried) {
+            val trimmed = raw.trim()
+            if (trimmed.isNotEmpty() && trimmed != ownPackageName) {
+                normalized.add(trimmed)
+            }
+        }
+        if (normalized.isNotEmpty()) {
+            cachedHomePackages = java.util.Set.copyOf(normalized)
+        }
+        return cachedHomePackages
+    }
+
+    private fun stripExcludedFromCatalog(
+        snapshot: CatalogSnapshot,
+        homePackages: Set<String>,
+    ): CatalogSnapshot {
+        val needsStrip = ownPackageName in snapshot.appsByPackage ||
+            homePackages.any { it in snapshot.appsByPackage }
+        if (!needsStrip) return snapshot
+        val filtered = LinkedHashMap<String, LaunchableAppInfo>(snapshot.appsByPackage.size)
+        for ((pkg, info) in snapshot.appsByPackage) {
+            if (pkg != ownPackageName && pkg !in homePackages) {
+                filtered[pkg] = info
+            }
+        }
+        return snapshot.copy(appsByPackage = filtered)
+    }
+
+    private suspend fun pruneExcludedHomeOnHotRecoveryLocked(recoveredHome: Set<String>): Boolean {
+        val excluded = recoveredHome + ownPackageName
+        pendingPreHydrationEntries.removeAll { it.packageName in excluded }
+        val filteredMru = committedState.mruEntries.filterNot { it.packageName in excluded }
+        val filteredPinned = committedState.pinnedApps.withoutPackages(excluded)
+        if (filteredMru == committedState.mruEntries && filteredPinned == committedState.pinnedApps) {
+            return false
+        }
+        val pinsChanged = filteredPinned != committedState.pinnedApps
+        val nextState = committedState.copy(
+            mruEntries = filteredMru,
+            pinnedApps = filteredPinned,
+        )
+        try {
+            if (pinsChanged || isPersistenceDegraded) {
+                persistence.writeState(nextState)
+            } else {
+                persistence.writeMruEntries(filteredMru)
+            }
+            committedState = nextState
+            mruDirty = false
+            isPersistenceDegraded = false
+            lastPersistenceError = null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            onErrorLogger("Failed to persist hot CATEGORY_HOME pruning", e)
+            lastPersistenceError = e.message ?: e.javaClass.simpleName
+            committedState = nextState
+            mruDirty = true
+            isPersistenceDegraded = true
+        }
+        return true
     }
 
     private fun safeQueryCatalog(): CatalogSnapshot = try {

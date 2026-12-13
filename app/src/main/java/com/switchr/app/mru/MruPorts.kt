@@ -12,6 +12,10 @@ interface ImePackageResolver {
     fun queryImePackages(): Set<String>
 }
 
+fun interface HomePackageResolver {
+    fun queryHomePackages(): Set<String>
+}
+
 object ImePackageExtractor {
     fun extractPackageFromComponent(flattenedComponent: String?): String? {
         val raw = flattenedComponent?.trim().orEmpty()

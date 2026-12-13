@@ -56,6 +56,16 @@ class MruEngineTest {
         override fun queryImePackages(): Set<String> = packages
     }
 
+    private class FakeHomeResolver(
+        var packages: Set<String> = emptySet(),
+        var throwOnQuery: Boolean = false,
+    ) : HomePackageResolver {
+        override fun queryHomePackages(): Set<String> {
+            if (throwOnQuery) throw IllegalStateException("PackageManager binder error")
+            return packages
+        }
+    }
+
     private class FakeUsageStatsGateway(
         var permissionState: UsageStatsPermissionState = UsageStatsPermissionState.GRANTED,
         var events: List<UsageResumeEvent> = emptyList(),
@@ -824,5 +834,203 @@ class MruEngineTest {
             engine.close()
             coordinatorSupervisor.cancelAndJoin()
         }
+    }
+
+    @Test
+    fun homePackagesAreExcludedFromCatalogPinnedMruUsageStatsAndQuickSwitchTargetsApp0OnHomeReturn() = runTest {
+        val nova = "com.teslacoilsw.launcher"
+        val pixelLauncher = "com.google.android.apps.nexuslauncher"
+        val chrome = "com.android.chrome"
+        val telegram = "org.telegram.messenger"
+
+        // Simulate Nova Launcher declaring CATEGORY_LAUNCHER + CATEGORY_HOME and already persisted in DataStore.
+        val catalog = FakeCatalog(standardCatalog(nova, chrome, telegram))
+        val homeResolver = FakeHomeResolver(setOf(nova, pixelLauncher))
+        val persistence = FakePersistenceStore(
+            MruPersistedState(
+                mruEntries = listOf(
+                    MruEntry(nova, lastActiveEpochMs = 4000L),
+                    MruEntry(chrome, lastActiveEpochMs = 3000L),
+                    MruEntry(telegram, lastActiveEpochMs = 2000L),
+                ),
+                pinnedApps = PinnedAppsConfig(
+                    sharedPinned = listOf(PinnedItemSpec(nova), PinnedItemSpec(telegram)),
+                    leftPinned = listOf(PinnedItemSpec(nova)),
+                    rightPinned = listOf(PinnedItemSpec(chrome, secondaryPackageName = nova)),
+                ),
+            ),
+        )
+        val usageGateway = FakeUsageStatsGateway(
+            permissionState = UsageStatsPermissionState.GRANTED,
+            events = listOf(
+                UsageResumeEvent(nova, timestampEpochMs = 4500L),
+                UsageResumeEvent(chrome, timestampEpochMs = 3500L),
+            ),
+        )
+        var nowMs = 5000L
+        val engine = MruEngine(
+            catalog = catalog,
+            imeResolver = FakeImeResolver(),
+            usageStatsGateway = usageGateway,
+            persistence = persistence,
+            homeResolver = homeResolver,
+            clock = { nowMs },
+            engineScope = backgroundScope,
+        )
+
+        // 1. Hydration prunes Nova from mruHistory, ALL 3 pinned slots, installedLaunchableCount, and DataStore.
+        val hydrated = engine.hydrate()
+        assertEquals(listOf(chrome, telegram), hydrated.mruHistory.map { it.packageName })
+        assertEquals(listOf(PinnedItemSpec(telegram)), hydrated.pinnedApps.sharedPinned)
+        assertTrue(hydrated.pinnedApps.leftPinned.isEmpty())
+        assertTrue(hydrated.pinnedApps.rightPinned.isEmpty())
+        assertEquals(2, hydrated.installedLaunchableCount)
+        assertTrue(hydrated.leftSwitcherItems.none { it.packageName == nova || it.secondaryPackageName == nova })
+        assertTrue(hydrated.rightSwitcherItems.none { it.packageName == nova || it.secondaryPackageName == nova })
+        assertEquals(hydrated.mruHistory, persistence.state.mruEntries)
+        assertEquals(hydrated.pinnedApps, persistence.state.pinnedApps)
+
+        // 2. UsageStats with !isAuthoritative catalog still blocks CATEGORY_HOME packages.
+        catalog.snapshot = CatalogSnapshot(emptyMap(), isAuthoritative = false)
+        usageGateway.events = listOf(UsageResumeEvent(nova, timestampEpochMs = 4800L))
+        val nonAuthSnap = engine.refreshBootstrap()
+        assertEquals(listOf(chrome, telegram), nonAuthSnap.mruHistory.map { it.packageName })
+
+        // Restore authoritative catalog
+        catalog.snapshot = standardCatalog(nova, chrome, telegram)
+        engine.refreshBootstrap()
+
+        // 3. pinApp and setPinnedApps reject Nova (single or AppPair) without writing to DataStore.
+        val writesBeforePin = persistence.writeStateCount
+        assertTrue(engine.pinApp(PinnedSetSlot.SHARED, nova) is MruMutationResult.ValidationRejected)
+        assertTrue(
+            engine.pinApp(PinnedSetSlot.LEFT, chrome, secondaryPackageName = nova) is MruMutationResult.ValidationRejected,
+        )
+        assertTrue(
+            engine.setPinnedApps(
+                PinnedAppsConfig(sharedPinned = listOf(PinnedItemSpec(nova))),
+            ) is MruMutationResult.ValidationRejected,
+        )
+        assertEquals(writesBeforePin, persistence.writeStateCount)
+        assertEquals(listOf(PinnedItemSpec(telegram)), engine.state.value.pinnedApps.sharedPinned)
+
+        // 4. Open Chrome (App_0 = Chrome, App_1 = Telegram -> quickSwitchTarget = Telegram).
+        val appWindow = listOf(ObservedWindow(10, WindowKind.APPLICATION, ScreenRect(0, 0, 1080, 2400)))
+        nowMs = 6000L
+        engine.recordWindowStateChanged(
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 10,
+            eventPackageName = chrome,
+            observedWindows = appWindow,
+        )
+        assertEquals(chrome, engine.state.value.currentExternalForegroundPackage)
+        assertEquals(telegram, engine.state.value.quickSwitchTarget?.packageName)
+
+        // 5. Non-APPLICATION window from Nova (e.g., SYSTEM overlay) is ignored.
+        nowMs = 6500L
+        engine.recordWindowStateChanged(
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 11,
+            eventPackageName = nova,
+            observedWindows = listOf(ObservedWindow(11, WindowKind.SYSTEM, ScreenRect(0, 0, 1080, 2400))),
+        )
+        assertEquals(chrome, engine.state.value.currentExternalForegroundPackage)
+
+        // 6. Returning to Nova Launcher (APPLICATION window): updates foreground without inserting into mruHistory or writing DataStore,
+        //    and switches quickSwitchTarget immediately to App_0 (Chrome).
+        val mruWritesBeforeHome = persistence.writeMruCount
+        val stateWritesBeforeHome = persistence.writeStateCount
+        nowMs = 7000L
+        engine.recordWindowStateChanged(
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 12,
+            eventPackageName = nova,
+            observedWindows = listOf(ObservedWindow(12, WindowKind.APPLICATION, ScreenRect(0, 0, 1080, 2400))),
+        )
+        val onHomeSnap = engine.state.value
+        assertEquals(nova, onHomeSnap.currentExternalForegroundPackage)
+        assertEquals(listOf(chrome, telegram), onHomeSnap.mruHistory.map { it.packageName })
+        assertEquals(chrome, onHomeSnap.quickSwitchTarget?.packageName)
+        assertEquals(mruWritesBeforeHome, persistence.writeMruCount)
+        assertEquals(stateWritesBeforeHome, persistence.writeStateCount)
+
+        // MruListCombiner directly excludes homePackages as well
+        val combinedDirect = MruListCombiner.buildItems(
+            pinnedSlot = PinnedSetSlot.SHARED,
+            pinnedApps = PinnedAppsConfig(sharedPinned = listOf(PinnedItemSpec(nova), PinnedItemSpec(telegram))),
+            mruEntries = listOf(MruEntry(nova, lastActiveEpochMs = 9999L), MruEntry(chrome, lastActiveEpochMs = 9000L)),
+            blacklistedPackages = emptySet(),
+            catalog = mapOf(
+                nova to appInfo(nova, "Nova"),
+                chrome to appInfo(chrome, "Chrome"),
+                telegram to appInfo(telegram, "Telegram"),
+            ),
+            ownPackageName = "com.switchr.app",
+            homePackages = setOf(nova),
+        )
+        assertEquals(listOf(telegram, chrome), combinedDirect.map { it.packageName })
+        engine.close()
+    }
+
+    @Test
+    fun homePackageResolverRecoveryAutoPrunesInHotPathAndRetainsCacheAcrossTransientEmptyQueries() = runTest {
+        val nova = "com.teslacoilsw.launcher"
+        val chrome = "com.android.chrome"
+
+        // t=0: HomePackageResolver fails / returns empty during cold start -> Nova temporarily visible in catalog
+        val catalog = FakeCatalog(standardCatalog(nova, chrome))
+        val homeResolver = FakeHomeResolver(packages = emptySet(), throwOnQuery = true)
+        val persistence = FakePersistenceStore(
+            MruPersistedState(
+                mruEntries = listOf(MruEntry(nova, lastActiveEpochMs = 1000L), MruEntry(chrome, lastActiveEpochMs = 900L)),
+                pinnedApps = PinnedAppsConfig(sharedPinned = listOf(PinnedItemSpec(nova))),
+            ),
+        )
+        var nowMs = 2000L
+        val engine = MruEngine(
+            catalog = catalog,
+            imeResolver = FakeImeResolver(),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = persistence,
+            homeResolver = homeResolver,
+            clock = { nowMs },
+            engineScope = backgroundScope,
+        )
+        val initialSnap = engine.hydrate()
+        assertTrue(initialSnap.mruHistory.any { it.packageName == nova })
+        assertTrue(initialSnap.pinnedApps.sharedPinned.any { it.packageName == nova })
+
+        // t=1: HomePackageResolver recovers -> live window event auto-prunes Nova from memory and DataStore!
+        homeResolver.throwOnQuery = false
+        homeResolver.packages = setOf(nova)
+        nowMs = 3000L
+        engine.recordWindowStateChanged(
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 1,
+            eventPackageName = nova,
+            observedWindows = listOf(ObservedWindow(1, WindowKind.APPLICATION, ScreenRect(0, 0, 1080, 2400))),
+        )
+        val hotRecoveredSnap = engine.state.value
+        assertEquals(nova, hotRecoveredSnap.currentExternalForegroundPackage)
+        assertEquals(listOf(chrome), hotRecoveredSnap.mruHistory.map { it.packageName })
+        assertTrue(hotRecoveredSnap.pinnedApps.sharedPinned.isEmpty())
+        assertEquals(chrome, hotRecoveredSnap.quickSwitchTarget?.packageName)
+        assertEquals(listOf(chrome), persistence.state.mruEntries.map { it.packageName })
+        assertTrue(persistence.state.pinnedApps.sharedPinned.isEmpty())
+
+        // t=2: Transient empty/throwing HomePackageResolver preserves cachedHomePackages and blocks Nova from re-entering!
+        homeResolver.packages = emptySet()
+        homeResolver.throwOnQuery = true
+        nowMs = 4000L
+        engine.onPackageChanged(nova)
+        engine.recordWindowStateChanged(
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 2,
+            eventPackageName = nova,
+            observedWindows = listOf(ObservedWindow(2, WindowKind.APPLICATION, ScreenRect(0, 0, 1080, 2400))),
+        )
+        assertEquals(listOf(chrome), engine.state.value.mruHistory.map { it.packageName })
+        assertTrue(engine.pinApp(PinnedSetSlot.SHARED, nova) is MruMutationResult.ValidationRejected)
+        engine.close()
     }
 }

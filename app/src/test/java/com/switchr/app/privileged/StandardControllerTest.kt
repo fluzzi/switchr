@@ -161,4 +161,59 @@ class StandardControllerTest {
             throwingController.launchAppAdjacent("com.sec.app"),
         )
     }
+
+    @Test
+    fun applicationBoundStrategyUnwrapsAppContextWhileActivityBoundStrategyPreservesHost() {
+        data class FakeContextHandle(val label: String, val appHandle: FakeContextHandle? = null)
+
+        val appHandle = FakeContextHandle("applicationContext")
+        val activityHandle = FakeContextHandle("activityHost", appHandle = appHandle)
+
+        val resolvedAppContexts = mutableListOf<FakeContextHandle>()
+        val startedAppCalls = mutableListOf<Triple<FakeContextHandle, Any, Int>>()
+        val appStrategy = createApplicationBoundStrategy(
+            callerContext = activityHandle,
+            extractAppContext = { ctx -> ctx.appHandle ?: ctx },
+            resolveIntent = { ctx, pkg ->
+                resolvedAppContexts += ctx
+                "intent:$pkg"
+            },
+            startIntent = { ctx, target, flags ->
+                startedAppCalls += Triple(ctx, target, flags)
+            },
+        )
+        val appController = StandardController(appStrategy)
+        assertEquals(LaunchAppResult.Launched(false), appController.launchAppAdjacent("com.android.chrome"))
+        assertEquals(listOf(appHandle), resolvedAppContexts)
+        assertEquals(
+            listOf(Triple(appHandle, "intent:com.android.chrome" as Any, StandardController.ADJACENT_LAUNCH_FLAGS)),
+            startedAppCalls,
+        )
+
+        val resolvedActivityHosts = mutableListOf<FakeContextHandle>()
+        val startedActivityCalls = mutableListOf<Triple<FakeContextHandle, Any, Int>>()
+        val activityStrategy = createActivityBoundStrategy(
+            hostActivity = activityHandle,
+            resolveIntent = { host, pkg ->
+                resolvedActivityHosts += host
+                "intent:$pkg"
+            },
+            startIntent = { host, target, flags ->
+                startedActivityCalls += Triple(host, target, flags)
+            },
+        )
+        val activityController = StandardController(activityStrategy)
+        assertEquals(LaunchAppResult.Launched(false), activityController.launchAppAdjacent("org.telegram.messenger"))
+        assertEquals(listOf(activityHandle), resolvedActivityHosts)
+        assertEquals(
+            listOf(
+                Triple(
+                    activityHandle,
+                    "intent:org.telegram.messenger" as Any,
+                    StandardController.ADJACENT_LAUNCH_FLAGS,
+                ),
+            ),
+            startedActivityCalls,
+        )
+    }
 }

@@ -84,7 +84,6 @@
     <string name="mru_action_home">Home</string>
     <string name="mru_action_back">Back</string>
     <string name="mru_action_recents">Recents</string>
-    <string name="mru_action_split">Split</string>
     <string name="mru_action_lock">Lock</string>
     <string name="mru_pinned_header">1C Pinned Slot (%1$s) • L:%2$d R:%3$d</string>
     <string name="mru_slot_shared">SHARED</string>

@@ -51,6 +51,7 @@ import com.switchr.app.mru.MruRuntimeCommand
 import com.switchr.app.mru.MruRuntimeSnapshot
 import com.switchr.app.mru.SwitchrMruStoreProvider
 import com.switchr.app.mru.SystemGlobalAction
+import com.switchr.app.privileged.LaunchAppResult
 import com.switchr.app.privileged.StandardController
 import com.switchr.app.service.ServiceConnectionState
 import com.switchr.app.service.SwitchrAccessibilityService
@@ -76,6 +77,9 @@ class MainActivity : ComponentActivity() {
     }
     private val fallbackController: StandardController by lazy {
         StandardController(applicationContext)
+    }
+    private val activityController: StandardController by lazy {
+        StandardController.forActivity(this)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -143,15 +147,9 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onLaunchAdjacentPackage = { pkg ->
-                        if (connectionState.isConnected) {
-                            SwitchrAccessibilityService.dispatchMruCommand(
-                                MruRuntimeCommand.LaunchAdjacentPackage(
-                                    packageName = pkg,
-                                    requestSplitScreenFirst = true,
-                                ),
-                            )
-                        } else {
-                            fallbackController.launchAppAdjacent(pkg)
+                        val result = activityController.launchAppAdjacent(pkg)
+                        if (result is LaunchAppResult.NotFound) {
+                            lifecycleScope.launch { mruEngine.onPackageRemoved(result.packageName) }
                         }
                     },
                     onTogglePin = { slot, pkg, currentlyPinned ->
@@ -484,7 +482,6 @@ private fun MruAndActionsCard(
                     SystemGlobalAction.HOME to R.string.mru_action_home,
                     SystemGlobalAction.BACK to R.string.mru_action_back,
                     SystemGlobalAction.RECENTS to R.string.mru_action_recents,
-                    SystemGlobalAction.TOGGLE_SPLIT_SCREEN to R.string.mru_action_split,
                     SystemGlobalAction.LOCK_SCREEN to R.string.mru_action_lock,
                 ).forEach { (action, labelRes) ->
                     OutlinedButton(

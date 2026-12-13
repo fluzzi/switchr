@@ -1,5 +1,6 @@
 package com.switchr.app.privileged
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 
@@ -12,6 +13,36 @@ interface AppLaunchStrategy {
     fun startResolvedTarget(target: Any, flags: Int)
 }
 
+internal fun <C> createApplicationBoundStrategy(
+    callerContext: C,
+    extractAppContext: (C) -> C,
+    resolveIntent: (C, String) -> Any?,
+    startIntent: (C, Any, Int) -> Unit,
+): AppLaunchStrategy {
+    val appContext = extractAppContext(callerContext)
+    return object : AppLaunchStrategy {
+        override fun resolveLaunchTarget(packageName: String): Any? =
+            resolveIntent(appContext, packageName)
+
+        override fun startResolvedTarget(target: Any, flags: Int) {
+            startIntent(appContext, target, flags)
+        }
+    }
+}
+
+internal fun <A> createActivityBoundStrategy(
+    hostActivity: A,
+    resolveIntent: (A, String) -> Any?,
+    startIntent: (A, Any, Int) -> Unit,
+): AppLaunchStrategy = object : AppLaunchStrategy {
+    override fun resolveLaunchTarget(packageName: String): Any? =
+        resolveIntent(hostActivity, packageName)
+
+    override fun startResolvedTarget(target: Any, flags: Int) {
+        startIntent(hostActivity, target, flags)
+    }
+}
+
 /**
  * Default unprivileged controller using standard Android launch intents and safe degradation for privileged actions.
  */
@@ -19,7 +50,7 @@ class StandardController(
     private val launchStrategy: AppLaunchStrategy,
 ) : PrivilegedController {
 
-    constructor(context: Context) : this(AndroidAppLaunchStrategy(context.applicationContext))
+    constructor(context: Context) : this(createApplicationBoundAndroidStrategy(context))
 
     override val capabilityState: PrivilegedCapabilityState = PrivilegedCapabilityState.StandardOnly
 
@@ -61,23 +92,39 @@ class StandardController(
         return CloseAppResult.UnsupportedInStandardMode(trimmed)
     }
 
-    private class AndroidAppLaunchStrategy(
-        private val appContext: Context,
-    ) : AppLaunchStrategy {
-        override fun resolveLaunchTarget(packageName: String): Any? =
-            appContext.packageManager.getLaunchIntentForPackage(packageName)
-
-        override fun startResolvedTarget(target: Any, flags: Int) {
-            val intent = (target as Intent).apply { addFlags(flags) }
-            appContext.startActivity(intent)
-        }
-    }
-
     companion object {
         const val LAUNCH_FLAGS: Int =
             Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
 
         const val ADJACENT_LAUNCH_FLAGS: Int =
             LAUNCH_FLAGS or Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT
+
+        fun forActivity(activity: Activity): StandardController =
+            StandardController(createActivityBoundAndroidStrategy(activity))
+
+        private fun createApplicationBoundAndroidStrategy(context: Context): AppLaunchStrategy =
+            createApplicationBoundStrategy(
+                callerContext = context,
+                extractAppContext = { it.applicationContext },
+                resolveIntent = { appCtx, pkg ->
+                    appCtx.packageManager.getLaunchIntentForPackage(pkg)
+                },
+                startIntent = { appCtx, target, flags ->
+                    val intent = (target as Intent).apply { addFlags(flags) }
+                    appCtx.startActivity(intent)
+                },
+            )
+
+        private fun createActivityBoundAndroidStrategy(activity: Activity): AppLaunchStrategy =
+            createActivityBoundStrategy(
+                hostActivity = activity,
+                resolveIntent = { host, pkg ->
+                    host.packageManager.getLaunchIntentForPackage(pkg)
+                },
+                startIntent = { host, target, flags ->
+                    val intent = (target as Intent).apply { addFlags(flags) }
+                    host.startActivity(intent)
+                },
+            )
     }
 }

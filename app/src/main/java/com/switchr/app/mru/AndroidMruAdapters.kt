@@ -50,12 +50,14 @@ object SwitchrMruStoreProvider {
                 scope = engineScope,
             ).also { sharedDataStore = it }
 
+            val homeResolver = AndroidHomePackageResolver(appContext, ownPackage)
             val engine = MruEngine(
                 ownPackageName = ownPackage,
-                catalog = AndroidLaunchableAppCatalog(appContext),
+                catalog = AndroidLaunchableAppCatalog(appContext, homeResolver, ownPackage),
                 imeResolver = AndroidImePackageResolver(appContext),
                 usageStatsGateway = AndroidUsageStatsGateway(appContext),
                 persistence = DataStoreMruPersistence(dataStore),
+                homeResolver = homeResolver,
                 clock = MruClock { System.currentTimeMillis() },
                 engineScope = engineScope,
                 onSnapshotPublished = { snapshot ->
@@ -69,11 +71,63 @@ object SwitchrMruStoreProvider {
     }
 }
 
+internal class AndroidHomePackageResolver(
+    private val appContext: Context,
+    private val ownPackageName: String = runCatching { appContext.packageName }
+        .getOrDefault(MruEngine.DEFAULT_OWN_PACKAGE_NAME),
+) : HomePackageResolver {
+    override fun queryHomePackages(): Set<String> {
+        val pm = runCatching { appContext.packageManager }.getOrNull() ?: return emptySet()
+        val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val resolved = LinkedHashSet<String>()
+
+        runCatching {
+            val infos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(
+                    homeIntent,
+                    PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_ALL.toLong()),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(homeIntent, PackageManager.MATCH_ALL)
+            }
+            for (info in infos) {
+                val pkg = info.activityInfo?.packageName?.trim()
+                if (!pkg.isNullOrEmpty() && pkg != ownPackageName) {
+                    resolved.add(pkg)
+                }
+            }
+        }
+
+        runCatching {
+            val defaultInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.resolveActivity(
+                    homeIntent,
+                    PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                pm.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+            }
+            val pkg = defaultInfo?.activityInfo?.packageName?.trim()
+            if (!pkg.isNullOrEmpty() && pkg != ownPackageName) {
+                resolved.add(pkg)
+            }
+        }
+
+        return java.util.Set.copyOf(resolved)
+    }
+}
+
 internal class AndroidLaunchableAppCatalog(
     private val appContext: Context,
+    private val homeResolver: HomePackageResolver = AndroidHomePackageResolver(appContext),
+    private val ownPackageName: String = runCatching { appContext.packageName }
+        .getOrDefault(MruEngine.DEFAULT_OWN_PACKAGE_NAME),
 ) : LaunchableAppCatalog {
     override fun queryLaunchableApps(): CatalogSnapshot = runCatching {
         val pm = appContext.packageManager ?: return@runCatching CatalogSnapshot(isAuthoritative = false)
+        val excludedHomePackages = runCatching { homeResolver.queryHomePackages() }.getOrDefault(emptySet())
         val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val resolveInfos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             pm.queryIntentActivities(launcherIntent, PackageManager.ResolveInfoFlags.of(0L))
@@ -88,7 +142,7 @@ internal class AndroidLaunchableAppCatalog(
         for (info in resolveInfos) {
             val activityInfo = info.activityInfo ?: continue
             val pkg = activityInfo.packageName?.trim()?.takeIf { it.isNotEmpty() } ?: continue
-            if (pkg in apps) continue
+            if (pkg == ownPackageName || pkg in excludedHomePackages || pkg in apps) continue
             val act = activityInfo.name?.trim()?.takeIf { it.isNotEmpty() }
             val label = runCatching { info.loadLabel(pm)?.toString()?.trim() }
                 .getOrNull()

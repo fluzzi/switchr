@@ -3,6 +3,7 @@
 package com.switchr.app.service
 
 import android.accessibilityservice.AccessibilityService
+import android.app.Activity
 import android.content.Context
 import android.view.View
 import android.view.WindowManager
@@ -294,6 +295,7 @@ class SwitchrAccessibilityServiceTest {
             .filter { Modifier.isStatic(it.modifiers) }
         val forbiddenTypes = listOf(
             Context::class.java,
+            Activity::class.java,
             AccessibilityService::class.java,
             SwitchrAccessibilityService::class.java,
             View::class.java,

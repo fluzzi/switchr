@@ -196,6 +196,10 @@ class ManifestSecurityTest {
             "missing PACKAGE_USAGE_STATS",
         )
         assertManifestRejected(
+            validManifest.replace("android.intent.category.HOME", "android.intent.category.BROWSABLE"),
+            "missing CATEGORY_HOME in <queries>",
+        )
+        assertManifestRejected(
             validManifest.replace("""android:dataExtractionRules="@xml/data_extraction_rules"""", ""),
             "missing dataExtractionRules",
         )
@@ -327,6 +331,19 @@ class ManifestSecurityTest {
             }
         }
         assertTrue("$label <queries> must allow MAIN/LAUNCHER visibility", hasLauncherQuery)
+
+        val hasHomeQuery = queries.any { q ->
+            childElements(q, "intent").any { intent ->
+                val hasMain = childElements(intent, "action").any {
+                    androidAttr(it, "name") == "android.intent.action.MAIN"
+                }
+                val hasHome = childElements(intent, "category").any {
+                    androidAttr(it, "name") == "android.intent.category.HOME"
+                }
+                hasMain && hasHome
+            }
+        }
+        assertTrue("$label <queries> must allow MAIN/HOME visibility for launcher exclusion", hasHomeQuery)
 
         val a11yService = elementsByTag(doc, "service").firstOrNull { el ->
             val name = androidAttr(el, "name")
