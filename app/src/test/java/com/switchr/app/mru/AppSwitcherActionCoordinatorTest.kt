@@ -1,0 +1,302 @@
+package com.switchr.app.mru
+
+import com.switchr.app.model.SwitcherItemModel
+import com.switchr.app.privileged.AppLaunchStrategy
+import com.switchr.app.privileged.LaunchAppResult
+import com.switchr.app.privileged.PrivilegedCapabilityState
+import com.switchr.app.privileged.PrivilegedController
+import com.switchr.app.privileged.StandardController
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class AppSwitcherActionCoordinatorTest {
+
+    private class RecordingStrategy(
+        private val missingPackages: Set<String> = emptySet(),
+        private val failingStartPackages: Set<String> = emptySet(),
+    ) : AppLaunchStrategy {
+        val resolved = mutableListOf<String>()
+        val started = mutableListOf<Pair<String, Int>>()
+
+        override fun resolveLaunchTarget(packageName: String): Any? {
+            resolved += packageName
+            return if (packageName in missingPackages) null else "intent:$packageName"
+        }
+
+        override fun startResolvedTarget(target: Any, flags: Int) {
+            val pkg = (target as String).removePrefix("intent:")
+            started += pkg to flags
+            if (pkg in failingStartPackages) {
+                throw IllegalStateException("launch failed for $pkg")
+            }
+        }
+    }
+
+    @Test
+    fun allFiveNativeGlobalActionsDispatchAndRespectSessionLifecycle() {
+        val performed = mutableListOf<SystemGlobalAction>()
+        var sessionActive = true
+        val coordinator = AppSwitcherActionCoordinator(
+            sessionId = 7L,
+            isSessionActive = { id -> sessionActive && id == 7L },
+            globalActionPerformer = { action ->
+                performed += action
+                true
+            },
+            privilegedController = StandardController(RecordingStrategy()),
+        )
+
+        val expectedIds = mapOf(
+            SystemGlobalAction.HOME to 2,
+            SystemGlobalAction.BACK to 1,
+            SystemGlobalAction.RECENTS to 3,
+            SystemGlobalAction.TOGGLE_SPLIT_SCREEN to 7,
+            SystemGlobalAction.LOCK_SCREEN to 8,
+        )
+        for ((action, expectedId) in expectedIds) {
+            assertEquals(expectedId, action.frameworkActionId)
+            assertEquals(
+                SystemActionResult.Performed(action),
+                coordinator.performSystemAction(action),
+            )
+        }
+        assertEquals(expectedIds.keys.toList(), performed)
+
+        // Disconnected session blocks global action safely without calling performer
+        sessionActive = false
+        assertEquals(
+            SystemActionResult.ServiceDisconnected(SystemGlobalAction.HOME),
+            coordinator.performSystemAction(SystemGlobalAction.HOME),
+        )
+        assertEquals(5, performed.size)
+
+        // Zero sessionId also returns ServiceDisconnected
+        val zeroSession = AppSwitcherActionCoordinator(
+            sessionId = 0L,
+            isSessionActive = { true },
+            globalActionPerformer = { true },
+            privilegedController = StandardController(RecordingStrategy()),
+        )
+        assertEquals(
+            SystemActionResult.ServiceDisconnected(SystemGlobalAction.BACK),
+            zeroSession.performSystemAction(SystemGlobalAction.BACK),
+        )
+    }
+
+    @Test
+    fun performerRejectionAndExceptionsDegradeSafely() {
+        val loggedErrors = mutableListOf<String>()
+        val rejecting = AppSwitcherActionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            globalActionPerformer = { false },
+            privilegedController = StandardController(RecordingStrategy()),
+        )
+        assertEquals(
+            SystemActionResult.UnsupportedOrRejected(SystemGlobalAction.LOCK_SCREEN),
+            rejecting.performSystemAction(SystemGlobalAction.LOCK_SCREEN),
+        )
+
+        val throwing = AppSwitcherActionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            globalActionPerformer = { throw SecurityException("binder error") },
+            privilegedController = StandardController(RecordingStrategy()),
+            onErrorLogger = { msg, _ -> loggedErrors += msg },
+        )
+        assertEquals(
+            SystemActionResult.FailedSafe(SystemGlobalAction.TOGGLE_SPLIT_SCREEN, "SecurityException"),
+            throwing.performSystemAction(SystemGlobalAction.TOGGLE_SPLIT_SCREEN),
+        )
+        assertEquals(1, loggedErrors.size)
+    }
+
+    @Test
+    fun launchAdjacentUsesAdjacentFlagAndSplitToggleNeverBlocksAdjacentLaunch() {
+        val strategy = RecordingStrategy()
+        val performedActions = mutableListOf<SystemGlobalAction>()
+        val coordinatorRejectingSplit = AppSwitcherActionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            globalActionPerformer = { action ->
+                performedActions += action
+                false
+            },
+            privilegedController = StandardController(strategy),
+        )
+
+        val outcome = coordinatorRejectingSplit.launchAdjacent(
+            packageName = "org.telegram.messenger",
+            requestSplitScreenFirst = true,
+        )
+        assertTrue(outcome.splitScreenAttempted)
+        assertEquals(
+            SystemActionResult.UnsupportedOrRejected(SystemGlobalAction.TOGGLE_SPLIT_SCREEN),
+            outcome.splitScreenResult,
+        )
+        assertEquals(LaunchAppResult.Launched(usedPrivilegedBypass = false), outcome.launchResult)
+        assertEquals(listOf(SystemGlobalAction.TOGGLE_SPLIT_SCREEN), performedActions)
+        assertEquals(
+            listOf("org.telegram.messenger" to StandardController.ADJACENT_LAUNCH_FLAGS),
+            strategy.started,
+        )
+
+        // Throwing split-screen toggle still does not block launchAppAdjacent
+        val throwingSplitCoordinator = AppSwitcherActionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            globalActionPerformer = { throw IllegalStateException("split unsupported") },
+            privilegedController = StandardController(strategy),
+        )
+        val outcome2 = throwingSplitCoordinator.launchAdjacent(
+            packageName = "com.android.chrome",
+            requestSplitScreenFirst = true,
+        )
+        assertTrue(outcome2.splitScreenAttempted)
+        assertEquals(
+            SystemActionResult.FailedSafe(SystemGlobalAction.TOGGLE_SPLIT_SCREEN, "IllegalStateException"),
+            outcome2.splitScreenResult,
+        )
+        assertEquals(LaunchAppResult.Launched(usedPrivilegedBypass = false), outcome2.launchResult)
+
+        // Blank package does not trigger split-screen toggle and fails safely
+        val blankOutcome = coordinatorRejectingSplit.launchAdjacent(
+            packageName = "   ",
+            requestSplitScreenFirst = true,
+        )
+        assertFalse(blankOutcome.splitScreenAttempted)
+        assertNull(blankOutcome.splitScreenResult)
+        assertTrue(blankOutcome.launchResult is LaunchAppResult.FailedSafe)
+        assertEquals(1, performedActions.size)
+    }
+
+    @Test
+    fun switchToItemHandlesAppPairsAndSelfHealsNotFoundSymmetricallyOnBothPackages() {
+        val notFoundCallbacks = mutableListOf<String>()
+        val strategyBothPresent = RecordingStrategy()
+        val okCoordinator = AppSwitcherActionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            globalActionPerformer = { true },
+            privilegedController = StandardController(strategyBothPresent),
+            onPackageNotFound = { notFoundCallbacks += it },
+        )
+
+        val pairItem = SwitcherItemModel(
+            packageName = "org.telegram.messenger",
+            label = "Telegram + Chrome",
+            isPinned = true,
+            secondaryPackageName = "com.android.chrome",
+        )
+        assertEquals(
+            LaunchAppResult.Launched(usedPrivilegedBypass = false),
+            okCoordinator.switchToItem(pairItem),
+        )
+        assertEquals(
+            listOf(
+                "org.telegram.messenger" to StandardController.LAUNCH_FLAGS,
+                "com.android.chrome" to StandardController.ADJACENT_LAUNCH_FLAGS,
+            ),
+            strategyBothPresent.started,
+        )
+        assertTrue(notFoundCallbacks.isEmpty())
+
+        // Primary missing: triggers onPackageNotFound(primary) and does not launch secondary
+        val missingPrimaryCalls = mutableListOf<String>()
+        val primaryMissingStrategy = RecordingStrategy(missingPackages = setOf("org.telegram.messenger"))
+        val primaryMissingCoord = AppSwitcherActionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            globalActionPerformer = { true },
+            privilegedController = StandardController(primaryMissingStrategy),
+            onPackageNotFound = { missingPrimaryCalls += it },
+        )
+        assertEquals(
+            LaunchAppResult.NotFound("org.telegram.messenger"),
+            primaryMissingCoord.switchToItem(pairItem),
+        )
+        assertEquals(listOf("org.telegram.messenger"), missingPrimaryCalls)
+        assertEquals(listOf("org.telegram.messenger"), primaryMissingStrategy.resolved)
+        assertTrue(primaryMissingStrategy.started.isEmpty())
+
+        // Secondary missing: launches primary, triggers symmetric onPackageNotFound(secondary), returns NotFound(secondary)
+        val missingSecondaryCalls = mutableListOf<String>()
+        val secondaryMissingStrategy = RecordingStrategy(missingPackages = setOf("com.android.chrome"))
+        val secondaryMissingCoord = AppSwitcherActionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            globalActionPerformer = { true },
+            privilegedController = StandardController(secondaryMissingStrategy),
+            onPackageNotFound = { missingSecondaryCalls += it },
+        )
+        assertEquals(
+            LaunchAppResult.NotFound("com.android.chrome"),
+            secondaryMissingCoord.switchToItem(pairItem),
+        )
+        assertEquals(listOf("com.android.chrome"), missingSecondaryCalls)
+        assertEquals(
+            listOf("org.telegram.messenger" to StandardController.LAUNCH_FLAGS),
+            secondaryMissingStrategy.started,
+        )
+    }
+
+    @Test
+    fun quickSwitchToPreviousHandlesPresentAndAbsentTargets() {
+        val strategy = RecordingStrategy()
+        val coordinator = AppSwitcherActionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            globalActionPerformer = { true },
+            privilegedController = StandardController(strategy),
+        )
+
+        assertEquals(
+            QuickSwitchOutcome.NoRecentTarget,
+            coordinator.quickSwitchToPrevious(MruRuntimeSnapshot()),
+        )
+        assertTrue(strategy.started.isEmpty())
+
+        val target = SwitcherItemModel(packageName = "com.android.chrome", label = "Chrome")
+        val snapshot = MruRuntimeSnapshot(quickSwitchTarget = target)
+        val outcome = coordinator.quickSwitchToPrevious(snapshot)
+        assertEquals(
+            QuickSwitchOutcome.Switched(
+                target = target,
+                result = LaunchAppResult.Launched(usedPrivilegedBypass = false),
+            ),
+            outcome,
+        )
+        assertEquals(
+            listOf("com.android.chrome" to StandardController.LAUNCH_FLAGS),
+            strategy.started,
+        )
+    }
+
+    @Test
+    fun switchToAppReportsNotFoundEvenThroughCustomPrivilegedController() {
+        val healed = mutableListOf<String>()
+        val fakePriv = object : PrivilegedController {
+            override val capabilityState: PrivilegedCapabilityState = PrivilegedCapabilityState.StandardOnly
+            override val isForceCloseSupported: Boolean = false
+            override fun launchApp(packageName: String): LaunchAppResult = LaunchAppResult.NotFound(packageName)
+            override fun launchAppAdjacent(packageName: String): LaunchAppResult = LaunchAppResult.NotFound(packageName)
+            override fun queryRunningPackages(): Set<String> = emptySet()
+            override fun closeApp(packageName: String, taskId: Int?) =
+                com.switchr.app.privileged.CloseAppResult.UnsupportedInStandardMode(packageName)
+        }
+        val coordinator = AppSwitcherActionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            globalActionPerformer = { true },
+            privilegedController = fakePriv,
+            onPackageNotFound = { healed += it },
+        )
+
+        assertEquals(LaunchAppResult.NotFound("com.gone.primary"), coordinator.switchToApp("com.gone.primary"))
+        assertEquals(LaunchAppResult.NotFound("com.gone.adj"), coordinator.launchAdjacent("com.gone.adj").launchResult)
+        assertEquals(listOf("com.gone.primary", "com.gone.adj"), healed)
+    }
+}

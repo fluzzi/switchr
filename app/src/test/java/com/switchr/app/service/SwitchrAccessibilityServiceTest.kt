@@ -1,3 +1,5 @@
+@file:OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+
 package com.switchr.app.service
 
 import android.accessibilityservice.AccessibilityService
@@ -7,8 +9,26 @@ import android.view.WindowManager
 import com.switchr.app.model.EdgeSide
 import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.model.SwitcherRenderState
+import com.switchr.app.mru.CatalogSnapshot
+import com.switchr.app.mru.ImePackageResolver
+import com.switchr.app.mru.LaunchableAppCatalog
+import com.switchr.app.mru.LaunchableAppInfo
+import com.switchr.app.mru.MruEngine
+import com.switchr.app.mru.MruEntry
+import com.switchr.app.mru.MruPersistedState
+import com.switchr.app.mru.MruPersistenceStore
+import com.switchr.app.mru.MruRuntimeCommand
+import com.switchr.app.mru.MruRuntimeSnapshot
+import com.switchr.app.mru.PinnedAppsConfig
+import com.switchr.app.mru.PinnedItemSpec
+import com.switchr.app.mru.SystemGlobalAction
+import com.switchr.app.mru.TriggerMruSyncCoordinator
+import com.switchr.app.mru.UsageResumeEvent
+import com.switchr.app.mru.UsageStatsGateway
+import com.switchr.app.mru.UsageStatsPermissionState
 import com.switchr.app.render.SwitcherRenderer
 import com.switchr.app.trigger.BackCoexistenceMode
+import com.switchr.app.trigger.EdgeExclusionMode
 import com.switchr.app.trigger.EdgeSwipeCapture
 import com.switchr.app.trigger.EdgeTriggerConfig
 import com.switchr.app.trigger.EdgeTriggerOverlayCoordinator
@@ -16,6 +36,7 @@ import com.switchr.app.trigger.EdgeTriggerRuntimeHub
 import com.switchr.app.trigger.ExtendedBackDelegationMode
 import com.switchr.app.trigger.OverlayApplyOutcome
 import com.switchr.app.trigger.OverlayStripPlatformBridge
+import com.switchr.app.trigger.PinnedSetBinding
 import com.switchr.app.trigger.ScreenRect
 import com.switchr.app.trigger.SwipeTargetZone
 import com.switchr.app.trigger.VerticalHitZone
@@ -23,8 +44,17 @@ import com.switchr.app.trigger.WindowEnvironmentSnapshot
 import java.lang.reflect.Modifier
 import java.util.IdentityHashMap
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -238,6 +268,28 @@ class SwitchrAccessibilityServiceTest {
 
     @Test
     fun companionObjectHoldsZeroContextServiceOrViewReferences() {
+        SwitchrAccessibilityService.mruRuntimeHub.publishSnapshot(
+            MruRuntimeSnapshot(
+                isHydrated = true,
+                currentExternalForegroundPackage = "org.telegram.messenger",
+                quickSwitchTarget = SwitcherItemModel(packageName = "com.android.chrome", label = "Chrome"),
+                mruHistory = listOf(MruEntry(packageName = "org.telegram.messenger", lastActiveEpochMs = 1000L)),
+                pinnedApps = PinnedAppsConfig(sharedPinned = listOf(PinnedItemSpec("com.android.chrome"))),
+                pinnedSetBinding = PinnedSetBinding.PER_EDGE,
+                blacklistedPackages = setOf("com.bad.app"),
+                edgeExclusions = mapOf("org.telegram.messenger" to EdgeExclusionMode.LEFT_ONLY),
+                installedLaunchableCount = 2,
+                usageStatsPermission = UsageStatsPermissionState.GRANTED,
+                leftSwitcherItems = listOf(SwitcherItemModel(packageName = "com.android.chrome", label = "Chrome", isPinned = true)),
+                rightSwitcherItems = listOf(SwitcherItemModel(packageName = "com.android.chrome", label = "Chrome", isPinned = true)),
+            ),
+        )
+        assertTrue(
+            SwitchrAccessibilityService.dispatchMruCommand(
+                MruRuntimeCommand.PerformGlobalAction(SystemGlobalAction.HOME),
+            ),
+        )
+
         val staticFields = SwitchrAccessibilityService::class.java.declaredFields
             .filter { Modifier.isStatic(it.modifiers) }
         val forbiddenTypes = listOf(
@@ -246,6 +298,7 @@ class SwitchrAccessibilityServiceTest {
             SwitchrAccessibilityService::class.java,
             View::class.java,
             WindowManager::class.java,
+            MruEngine::class.java,
         )
 
         val visited = IdentityHashMap<Any, Boolean>()
@@ -452,5 +505,107 @@ class SwitchrAccessibilityServiceTest {
         assertFalse(hub.diagnosticsFlow.value.isServiceConnected)
         assertNull(hub.diagnosticsFlow.value.lastExternalForegroundPackage)
         assertEquals(0, hub.diagnosticsFlow.value.delegatedBackSwipes)
+    }
+
+    @Test
+    fun dispatchMruCommandDeliversBufferedCommandsWithoutBlocking() = runTest {
+        val received = mutableListOf<MruRuntimeCommand>()
+        val collectorJob = launch {
+            SwitchrAccessibilityService.mruRuntimeHub.commandsFlow
+                .take(4)
+                .toList(received)
+        }
+        advanceUntilIdle()
+
+        val sent = listOf(
+            MruRuntimeCommand.PerformGlobalAction(SystemGlobalAction.HOME),
+            MruRuntimeCommand.QuickSwitchPrevious,
+            MruRuntimeCommand.SwitchToPackage("com.android.chrome"),
+            MruRuntimeCommand.LaunchAdjacentPackage("org.telegram.messenger", requestSplitScreenFirst = true),
+        )
+        for (cmd in sent) {
+            assertTrue(SwitchrAccessibilityService.dispatchMruCommand(cmd))
+        }
+        advanceUntilIdle()
+        collectorJob.join()
+
+        assertEquals(sent, received)
+    }
+
+    @Test
+    fun triggerMruSyncCoordinatorEnforcesDataStoreAuthorityAcrossBothEdgesOnColdStart() = runTest {
+        var persistedState = MruPersistedState(
+            mruEntries = listOf(MruEntry("org.telegram.messenger", lastActiveEpochMs = 1000L)),
+            pinnedSetBinding = PinnedSetBinding.PER_EDGE,
+            edgeExclusions = mapOf("org.telegram.messenger" to EdgeExclusionMode.RIGHT_ONLY),
+        )
+        var writeStateCount = 0
+        val persistence = object : MruPersistenceStore {
+            override suspend fun readState(): MruPersistedState = persistedState
+            override suspend fun writeState(state: MruPersistedState) {
+                writeStateCount++
+                persistedState = state
+            }
+            override suspend fun writeMruEntries(entries: List<MruEntry>) {
+                persistedState = persistedState.copy(mruEntries = entries)
+            }
+        }
+        val syncSupervisor = SupervisorJob(coroutineContext[Job])
+        val syncScope = CoroutineScope(coroutineContext + syncSupervisor)
+        val engine = MruEngine(
+            catalog = object : LaunchableAppCatalog {
+                override fun queryLaunchableApps(): CatalogSnapshot = CatalogSnapshot(
+                    mapOf("org.telegram.messenger" to LaunchableAppInfo("org.telegram.messenger", label = "Telegram")),
+                )
+            },
+            imeResolver = object : ImePackageResolver {
+                override fun queryImePackages(): Set<String> = emptySet()
+            },
+            usageStatsGateway = object : UsageStatsGateway {
+                override fun checkPermission(): UsageStatsPermissionState = UsageStatsPermissionState.DENIED
+                override fun queryResumeEvents(beginEpochMs: Long, endEpochMs: Long): List<UsageResumeEvent> = emptyList()
+            },
+            persistence = persistence,
+            engineScope = syncScope,
+        )
+
+        val hub = EdgeTriggerRuntimeHub(ownPackageName = "com.switchr.app")
+        assertEquals(emptyMap<String, EdgeExclusionMode>(), hub.configFlow.value.appExclusions)
+        assertEquals(PinnedSetBinding.SHARED, hub.configFlow.value.leftEdge.pinnedSetBinding)
+        assertEquals(PinnedSetBinding.SHARED, hub.configFlow.value.rightEdge.pinnedSetBinding)
+
+        val syncJob = TriggerMruSyncCoordinator.start(
+            scope = syncScope,
+            mruEngine = engine,
+            triggerHub = hub,
+            isSessionValid = { true },
+        )
+        try {
+            advanceUntilIdle()
+
+            // Cold start must NOT overwrite DataStore with hub defaults; instead DataStore seeds BOTH edges.
+            assertEquals(0, writeStateCount)
+            assertEquals(mapOf("org.telegram.messenger" to EdgeExclusionMode.RIGHT_ONLY), persistedState.edgeExclusions)
+            assertEquals(PinnedSetBinding.PER_EDGE, persistedState.pinnedSetBinding)
+            assertEquals(mapOf("org.telegram.messenger" to EdgeExclusionMode.RIGHT_ONLY), hub.configFlow.value.appExclusions)
+            assertEquals(PinnedSetBinding.PER_EDGE, hub.configFlow.value.leftEdge.pinnedSetBinding)
+            assertEquals(PinnedSetBinding.PER_EDGE, hub.configFlow.value.rightEdge.pinnedSetBinding)
+
+            // Subsequent hub update propagates cleanly to MruEngine and DataStore.
+            hub.updateConfig {
+                it.copy(
+                    leftEdge = it.leftEdge.copy(pinnedSetBinding = PinnedSetBinding.SHARED),
+                    rightEdge = it.rightEdge.copy(pinnedSetBinding = PinnedSetBinding.SHARED),
+                )
+            }
+            advanceUntilIdle()
+
+            assertEquals(PinnedSetBinding.SHARED, engine.state.value.pinnedSetBinding)
+            assertEquals(PinnedSetBinding.SHARED, persistedState.pinnedSetBinding)
+        } finally {
+            syncJob.cancel()
+            engine.close()
+            syncSupervisor.cancelAndJoin()
+        }
     }
 }

@@ -192,6 +192,10 @@ class ManifestSecurityTest {
             "missing <queries>",
         )
         assertManifestRejected(
+            validManifest.replace("android.permission.PACKAGE_USAGE_STATS", "android.permission.CAMERA"),
+            "missing PACKAGE_USAGE_STATS",
+        )
+        assertManifestRejected(
             validManifest.replace("""android:dataExtractionRules="@xml/data_extraction_rules"""", ""),
             "missing dataExtractionRules",
         )
@@ -288,6 +292,14 @@ class ManifestSecurityTest {
                 )
             }
         }
+
+        val declaredUsageStats = elementsByTag(doc, "uses-permission").any { el ->
+            androidAttr(el, "name") == "android.permission.PACKAGE_USAGE_STATS"
+        }
+        assertTrue(
+            "$label must declare android.permission.PACKAGE_USAGE_STATS for non-destructive MRU bootstrap",
+            declaredUsageStats,
+        )
 
         val apps = elementsByTag(doc, "application")
         assertTrue("$label must declare <application>", apps.size == 1)

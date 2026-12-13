@@ -1,0 +1,207 @@
+package com.switchr.app.mru
+
+import android.accessibilityservice.AccessibilityService
+import android.app.AppOpsManager
+import android.app.usage.UsageEvents
+import android.app.usage.UsageStatsManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Process
+import android.provider.Settings
+import android.util.Log
+import android.view.inputmethod.InputMethodManager
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import com.switchr.app.service.SwitchrAccessibilityService
+import java.io.File
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+
+/**
+ * Process-wide singleton providing the single DataStore instance and [MruEngine].
+ * Intentionally holds zero subscriptions on [SwitchrAccessibilityService.mruRuntimeHub] command flows
+ * so the service companion graph never retains Context or MruEngine references.
+ */
+object SwitchrMruStoreProvider {
+    private const val TAG = "SwitchrMruStore"
+    private const val DATASTORE_DIR = "datastore"
+    private const val DATASTORE_FILE_NAME = "switchr_mru.preferences_pb"
+
+    private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    private var sharedDataStore: DataStore<Preferences>? = null
+
+    @Volatile
+    private var sharedEngine: MruEngine? = null
+
+    fun getOrCreateEngine(context: Context): MruEngine {
+        sharedEngine?.let { return it }
+        return synchronized(this) {
+            sharedEngine?.let { return it }
+            val appContext = context.applicationContext
+            val ownPackage = runCatching { appContext.packageName }.getOrDefault(MruEngine.DEFAULT_OWN_PACKAGE_NAME)
+            val dataStoreFile = File(File(appContext.filesDir, DATASTORE_DIR), DATASTORE_FILE_NAME)
+            val dataStore = sharedDataStore ?: createFileBackedMruDataStore(
+                file = dataStoreFile,
+                scope = engineScope,
+            ).also { sharedDataStore = it }
+
+            val engine = MruEngine(
+                ownPackageName = ownPackage,
+                catalog = AndroidLaunchableAppCatalog(appContext),
+                imeResolver = AndroidImePackageResolver(appContext),
+                usageStatsGateway = AndroidUsageStatsGateway(appContext),
+                persistence = DataStoreMruPersistence(dataStore),
+                clock = MruClock { System.currentTimeMillis() },
+                engineScope = engineScope,
+                onSnapshotPublished = { snapshot ->
+                    SwitchrAccessibilityService.mruRuntimeHub.publishSnapshot(snapshot)
+                },
+                onErrorLogger = { message, error -> Log.e(TAG, message, error) },
+            )
+            sharedEngine = engine
+            engine
+        }
+    }
+}
+
+internal class AndroidLaunchableAppCatalog(
+    private val appContext: Context,
+) : LaunchableAppCatalog {
+    override fun queryLaunchableApps(): CatalogSnapshot = runCatching {
+        val pm = appContext.packageManager ?: return@runCatching CatalogSnapshot(isAuthoritative = false)
+        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val resolveInfos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.queryIntentActivities(launcherIntent, PackageManager.ResolveInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.queryIntentActivities(launcherIntent, 0)
+        }
+        if (resolveInfos.isEmpty()) {
+            return@runCatching CatalogSnapshot(isAuthoritative = false)
+        }
+        val apps = LinkedHashMap<String, LaunchableAppInfo>(resolveInfos.size)
+        for (info in resolveInfos) {
+            val activityInfo = info.activityInfo ?: continue
+            val pkg = activityInfo.packageName?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            if (pkg in apps) continue
+            val act = activityInfo.name?.trim()?.takeIf { it.isNotEmpty() }
+            val label = runCatching { info.loadLabel(pm)?.toString()?.trim() }
+                .getOrNull()
+                ?.takeIf { it.isNotEmpty() }
+                ?: pkg
+            apps[pkg] = LaunchableAppInfo(
+                packageName = pkg,
+                activityName = act,
+                label = label,
+            )
+        }
+        if (apps.isEmpty()) {
+            CatalogSnapshot(isAuthoritative = false)
+        } else {
+            CatalogSnapshot(appsByPackage = apps, isAuthoritative = true)
+        }
+    }.getOrDefault(CatalogSnapshot(isAuthoritative = false))
+}
+
+internal class AndroidImePackageResolver(
+    private val appContext: Context,
+) : ImePackageResolver {
+    override fun queryImePackages(): Set<String> {
+        val resolved = LinkedHashSet<String>()
+        val imm = runCatching {
+            appContext.getSystemService(InputMethodManager::class.java)
+        }.getOrNull()
+
+        runCatching {
+            imm?.enabledInputMethodList?.forEach { info ->
+                info.packageName?.trim()?.takeIf { it.isNotEmpty() }?.let(resolved::add)
+            }
+        }
+        runCatching {
+            imm?.inputMethodList?.forEach { info ->
+                info.packageName?.trim()?.takeIf { it.isNotEmpty() }?.let(resolved::add)
+            }
+        }
+        runCatching {
+            val flattened = Settings.Secure.getString(
+                appContext.contentResolver,
+                Settings.Secure.DEFAULT_INPUT_METHOD,
+            )
+            ImePackageExtractor.extractPackageFromComponent(flattened)?.let(resolved::add)
+        }
+        return java.util.Set.copyOf(resolved)
+    }
+}
+
+internal class AndroidUsageStatsGateway(
+    private val appContext: Context,
+) : UsageStatsGateway {
+    override fun checkPermission(): UsageStatsPermissionState = runCatching {
+        val appOps = appContext.getSystemService(AppOpsManager::class.java)
+            ?: return@runCatching UsageStatsPermissionState.UNAVAILABLE
+        val mode = appOps.unsafeCheckOpNoThrow(
+            AppOpsManager.OPSTR_GET_USAGE_STATS,
+            Process.myUid(),
+            appContext.packageName,
+        )
+        when (mode) {
+            AppOpsManager.MODE_ALLOWED -> UsageStatsPermissionState.GRANTED
+            AppOpsManager.MODE_DEFAULT -> {
+                val granted = appContext.checkCallingOrSelfPermission(
+                    android.Manifest.permission.PACKAGE_USAGE_STATS,
+                ) == PackageManager.PERMISSION_GRANTED
+                if (granted) UsageStatsPermissionState.GRANTED else UsageStatsPermissionState.DENIED
+            }
+            else -> UsageStatsPermissionState.DENIED
+        }
+    }.getOrDefault(UsageStatsPermissionState.UNAVAILABLE)
+
+    override fun queryResumeEvents(beginEpochMs: Long, endEpochMs: Long): List<UsageResumeEvent> {
+        if (checkPermission() != UsageStatsPermissionState.GRANTED) return emptyList()
+        if (endEpochMs < beginEpochMs) return emptyList()
+
+        return runCatching {
+            val usm = appContext.getSystemService(UsageStatsManager::class.java)
+                ?: return@runCatching emptyList()
+            val usageEvents = usm.queryEvents(beginEpochMs, endEpochMs)
+                ?: return@runCatching emptyList()
+            val event = UsageEvents.Event()
+            val collected = ArrayList<UsageResumeEvent>()
+            while (usageEvents.hasNextEvent()) {
+                if (!usageEvents.getNextEvent(event)) break
+                if (event.eventType == UsageEvents.Event.ACTIVITY_RESUMED) {
+                    val pkg = event.packageName?.trim().orEmpty()
+                    if (pkg.isNotEmpty()) {
+                        val act = event.className?.trim()?.takeIf { it.isNotEmpty() }
+                        collected += UsageResumeEvent(
+                            packageName = pkg,
+                            activityName = act,
+                            timestampEpochMs = event.timeStamp,
+                        )
+                    }
+                }
+            }
+            java.util.List.copyOf(collected)
+        }.getOrDefault(emptyList())
+    }
+}
+
+internal class AndroidGlobalActionPerformer(
+    private val service: AccessibilityService,
+) : GlobalActionPerformer {
+    override fun perform(action: SystemGlobalAction): Boolean = when (action) {
+        SystemGlobalAction.HOME -> service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
+        SystemGlobalAction.BACK -> service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+        SystemGlobalAction.RECENTS -> service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
+        SystemGlobalAction.LOCK_SCREEN -> service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN)
+        SystemGlobalAction.TOGGLE_SPLIT_SCREEN -> {
+            @Suppress("DEPRECATION")
+            service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_TOGGLE_SPLIT_SCREEN)
+        }
+    }
+}

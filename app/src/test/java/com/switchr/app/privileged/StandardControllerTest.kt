@@ -126,4 +126,39 @@ class StandardControllerTest {
         assertTrue(controller.closeApp(" ") is CloseAppResult.FailedSafe)
         assertEquals(emptySet<String>(), controller.queryRunningPackages())
     }
+
+    @Test
+    fun launchAppAdjacentUsesAdjacentFlagsAndHandlesFailuresSafely() {
+        val strategy = FakeAppLaunchStrategy()
+        val controller = StandardController(strategy)
+
+        val ok = controller.launchAppAdjacent("  com.android.chrome  ")
+        assertEquals(LaunchAppResult.Launched(usedPrivilegedBypass = false), ok)
+        assertEquals(listOf("com.android.chrome"), strategy.resolvedPackages)
+        assertEquals(
+            listOf("target:com.android.chrome" to StandardController.ADJACENT_LAUNCH_FLAGS),
+            strategy.startedCalls,
+        )
+        assertTrue(
+            (StandardController.ADJACENT_LAUNCH_FLAGS and android.content.Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT) != 0,
+        )
+
+        val blankRes = controller.launchAppAdjacent("   ")
+        assertTrue(blankRes is LaunchAppResult.FailedSafe)
+        assertEquals(1, strategy.resolvedPackages.size)
+
+        val missingController = StandardController(FakeAppLaunchStrategy(resolver = { null }))
+        assertEquals(
+            LaunchAppResult.NotFound("com.gone.app"),
+            missingController.launchAppAdjacent("com.gone.app"),
+        )
+
+        val throwingController = StandardController(
+            FakeAppLaunchStrategy(starter = { _, _ -> throw SecurityException("denied") }),
+        )
+        assertEquals(
+            LaunchAppResult.FailedSafe("com.sec.app", "SecurityException"),
+            throwingController.launchAppAdjacent("com.sec.app"),
+        )
+    }
 }

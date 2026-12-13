@@ -2,14 +2,29 @@ package com.switchr.app.service
 
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
+import android.content.pm.LauncherApps
 import android.content.res.Configuration
 import android.graphics.Rect
+import android.os.Handler
+import android.os.Looper
+import android.os.UserHandle
+import android.provider.Settings
 import android.util.Log
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.InputMethodManager
+import com.switchr.app.mru.AndroidGlobalActionPerformer
+import com.switchr.app.mru.AppSwitcherActionCoordinator
+import com.switchr.app.mru.ImePackageExtractor
+import com.switchr.app.mru.MruEngine
+import com.switchr.app.mru.MruRuntimeCommand
+import com.switchr.app.mru.MruRuntimeHub
+import com.switchr.app.mru.MruRuntimeSnapshot
+import com.switchr.app.mru.SwitchrMruStoreProvider
+import com.switchr.app.mru.TriggerMruSyncCoordinator
+import com.switchr.app.privileged.StandardController
 import com.switchr.app.render.NoOpSwitcherRenderer
 import com.switchr.app.render.SwitcherRenderer
 import com.switchr.app.trigger.EdgeTriggerConfig
@@ -136,6 +151,10 @@ class SwitchrAccessibilityService : AccessibilityService() {
 
     private var serviceScope: CoroutineScope? = null
     private var overlayCoordinator: EdgeTriggerOverlayCoordinator? = null
+    private var mruEngine: MruEngine? = null
+    private var actionCoordinator: AppSwitcherActionCoordinator? = null
+    private var registeredLauncherApps: LauncherApps? = null
+    private var launcherAppsCallback: LauncherApps.Callback? = null
     private val tempBoundsRect = Rect()
     private val sessionObservedImePackages: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
 
@@ -179,10 +198,83 @@ class SwitchrAccessibilityService : AccessibilityService() {
 
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         serviceScope = scope
+
+        val engine = SwitchrMruStoreProvider.getOrCreateEngine(applicationContext)
+        mruEngine = engine
+        actionCoordinator = AppSwitcherActionCoordinator(
+            sessionId = sessionId,
+            isSessionActive = { id -> instanceSessionId == id },
+            globalActionPerformer = AndroidGlobalActionPerformer(this),
+            privilegedController = StandardController(applicationContext),
+            onPackageNotFound = { missingPkg ->
+                scope.launch { engine.onPackageRemoved(missingPkg) }
+            },
+            onErrorLogger = { message, error -> Log.e(TAG, message, error) },
+        )
+
+        registerLauncherAppsCallback(scope = scope, engine = engine, sessionId = sessionId)
+
+        TriggerMruSyncCoordinator.start(
+            scope = scope,
+            mruEngine = engine,
+            triggerHub = runtimeHub,
+            isSessionValid = { instanceSessionId == sessionId },
+        )
+
         scope.launch {
             runtimeHub.configFlow.collect {
                 if (instanceSessionId == sessionId) {
                     refreshOverlayEnvironment()
+                }
+            }
+        }
+        scope.launch {
+            mruRuntimeHub.commandsFlow.collect { command ->
+                if (instanceSessionId != sessionId) return@collect
+                val activeActions = actionCoordinator ?: return@collect
+                when (command) {
+                    is MruRuntimeCommand.PerformGlobalAction -> {
+                        val result = activeActions.performSystemAction(command.action)
+                        Log.i(MRU_TAG, "globalAction=${command.action} result=$result")
+                    }
+
+                    is MruRuntimeCommand.QuickSwitchPrevious -> {
+                        val result = activeActions.quickSwitchToPrevious(engine.state.value)
+                        Log.i(MRU_TAG, "quickSwitch result=$result")
+                    }
+
+                    is MruRuntimeCommand.SwitchToPackage -> {
+                        val result = activeActions.switchToApp(command.packageName)
+                        Log.i(MRU_TAG, "switchTo pkg=${command.packageName} result=$result")
+                    }
+
+                    is MruRuntimeCommand.LaunchAdjacentPackage -> {
+                        val result = activeActions.launchAdjacent(
+                            packageName = command.packageName,
+                            requestSplitScreenFirst = command.requestSplitScreenFirst,
+                        )
+                        Log.i(
+                            MRU_TAG,
+                            "launchAdjacent pkg=${command.packageName} splitFirst=${command.requestSplitScreenFirst} result=$result",
+                        )
+                    }
+
+                    is MruRuntimeCommand.RefreshBootstrap -> {
+                        val wasHydrated = engine.state.value.isHydrated
+                        val refreshed = engine.refreshBootstrap()
+                        if (!wasHydrated && refreshed.isHydrated) {
+                            TriggerMruSyncCoordinator.start(
+                                scope = scope,
+                                mruEngine = engine,
+                                triggerHub = runtimeHub,
+                                isSessionValid = { instanceSessionId == sessionId },
+                            )
+                        }
+                        Log.i(
+                            MRU_TAG,
+                            "refreshBootstrap hydrated=${refreshed.isHydrated} mruCount=${refreshed.mruHistory.size}",
+                        )
+                    }
                 }
             }
         }
@@ -222,6 +314,14 @@ class SwitchrAccessibilityService : AccessibilityService() {
                 windows = observedWindows,
                 knownNonAppPackages = knownNonAppPackages,
             )
+            mruEngine?.enqueueWindowStateChanged(
+                eventType = eventType,
+                eventWindowId = windowId,
+                eventPackageName = eventPackageName,
+                eventClassName = event.className?.toString(),
+                observedWindows = observedWindows,
+                dynamicImePackages = knownNonAppPackages,
+            )
         }
 
         refreshOverlayEnvironment(preloadedWindows = observedWindows)
@@ -249,9 +349,63 @@ class SwitchrAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    private fun registerLauncherAppsCallback(
+        scope: CoroutineScope,
+        engine: MruEngine,
+        sessionId: Long,
+    ) {
+        val launcherApps = runCatching { getSystemService(LauncherApps::class.java) }.getOrNull() ?: return
+        val callback = object : LauncherApps.Callback() {
+            override fun onPackageRemoved(packageName: String, user: UserHandle) {
+                if (instanceSessionId == sessionId) {
+                    scope.launch { engine.onPackageRemoved(packageName) }
+                }
+            }
+
+            override fun onPackageAdded(packageName: String, user: UserHandle) {
+                if (instanceSessionId == sessionId) {
+                    scope.launch { engine.onPackageAdded(packageName) }
+                }
+            }
+
+            override fun onPackageChanged(packageName: String, user: UserHandle) {
+                if (instanceSessionId == sessionId) {
+                    scope.launch { engine.onPackageChanged(packageName) }
+                }
+            }
+
+            override fun onPackagesAvailable(
+                packageNames: Array<out String>,
+                user: UserHandle,
+                replacing: Boolean,
+            ) {
+                if (instanceSessionId == sessionId) {
+                    scope.launch { engine.onPackagesAvailable(packageNames.toList(), replacing) }
+                }
+            }
+
+            override fun onPackagesUnavailable(
+                packageNames: Array<out String>,
+                user: UserHandle,
+                replacing: Boolean,
+            ) {
+                if (instanceSessionId == sessionId) {
+                    scope.launch { engine.onPackagesUnavailable(packageNames.toList(), replacing) }
+                }
+            }
+        }
+        val registered = runCatching {
+            launcherApps.registerCallback(callback, Handler(Looper.getMainLooper()))
+        }.isSuccess
+        if (registered) {
+            registeredLauncherApps = launcherApps
+            launcherAppsCallback = callback
+        }
+    }
+
     private fun refreshKnownNonAppPackages() {
-        val imePackages = runCatching {
-            val imm = getSystemService(InputMethodManager::class.java)
+        val imm = runCatching { getSystemService(InputMethodManager::class.java) }.getOrNull()
+        val enabledImePackages = runCatching {
             imm?.enabledInputMethodList
                 ?.mapNotNull { info ->
                     info.packageName?.trim()?.takeIf { it.isNotEmpty() && it != resolvedOwnPackage }
@@ -259,13 +413,35 @@ class SwitchrAccessibilityService : AccessibilityService() {
                 .orEmpty()
         }.getOrDefault(emptyList())
 
+        val installedImePackages = runCatching {
+            imm?.inputMethodList
+                ?.mapNotNull { info ->
+                    info.packageName?.trim()?.takeIf { it.isNotEmpty() && it != resolvedOwnPackage }
+                }
+                .orEmpty()
+        }.getOrDefault(emptyList())
+
+        val defaultImePackage = runCatching {
+            val flattened = Settings.Secure.getString(
+                contentResolver,
+                Settings.Secure.DEFAULT_INPUT_METHOD,
+            )
+            ImePackageExtractor.extractPackageFromComponent(flattened)
+                ?.takeIf { it != resolvedOwnPackage }
+        }.getOrNull()
+
         val combined = LinkedHashSet<String>(
             WindowSnapshotAnalyzer.DEFAULT_NON_APP_PACKAGES.size +
-                imePackages.size +
-                sessionObservedImePackages.size,
+                enabledImePackages.size +
+                installedImePackages.size +
+                sessionObservedImePackages.size + 1,
         )
         combined.addAll(WindowSnapshotAnalyzer.DEFAULT_NON_APP_PACKAGES)
-        combined.addAll(imePackages)
+        combined.addAll(enabledImePackages)
+        combined.addAll(installedImePackages)
+        if (defaultImePackage != null) {
+            combined.add(defaultImePackage)
+        }
         synchronized(sessionObservedImePackages) {
             combined.addAll(sessionObservedImePackages)
         }
@@ -352,8 +528,17 @@ class SwitchrAccessibilityService : AccessibilityService() {
         serviceScope = null
         val coordinatorToTeardown = overlayCoordinator
         overlayCoordinator = null
+        val launcherAppsToUnregister = registeredLauncherApps
+        val callbackToUnregister = launcherAppsCallback
+        registeredLauncherApps = null
+        launcherAppsCallback = null
+        actionCoordinator = null
+        mruEngine = null
 
         try {
+            if (launcherAppsToUnregister != null && callbackToUnregister != null) {
+                runCatching { launcherAppsToUnregister.unregisterCallback(callbackToUnregister) }
+            }
             scopeToCancel?.cancel()
             coordinatorToTeardown?.teardown()
         } finally {
@@ -363,6 +548,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "SwitchrA11yService"
+        private const val MRU_TAG = "SwitchrMru"
         private const val DEFAULT_PACKAGE_NAME = "com.switchr.app"
 
         private val sessionCounter = AtomicLong(0L)
@@ -372,6 +558,12 @@ class SwitchrAccessibilityService : AccessibilityService() {
         internal val runtimeHub = EdgeTriggerRuntimeHub(ownPackageName = DEFAULT_PACKAGE_NAME)
         val triggerConfig: StateFlow<EdgeTriggerConfig> = runtimeHub.configFlow.asStateFlow()
         val triggerDiagnostics: StateFlow<EdgeTriggerDiagnosticsState> = runtimeHub.diagnosticsFlow.asStateFlow()
+
+        internal val mruRuntimeHub = MruRuntimeHub()
+        val mruState: StateFlow<MruRuntimeSnapshot> = mruRuntimeHub.stateFlow.asStateFlow()
+
+        fun dispatchMruCommand(command: MruRuntimeCommand): Boolean =
+            mruRuntimeHub.tryDispatch(command)
 
         fun updateTriggerConfig(transform: (EdgeTriggerConfig) -> EdgeTriggerConfig) {
             runtimeHub.updateConfig(transform)

@@ -72,4 +72,36 @@
     <string name="spike_toggle_left_only_switchr">Toggle LEFT_ONLY on Switchr (com.switchr.app)</string>
     <string name="spike_reset_config">Reset Trigger Config</string>
     <string name="spike_value_none">None</string>
+
+    <string name="mru_card_title">MRU Engine, Pinned Apps &amp; Native Actions</string>
+    <string name="mru_status_summary">Hydrated: %1$s • Launchable apps: %2$d • UsageStats: %3$s</string>
+    <string name="mru_persistence_degraded">Storage warning: DataStore persistence degraded (in-memory active)</string>
+    <string name="mru_open_usage_settings">Open Usage Access Settings</string>
+    <string name="mru_rerun_bootstrap">Re-run UsageStats Bootstrap</string>
+    <string name="mru_quick_switch_button">Quick Switch (App_1): %1$s</string>
+    <string name="mru_quick_switch_none">Quick Switch (App_1): None</string>
+    <string name="mru_global_actions_header">Native Global Actions (Requires Service)</string>
+    <string name="mru_action_home">Home</string>
+    <string name="mru_action_back">Back</string>
+    <string name="mru_action_recents">Recents</string>
+    <string name="mru_action_split">Split</string>
+    <string name="mru_action_lock">Lock</string>
+    <string name="mru_pinned_header">1C Pinned Slot (%1$s) • L:%2$d R:%3$d</string>
+    <string name="mru_slot_shared">SHARED</string>
+    <string name="mru_slot_left">LEFT</string>
+    <string name="mru_slot_right">RIGHT</string>
+    <string name="mru_recent_apps_header">Recent Apps &amp; Edge Preview (Up to 5)</string>
+    <string name="mru_recent_none">No launchable MRU entries recorded yet</string>
+    <string name="mru_app_row_title">%1$s (%2$s)</string>
+    <string name="mru_app_row_meta">Pinned: %1$s • Blacklisted: %2$s • 5A: %3$s</string>
+    <string name="mru_btn_switch">Switch</string>
+    <string name="mru_btn_adjacent">Adjacent</string>
+    <string name="mru_btn_pin">Pin</string>
+    <string name="mru_btn_unpin">Unpin</string>
+    <string name="mru_btn_blacklist">Block</string>
+    <string name="mru_btn_unblacklist">Unblock</string>
+    <string name="mru_btn_cycle_5a">5A: %1$s</string>
+    <string name="mru_switcher_preview_line">Combined %1$s (%2$d): %3$s</string>
+    <string name="mru_bool_yes">Yes</string>
+    <string name="mru_bool_no">No</string>
 </resources>

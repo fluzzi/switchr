@@ -25,7 +25,13 @@ class StandardController(
 
     override val isForceCloseSupported: Boolean = false
 
-    override fun launchApp(packageName: String): LaunchAppResult {
+    override fun launchApp(packageName: String): LaunchAppResult =
+        launchWithFlags(packageName = packageName, flags = LAUNCH_FLAGS)
+
+    override fun launchAppAdjacent(packageName: String): LaunchAppResult =
+        launchWithFlags(packageName = packageName, flags = ADJACENT_LAUNCH_FLAGS)
+
+    private fun launchWithFlags(packageName: String, flags: Int): LaunchAppResult {
         val trimmed = packageName.trim()
         if (trimmed.isEmpty()) {
             return LaunchAppResult.FailedSafe(packageName, "blank_package_name")
@@ -38,7 +44,7 @@ class StandardController(
         } ?: return LaunchAppResult.NotFound(trimmed)
 
         return try {
-            launchStrategy.startResolvedTarget(target, LAUNCH_FLAGS)
+            launchStrategy.startResolvedTarget(target, flags)
             LaunchAppResult.Launched(usedPrivilegedBypass = false)
         } catch (e: Exception) {
             LaunchAppResult.FailedSafe(trimmed, e.javaClass.simpleName)
@@ -70,5 +76,8 @@ class StandardController(
     companion object {
         const val LAUNCH_FLAGS: Int =
             Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+
+        const val ADJACENT_LAUNCH_FLAGS: Int =
+            LAUNCH_FLAGS or Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT
     }
 }

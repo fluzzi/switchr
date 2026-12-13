@@ -27,6 +27,8 @@ interface PrivilegedController {
 
     fun launchApp(packageName: String): LaunchAppResult
 
+    fun launchAppAdjacent(packageName: String): LaunchAppResult
+
     fun queryRunningPackages(): Set<String>
 
     fun closeApp(packageName: String, taskId: Int? = null): CloseAppResult

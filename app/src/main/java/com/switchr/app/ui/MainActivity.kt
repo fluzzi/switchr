@@ -43,7 +43,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import com.switchr.app.R
+import com.switchr.app.model.EdgeSide
+import com.switchr.app.mru.MruEngine
+import com.switchr.app.mru.MruRuntimeCommand
+import com.switchr.app.mru.MruRuntimeSnapshot
+import com.switchr.app.mru.SwitchrMruStoreProvider
+import com.switchr.app.mru.SystemGlobalAction
+import com.switchr.app.privileged.StandardController
 import com.switchr.app.service.ServiceConnectionState
 import com.switchr.app.service.SwitchrAccessibilityService
 import com.switchr.app.trigger.BackCoexistenceMode
@@ -57,22 +65,37 @@ import com.switchr.app.trigger.ExtendedBackDelegationMode
 import com.switchr.app.trigger.ImeBehavior
 import com.switchr.app.trigger.OrientationTriggerProfile
 import com.switchr.app.trigger.PinnedSetBinding
+import com.switchr.app.trigger.PinnedSetSlot
 import com.switchr.app.trigger.ScreenOrientation
 import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    private val mruEngine: MruEngine by lazy {
+        SwitchrMruStoreProvider.getOrCreateEngine(applicationContext)
+    }
+    private val fallbackController: StandardController by lazy {
+        StandardController(applicationContext)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        lifecycleScope.launch {
+            val hydrated = mruEngine.hydrate()
+            seedTriggerHubIfDisconnected(hydrated)
+        }
         setContent {
             SwitchrTheme {
                 val connectionState by SwitchrAccessibilityService.connectionState.collectAsStateWithLifecycle()
                 val triggerConfig by SwitchrAccessibilityService.triggerConfig.collectAsStateWithLifecycle()
                 val triggerDiagnostics by SwitchrAccessibilityService.triggerDiagnostics.collectAsStateWithLifecycle()
+                val mruState by SwitchrAccessibilityService.mruState.collectAsStateWithLifecycle()
                 MainStatusScreen(
                     connectionState = connectionState,
                     triggerConfig = triggerConfig,
                     triggerDiagnostics = triggerDiagnostics,
+                    mruState = mruState,
                     ownPackageName = packageName,
                     onOpenAccessibilitySettings = {
                         runCatching {
@@ -82,6 +105,134 @@ class MainActivity : ComponentActivity() {
                             startActivity(intent)
                         }
                     },
+                    onOpenUsageAccessSettings = {
+                        runCatching {
+                            val intent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            startActivity(intent)
+                        }
+                    },
+                    onRefreshBootstrap = {
+                        lifecycleScope.launch {
+                            val refreshed = mruEngine.refreshBootstrap()
+                            seedTriggerHubIfDisconnected(refreshed)
+                        }
+                    },
+                    onPerformGlobalAction = { action ->
+                        SwitchrAccessibilityService.dispatchMruCommand(
+                            MruRuntimeCommand.PerformGlobalAction(action),
+                        )
+                    },
+                    onQuickSwitch = {
+                        if (connectionState.isConnected) {
+                            SwitchrAccessibilityService.dispatchMruCommand(MruRuntimeCommand.QuickSwitchPrevious)
+                        } else {
+                            mruState.quickSwitchTarget?.let { target ->
+                                fallbackController.launchApp(target.packageName)
+                            }
+                        }
+                    },
+                    onSwitchPackage = { pkg ->
+                        if (connectionState.isConnected) {
+                            SwitchrAccessibilityService.dispatchMruCommand(
+                                MruRuntimeCommand.SwitchToPackage(pkg),
+                            )
+                        } else {
+                            fallbackController.launchApp(pkg)
+                        }
+                    },
+                    onLaunchAdjacentPackage = { pkg ->
+                        if (connectionState.isConnected) {
+                            SwitchrAccessibilityService.dispatchMruCommand(
+                                MruRuntimeCommand.LaunchAdjacentPackage(
+                                    packageName = pkg,
+                                    requestSplitScreenFirst = true,
+                                ),
+                            )
+                        } else {
+                            fallbackController.launchAppAdjacent(pkg)
+                        }
+                    },
+                    onTogglePin = { slot, pkg, currentlyPinned ->
+                        lifecycleScope.launch {
+                            if (currentlyPinned) {
+                                mruEngine.unpinApp(slot = slot, packageName = pkg)
+                            } else {
+                                mruEngine.pinApp(slot = slot, packageName = pkg)
+                            }
+                        }
+                    },
+                    onToggleBlacklist = { pkg, currentlyBlacklisted ->
+                        lifecycleScope.launch {
+                            mruEngine.setPackageBlacklisted(pkg, !currentlyBlacklisted)
+                        }
+                    },
+                    onCycleEdgeExclusion = { pkg, currentMode ->
+                        val nextMode = when (currentMode) {
+                            EdgeExclusionMode.NONE -> EdgeExclusionMode.LEFT_ONLY
+                            EdgeExclusionMode.LEFT_ONLY -> EdgeExclusionMode.RIGHT_ONLY
+                            EdgeExclusionMode.RIGHT_ONLY -> EdgeExclusionMode.BOTH
+                            EdgeExclusionMode.BOTH -> EdgeExclusionMode.NONE
+                        }
+                        lifecycleScope.launch {
+                            mruEngine.setEdgeExclusion(pkg, nextMode)
+                            seedTriggerHubIfDisconnected(mruEngine.state.value)
+                        }
+                    },
+                    onPersistPinnedBinding = { nextBinding ->
+                        SwitchrAccessibilityService.updateTriggerConfig {
+                            it.copy(
+                                leftEdge = it.leftEdge.copy(pinnedSetBinding = nextBinding),
+                                rightEdge = it.rightEdge.copy(pinnedSetBinding = nextBinding),
+                            )
+                        }
+                        lifecycleScope.launch {
+                            mruEngine.setPinnedSetBinding(nextBinding)
+                        }
+                    },
+                    onToggleLeftOnlyExclusion = { targetPkg ->
+                        toggleLeftOnlyExclusion(targetPkg)
+                        val nextMode = SwitchrAccessibilityService.triggerConfig.value
+                            .exclusionForPackage(targetPkg)
+                        lifecycleScope.launch {
+                            mruEngine.setEdgeExclusion(targetPkg, nextMode)
+                        }
+                    },
+                    onResetAllTriggerConfig = {
+                        SwitchrAccessibilityService.resetTriggerConfig()
+                        lifecycleScope.launch {
+                            mruEngine.setEdgeExclusions(emptyMap())
+                            mruEngine.setPinnedSetBinding(PinnedSetBinding.SHARED)
+                        }
+                    },
+                )
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        lifecycleScope.launch {
+            val refreshed = mruEngine.refreshBootstrap()
+            seedTriggerHubIfDisconnected(refreshed)
+        }
+    }
+
+    private fun seedTriggerHubIfDisconnected(snapshot: MruRuntimeSnapshot) {
+        if (!snapshot.isHydrated) return
+        if (SwitchrAccessibilityService.connectionState.value.isConnected) return
+        SwitchrAccessibilityService.updateTriggerConfig { current ->
+            if (current.appExclusions == snapshot.edgeExclusions &&
+                current.leftEdge.pinnedSetBinding == snapshot.pinnedSetBinding &&
+                current.rightEdge.pinnedSetBinding == snapshot.pinnedSetBinding
+            ) {
+                current
+            } else {
+                current.copy(
+                    appExclusions = snapshot.edgeExclusions,
+                    leftEdge = current.leftEdge.copy(pinnedSetBinding = snapshot.pinnedSetBinding),
+                    rightEdge = current.rightEdge.copy(pinnedSetBinding = snapshot.pinnedSetBinding),
                 )
             }
         }
@@ -108,8 +259,21 @@ private fun MainStatusScreen(
     connectionState: ServiceConnectionState,
     triggerConfig: EdgeTriggerConfig,
     triggerDiagnostics: EdgeTriggerDiagnosticsState,
+    mruState: MruRuntimeSnapshot,
     ownPackageName: String,
     onOpenAccessibilitySettings: () -> Unit,
+    onOpenUsageAccessSettings: () -> Unit,
+    onRefreshBootstrap: () -> Unit,
+    onPerformGlobalAction: (SystemGlobalAction) -> Unit,
+    onQuickSwitch: () -> Unit,
+    onSwitchPackage: (String) -> Unit,
+    onLaunchAdjacentPackage: (String) -> Unit,
+    onTogglePin: (PinnedSetSlot, String, Boolean) -> Unit,
+    onToggleBlacklist: (String, Boolean) -> Unit,
+    onCycleEdgeExclusion: (String, EdgeExclusionMode) -> Unit,
+    onPersistPinnedBinding: (PinnedSetBinding) -> Unit,
+    onToggleLeftOnlyExclusion: (String) -> Unit,
+    onResetAllTriggerConfig: () -> Unit,
 ) {
     val scrollState = rememberScrollState()
     Scaffold { innerPadding ->
@@ -140,12 +304,29 @@ private fun MainStatusScreen(
                     onOpenAccessibilitySettings = onOpenAccessibilitySettings,
                 )
 
+                MruAndActionsCard(
+                    connectionState = connectionState,
+                    mruState = mruState,
+                    onOpenUsageAccessSettings = onOpenUsageAccessSettings,
+                    onRefreshBootstrap = onRefreshBootstrap,
+                    onPerformGlobalAction = onPerformGlobalAction,
+                    onQuickSwitch = onQuickSwitch,
+                    onSwitchPackage = onSwitchPackage,
+                    onLaunchAdjacentPackage = onLaunchAdjacentPackage,
+                    onTogglePin = onTogglePin,
+                    onToggleBlacklist = onToggleBlacklist,
+                    onCycleEdgeExclusion = onCycleEdgeExclusion,
+                )
+
                 EmpiricalTelemetryCard(diagnostics = triggerDiagnostics)
 
                 CalibrationControlsCard(
                     config = triggerConfig,
                     diagnostics = triggerDiagnostics,
                     ownPackageName = ownPackageName,
+                    onPersistPinnedBinding = onPersistPinnedBinding,
+                    onToggleLeftOnlyExclusion = onToggleLeftOnlyExclusion,
+                    onResetAllTriggerConfig = onResetAllTriggerConfig,
                 )
 
                 Spacer(modifier = Modifier.height(8.dp))
@@ -194,6 +375,313 @@ private fun ServiceStatusCard(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(text = stringResource(R.string.main_open_accessibility_settings))
+            }
+        }
+    }
+}
+
+@Composable
+private fun MruAndActionsCard(
+    connectionState: ServiceConnectionState,
+    mruState: MruRuntimeSnapshot,
+    onOpenUsageAccessSettings: () -> Unit,
+    onRefreshBootstrap: () -> Unit,
+    onPerformGlobalAction: (SystemGlobalAction) -> Unit,
+    onQuickSwitch: () -> Unit,
+    onSwitchPackage: (String) -> Unit,
+    onLaunchAdjacentPackage: (String) -> Unit,
+    onTogglePin: (PinnedSetSlot, String, Boolean) -> Unit,
+    onToggleBlacklist: (String, Boolean) -> Unit,
+    onCycleEdgeExclusion: (String, EdgeExclusionMode) -> Unit,
+) {
+    var selectedSlot by remember { mutableStateOf(PinnedSetSlot.SHARED) }
+    val activeSlot = when (mruState.pinnedSetBinding) {
+        PinnedSetBinding.SHARED -> PinnedSetSlot.SHARED
+        PinnedSetBinding.PER_EDGE ->
+            if (selectedSlot == PinnedSetSlot.RIGHT) PinnedSetSlot.RIGHT else PinnedSetSlot.LEFT
+    }
+    val yesLabel = stringResource(R.string.mru_bool_yes)
+    val noLabel = stringResource(R.string.mru_bool_no)
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.mru_card_title),
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Text(
+                text = stringResource(
+                    R.string.mru_status_summary,
+                    if (mruState.isHydrated) yesLabel else noLabel,
+                    mruState.installedLaunchableCount,
+                    mruState.usageStatsPermission.name,
+                ),
+                style = MaterialTheme.typography.bodySmall,
+            )
+            if (mruState.isPersistenceDegraded) {
+                Text(
+                    text = stringResource(R.string.mru_persistence_degraded),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onOpenUsageAccessSettings,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.mru_open_usage_settings),
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+                FilledTonalButton(
+                    onClick = onRefreshBootstrap,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.mru_rerun_bootstrap),
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+            }
+
+            val quickTarget = mruState.quickSwitchTarget
+            Button(
+                onClick = onQuickSwitch,
+                enabled = quickTarget != null,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = if (quickTarget != null) {
+                        stringResource(R.string.mru_quick_switch_button, quickTarget.label)
+                    } else {
+                        stringResource(R.string.mru_quick_switch_none)
+                    },
+                )
+            }
+
+            HorizontalDivider()
+
+            Text(
+                text = stringResource(R.string.mru_global_actions_header),
+                style = MaterialTheme.typography.labelLarge,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                listOf(
+                    SystemGlobalAction.HOME to R.string.mru_action_home,
+                    SystemGlobalAction.BACK to R.string.mru_action_back,
+                    SystemGlobalAction.RECENTS to R.string.mru_action_recents,
+                    SystemGlobalAction.TOGGLE_SPLIT_SCREEN to R.string.mru_action_split,
+                    SystemGlobalAction.LOCK_SCREEN to R.string.mru_action_lock,
+                ).forEach { (action, labelRes) ->
+                    OutlinedButton(
+                        onClick = { onPerformGlobalAction(action) },
+                        enabled = connectionState.isConnected,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = stringResource(labelRes),
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider()
+
+            Text(
+                text = stringResource(
+                    R.string.mru_pinned_header,
+                    activeSlot.name,
+                    mruState.leftSwitcherItems.count { it.isPinned },
+                    mruState.rightSwitcherItems.count { it.isPinned },
+                ),
+                style = MaterialTheme.typography.labelLarge,
+            )
+            if (mruState.pinnedSetBinding == PinnedSetBinding.PER_EDGE) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    SelectableOptionButton(
+                        label = stringResource(R.string.mru_slot_left),
+                        selected = activeSlot == PinnedSetSlot.LEFT,
+                        modifier = Modifier.weight(1f),
+                        onClick = { selectedSlot = PinnedSetSlot.LEFT },
+                    )
+                    SelectableOptionButton(
+                        label = stringResource(R.string.mru_slot_right),
+                        selected = activeSlot == PinnedSetSlot.RIGHT,
+                        modifier = Modifier.weight(1f),
+                        onClick = { selectedSlot = PinnedSetSlot.RIGHT },
+                    )
+                }
+            } else {
+                SelectableOptionButton(
+                    label = stringResource(R.string.mru_slot_shared),
+                    selected = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = { selectedSlot = PinnedSetSlot.SHARED },
+                )
+            }
+
+            val leftPreview = mruState.itemsForEdge(EdgeSide.LEFT)
+                .take(4)
+                .joinToString(", ") { it.label }
+                .ifEmpty { stringResource(R.string.spike_value_none) }
+            val rightPreview = mruState.itemsForEdge(EdgeSide.RIGHT)
+                .take(4)
+                .joinToString(", ") { it.label }
+                .ifEmpty { stringResource(R.string.spike_value_none) }
+
+            Text(
+                text = stringResource(
+                    R.string.mru_switcher_preview_line,
+                    EdgeSide.LEFT.name,
+                    mruState.leftSwitcherItems.size,
+                    leftPreview,
+                ),
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Text(
+                text = stringResource(
+                    R.string.mru_switcher_preview_line,
+                    EdgeSide.RIGHT.name,
+                    mruState.rightSwitcherItems.size,
+                    rightPreview,
+                ),
+                style = MaterialTheme.typography.bodySmall,
+            )
+
+            HorizontalDivider()
+
+            Text(
+                text = stringResource(R.string.mru_recent_apps_header),
+                style = MaterialTheme.typography.labelLarge,
+            )
+
+            val recentPreview = mruState.mruHistory.take(5)
+            if (recentPreview.isEmpty()) {
+                Text(
+                    text = stringResource(R.string.mru_recent_none),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            } else {
+                val slotPinnedPackages = mruState.pinnedApps.itemsForSlot(activeSlot)
+                    .map { it.packageName }
+                    .toSet()
+                recentPreview.forEach { entry ->
+                    val pkg = entry.packageName
+                    val isPinned = pkg in slotPinnedPackages
+                    val isBlacklisted = pkg in mruState.blacklistedPackages
+                    val exclMode = mruState.edgeExclusions[pkg] ?: EdgeExclusionMode.NONE
+                    val displayLabel = mruState.leftSwitcherItems.firstOrNull { it.packageName == pkg }?.label
+                        ?: mruState.rightSwitcherItems.firstOrNull { it.packageName == pkg }?.label
+                        ?: pkg
+
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = MaterialTheme.shapes.small,
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.mru_app_row_title, displayLabel, pkg),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            Text(
+                                text = stringResource(
+                                    R.string.mru_app_row_meta,
+                                    if (isPinned) yesLabel else noLabel,
+                                    if (isBlacklisted) yesLabel else noLabel,
+                                    exclMode.name,
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = { onSwitchPackage(pkg) },
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.mru_btn_switch),
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = { onLaunchAdjacentPackage(pkg) },
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.mru_btn_adjacent),
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = { onTogglePin(activeSlot, pkg, isPinned) },
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(
+                                            if (isPinned) R.string.mru_btn_unpin else R.string.mru_btn_pin,
+                                        ),
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = { onToggleBlacklist(pkg, isBlacklisted) },
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(
+                                            if (isBlacklisted) R.string.mru_btn_unblacklist else R.string.mru_btn_blacklist,
+                                        ),
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = { onCycleEdgeExclusion(pkg, exclMode) },
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.mru_btn_cycle_5a, exclMode.name),
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -417,6 +905,9 @@ private fun CalibrationControlsCard(
     config: EdgeTriggerConfig,
     diagnostics: EdgeTriggerDiagnosticsState,
     ownPackageName: String,
+    onPersistPinnedBinding: (PinnedSetBinding) -> Unit,
+    onToggleLeftOnlyExclusion: (String) -> Unit,
+    onResetAllTriggerConfig: () -> Unit,
 ) {
     var editingOrientation by remember { mutableStateOf(ScreenOrientation.PORTRAIT) }
     val activeProfile = config.profileFor(editingOrientation)
@@ -740,12 +1231,7 @@ private fun CalibrationControlsCard(
                 checked = config.leftEdge.pinnedSetBinding == PinnedSetBinding.PER_EDGE,
                 onCheckedChange = { perEdge ->
                     val nextBinding = if (perEdge) PinnedSetBinding.PER_EDGE else PinnedSetBinding.SHARED
-                    SwitchrAccessibilityService.updateTriggerConfig {
-                        it.copy(
-                            leftEdge = it.leftEdge.copy(pinnedSetBinding = nextBinding),
-                            rightEdge = it.rightEdge.copy(pinnedSetBinding = nextBinding),
-                        )
-                    }
+                    onPersistPinnedBinding(nextBinding)
                 },
             )
 
@@ -779,7 +1265,7 @@ private fun CalibrationControlsCard(
             Button(
                 onClick = {
                     if (externalTarget != null) {
-                        toggleLeftOnlyExclusion(externalTarget)
+                        onToggleLeftOnlyExclusion(externalTarget)
                     }
                 },
                 enabled = externalTarget != null,
@@ -795,14 +1281,14 @@ private fun CalibrationControlsCard(
             }
 
             OutlinedButton(
-                onClick = { toggleLeftOnlyExclusion(ownPackageName) },
+                onClick = { onToggleLeftOnlyExclusion(ownPackageName) },
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(text = stringResource(R.string.spike_toggle_left_only_switchr))
             }
 
             OutlinedButton(
-                onClick = { SwitchrAccessibilityService.resetTriggerConfig() },
+                onClick = onResetAllTriggerConfig,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(text = stringResource(R.string.spike_reset_config))

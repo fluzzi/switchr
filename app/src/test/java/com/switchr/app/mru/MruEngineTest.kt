@@ -1,0 +1,828 @@
+@file:OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+
+package com.switchr.app.mru
+
+import com.switchr.app.model.EdgeSide
+import com.switchr.app.trigger.EdgeBehaviorConfig
+import com.switchr.app.trigger.EdgeExclusionMode
+import com.switchr.app.trigger.EdgeTriggerConfig
+import com.switchr.app.trigger.EdgeTriggerGeometryCalculator
+import com.switchr.app.trigger.EdgeTriggerRuntimeHub
+import com.switchr.app.trigger.ObservedWindow
+import com.switchr.app.trigger.PinnedSetBinding
+import com.switchr.app.trigger.PinnedSetSlot
+import com.switchr.app.trigger.ScreenRect
+import com.switchr.app.trigger.StripSuppressionReason
+import com.switchr.app.trigger.WindowEnvironmentSnapshot
+import com.switchr.app.trigger.WindowKind
+import com.switchr.app.trigger.WindowSnapshotAnalyzer
+import java.io.File
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class MruEngineTest {
+
+    @Rule
+    @JvmField
+    val tempFolder = TemporaryFolder()
+
+    private class FakeCatalog(
+        var snapshot: CatalogSnapshot,
+    ) : LaunchableAppCatalog {
+        override fun queryLaunchableApps(): CatalogSnapshot = snapshot
+    }
+
+    private class FakeImeResolver(
+        var packages: Set<String> = emptySet(),
+    ) : ImePackageResolver {
+        override fun queryImePackages(): Set<String> = packages
+    }
+
+    private class FakeUsageStatsGateway(
+        var permissionState: UsageStatsPermissionState = UsageStatsPermissionState.GRANTED,
+        var events: List<UsageResumeEvent> = emptyList(),
+        var throwOnQuery: Boolean = false,
+    ) : UsageStatsGateway {
+        var queryCallCount: Int = 0
+            private set
+
+        override fun checkPermission(): UsageStatsPermissionState = permissionState
+
+        override fun queryResumeEvents(beginEpochMs: Long, endEpochMs: Long): List<UsageResumeEvent> {
+            queryCallCount++
+            if (throwOnQuery) throw SecurityException("usage stats disabled")
+            return events
+        }
+    }
+
+    private class FakePersistenceStore(
+        initialState: MruPersistedState = MruPersistedState(),
+    ) : MruPersistenceStore {
+        var state: MruPersistedState = initialState
+        var readDelayMs: Long = 0L
+        var readError: Exception? = null
+        var writeStateError: Exception? = null
+        var writeMruError: Exception? = null
+        var readCount: Int = 0
+            private set
+        var writeStateCount: Int = 0
+            private set
+        var writeMruCount: Int = 0
+            private set
+
+        override suspend fun readState(): MruPersistedState {
+            readCount++
+            if (readDelayMs > 0L) delay(readDelayMs)
+            readError?.let { throw it }
+            return state
+        }
+
+        override suspend fun writeState(state: MruPersistedState) {
+            writeStateCount++
+            writeStateError?.let { throw it }
+            this.state = state
+        }
+
+        override suspend fun writeMruEntries(entries: List<MruEntry>) {
+            writeMruCount++
+            writeMruError?.let { throw it }
+            this.state = this.state.copy(mruEntries = entries)
+        }
+    }
+
+    private fun appInfo(pkg: String, label: String = pkg.substringAfterLast('.')) =
+        LaunchableAppInfo(packageName = pkg, activityName = "$pkg.MainActivity", label = label)
+
+    private fun standardCatalog(vararg packages: String): CatalogSnapshot = CatalogSnapshot(
+        appsByPackage = packages.associateWith { appInfo(it) },
+        isAuthoritative = true,
+    )
+
+    private fun assertThrowsIllegalArgument(caseName: String, block: () -> Unit) {
+        try {
+            block()
+            throw AssertionError("Expected IllegalArgumentException for: $caseName")
+        } catch (_: IllegalArgumentException) {
+            // Expected
+        }
+    }
+
+    @Test
+    fun combinerFixesV5ReturnVoidBugAndValidatesPinnedSpecs() {
+        val catalog = mapOf(
+            "com.app.a" to appInfo("com.app.a", "AppA"),
+            "com.app.b" to appInfo("com.app.b", "AppB"),
+            "com.app.c" to appInfo("com.app.c", "AppC"),
+            "com.rec.1" to appInfo("com.rec.1", "Rec1"),
+            "com.rec.2" to appInfo("com.rec.2", "Rec2"),
+            "com.rec.3" to appInfo("com.rec.3", "Rec3"),
+        )
+        val pinned = PinnedAppsConfig(
+            sharedPinned = listOf(
+                PinnedItemSpec("com.app.a"),
+                PinnedItemSpec("com.app.b"),
+                PinnedItemSpec("com.app.a", secondaryPackageName = "com.app.c"),
+            ),
+        )
+        val mru = listOf(
+            MruEntry("com.rec.1", lastActiveEpochMs = 5000L),
+            MruEntry("com.app.b", lastActiveEpochMs = 4000L),
+            MruEntry("com.rec.2", lastActiveEpochMs = 3000L),
+            MruEntry("com.app.a", lastActiveEpochMs = 2000L),
+            MruEntry("com.rec.3", lastActiveEpochMs = 1000L),
+        )
+
+        val combined = MruListCombiner.buildItems(
+            pinnedSlot = PinnedSetSlot.SHARED,
+            pinnedApps = pinned,
+            mruEntries = mru,
+            blacklistedPackages = emptySet(),
+            catalog = catalog,
+            ownPackageName = "com.switchr.app",
+        )
+
+        // Deduplicates AppB and AppA with continue (preserving Rec2 and Rec3) AND keeps AppPair(AppA+AppC)
+        assertEquals(
+            listOf("com.app.a", "com.app.b", "com.app.a", "com.rec.1", "com.rec.2", "com.rec.3"),
+            combined.map { it.packageName },
+        )
+        assertTrue(combined[0].isPinned)
+        assertTrue(combined[1].isPinned)
+        assertTrue(combined[2].isAppPair)
+        assertEquals("com.app.c", combined[2].secondaryPackageName)
+        assertFalse(combined[3].isPinned)
+        assertFalse(combined[4].isPinned)
+        assertFalse(combined[5].isPinned)
+
+        // Validation counterexamples on PinnedItemSpec
+        assertThrowsIllegalArgument("degenerate AppPair") {
+            PinnedItemSpec("com.app.a", secondaryPackageName = "com.app.a")
+        }
+        assertThrowsIllegalArgument("blank activityName") {
+            PinnedItemSpec("com.app.a", activityName = "   ")
+        }
+        assertThrowsIllegalArgument("untrimmed activityName") {
+            PinnedItemSpec("com.app.a", activityName = " com.app.a.Main ")
+        }
+        assertThrowsIllegalArgument("blank packageName") {
+            PinnedItemSpec("  ")
+        }
+    }
+
+    @Test
+    fun idleOver12HoursPreservesHistoryClampsFutureTimestampsAndRespectsPermission() = runTest {
+        val cat = FakeCatalog(standardCatalog("com.a", "com.b", "com.c", "com.d", "com.e"))
+        val diskInitial = MruPersistedState(
+            mruEntries = listOf(
+                MruEntry("com.a", lastActiveEpochMs = 1000L),
+                MruEntry("com.b", lastActiveEpochMs = 900L),
+                MruEntry("com.c", lastActiveEpochMs = 800L),
+                MruEntry("com.d", lastActiveEpochMs = 700L),
+            ),
+        )
+
+        // 1. 14h idle with empty UsageStatsGateway -> preserves [A, B, C, D] intact
+        val now14h = 14L * 60L * 60L * 1000L + 1000L
+        val persistence1 = FakePersistenceStore(diskInitial)
+        val gateway1 = FakeUsageStatsGateway(
+            permissionState = UsageStatsPermissionState.GRANTED,
+            events = emptyList(),
+        )
+        val engine1 = MruEngine(
+            catalog = cat,
+            imeResolver = FakeImeResolver(),
+            usageStatsGateway = gateway1,
+            persistence = persistence1,
+            clock = { now14h },
+            engineScope = backgroundScope,
+        )
+        val snap1 = engine1.hydrate()
+        assertEquals(listOf("com.a", "com.b", "com.c", "com.d"), snap1.mruHistory.map { it.packageName })
+        assertEquals(0, snap1.lastBootstrapMergedCount)
+        assertEquals(listOf("com.a", "com.b", "com.c", "com.d"), persistence1.state.mruEntries.map { it.packageName })
+        engine1.close()
+
+        // 2. Partial UsageStats + negative timestamp (dropped) + future timestamp (clamped to nowMs)
+        var currentClock = 60_000_000L
+        val persistence2 = FakePersistenceStore(diskInitial)
+        val gateway2 = FakeUsageStatsGateway(
+            permissionState = UsageStatsPermissionState.GRANTED,
+            events = listOf(
+                UsageResumeEvent("com.d", timestampEpochMs = -50L), // discarded
+                UsageResumeEvent("com.c", timestampEpochMs = 52_000_000L),
+                UsageResumeEvent("com.e", timestampEpochMs = currentClock + 86_400_000L), // clamped to 60_000_000L
+            ),
+        )
+        val engine2 = MruEngine(
+            catalog = cat,
+            imeResolver = FakeImeResolver(),
+            usageStatsGateway = gateway2,
+            persistence = persistence2,
+            clock = { currentClock },
+            engineScope = backgroundScope,
+        )
+        val snap2 = engine2.hydrate()
+        assertEquals(listOf("com.e", "com.c", "com.a", "com.b", "com.d"), snap2.mruHistory.map { it.packageName })
+        assertEquals(currentClock, snap2.mruHistory.first().lastActiveEpochMs)
+        assertEquals(2, snap2.lastBootstrapMergedCount)
+
+        // Subsequent real transition at nowMs + 10L overtakes clamped future event at index 0
+        currentClock += 10L
+        engine2.recordWindowStateChanged(
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 1,
+            eventPackageName = "com.a",
+            observedWindows = listOf(ObservedWindow(1, WindowKind.APPLICATION, ScreenRect(0, 0, 1080, 2400))),
+        )
+        assertEquals("com.a", engine2.state.value.mruHistory.first().packageName)
+        assertEquals(currentClock, engine2.state.value.mruHistory.first().lastActiveEpochMs)
+        engine2.close()
+
+        // 3. DENIED permission never calls queryResumeEvents; throwing gateway degrades cleanly
+        val deniedGateway = FakeUsageStatsGateway(permissionState = UsageStatsPermissionState.DENIED)
+        val deniedEngine = MruEngine(
+            catalog = cat,
+            imeResolver = FakeImeResolver(),
+            usageStatsGateway = deniedGateway,
+            persistence = FakePersistenceStore(diskInitial),
+            clock = { now14h },
+            engineScope = backgroundScope,
+        )
+        val deniedSnap = deniedEngine.hydrate()
+        assertEquals(0, deniedGateway.queryCallCount)
+        assertEquals(UsageStatsPermissionState.DENIED, deniedSnap.usageStatsPermission)
+        assertEquals(listOf("com.a", "com.b", "com.c", "com.d"), deniedSnap.mruHistory.map { it.packageName })
+        deniedEngine.close()
+
+        val throwingGateway = FakeUsageStatsGateway(
+            permissionState = UsageStatsPermissionState.GRANTED,
+            throwOnQuery = true,
+        )
+        val throwingEngine = MruEngine(
+            catalog = cat,
+            imeResolver = FakeImeResolver(),
+            usageStatsGateway = throwingGateway,
+            persistence = FakePersistenceStore(diskInitial),
+            clock = { now14h },
+            engineScope = backgroundScope,
+        )
+        val throwSnap = throwingEngine.hydrate()
+        assertEquals(1, throwingGateway.queryCallCount)
+        assertEquals(listOf("com.a", "com.b", "com.c", "com.d"), throwSnap.mruHistory.map { it.packageName })
+        throwingEngine.close()
+    }
+
+    @Test
+    fun nonAuthoritativeCatalogRejectsNonLaunchableUsageEventsWhilePreservingPersistedHistory() = runTest {
+        val persistence = FakePersistenceStore(
+            MruPersistedState(
+                mruEntries = listOf(
+                    MruEntry("com.app.a", activityName = "com.app.a.Main", lastActiveEpochMs = 1000L),
+                    MruEntry("com.app.b", activityName = "com.app.b.Main", lastActiveEpochMs = 900L),
+                ),
+            ),
+        )
+        val gateway = FakeUsageStatsGateway(
+            permissionState = UsageStatsPermissionState.GRANTED,
+            events = listOf(
+                UsageResumeEvent("com.android.permissioncontroller", timestampEpochMs = 5000L),
+                UsageResumeEvent("com.google.android.gms", timestampEpochMs = 6000L),
+                UsageResumeEvent("com.app.b", activityName = "com.app.b.Dialog", timestampEpochMs = 7000L),
+            ),
+        )
+        val engine = MruEngine(
+            catalog = FakeCatalog(CatalogSnapshot(emptyMap(), isAuthoritative = false)),
+            imeResolver = FakeImeResolver(),
+            usageStatsGateway = gateway,
+            persistence = persistence,
+            clock = { 10_000L },
+            engineScope = backgroundScope,
+        )
+
+        val snap = engine.hydrate()
+        assertEquals(listOf("com.app.b", "com.app.a"), snap.mruHistory.map { it.packageName })
+        assertEquals(7000L, snap.mruHistory[0].lastActiveEpochMs)
+        assertEquals("com.app.b.Main", snap.mruHistory[0].activityName)
+        assertEquals(1, snap.lastBootstrapMergedCount)
+        assertTrue(snap.mruHistory.none { it.packageName == "com.android.permissioncontroller" || it.packageName == "com.google.android.gms" })
+        engine.close()
+    }
+
+    @Test
+    fun preHydrationConfigMutationsAndConcurrentBurstPreservePersistedHistory() = runTest {
+        val catalog = FakeCatalog(standardCatalog("com.app.a", "com.app.b", "com.app.c", "org.telegram.messenger"))
+        val persistence = FakePersistenceStore(
+            MruPersistedState(
+                mruEntries = listOf(
+                    MruEntry("com.app.a", lastActiveEpochMs = 1000L),
+                    MruEntry("com.app.b", lastActiveEpochMs = 900L),
+                ),
+                edgeExclusions = mapOf("org.telegram.messenger" to EdgeExclusionMode.LEFT_ONLY),
+            ),
+        )
+
+        // Mutate config BEFORE calling hydrate(): ensureHydratedLocked() must hydrate first under mutex
+        val earlyEngine = MruEngine(
+            catalog = catalog,
+            imeResolver = FakeImeResolver(),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = persistence,
+            clock = { 2000L },
+            engineScope = backgroundScope,
+        )
+        assertEquals(MruMutationResult.Committed, earlyEngine.pinApp(PinnedSetSlot.SHARED, "com.app.c"))
+        assertEquals(MruMutationResult.Committed, earlyEngine.setPackageBlacklisted("com.app.b", true))
+
+        assertTrue(earlyEngine.state.value.isHydrated)
+        assertEquals(listOf("com.app.a", "com.app.b"), earlyEngine.state.value.mruHistory.map { it.packageName })
+        assertEquals(
+            mapOf("org.telegram.messenger" to EdgeExclusionMode.LEFT_ONLY),
+            earlyEngine.state.value.edgeExclusions,
+        )
+        assertEquals(listOf("com.app.a", "com.app.b"), persistence.state.mruEntries.map { it.packageName })
+        assertEquals(listOf("com.app.c"), persistence.state.pinnedApps.sharedPinned.map { it.packageName })
+        assertEquals(setOf("com.app.b"), persistence.state.blacklistedPackages)
+        earlyEngine.close()
+
+        // Concurrent burst of 50 coroutines mixing hydrate, recordWindowStateChanged, pinApp, and setBlacklist
+        val burstPersistence = FakePersistenceStore(
+            MruPersistedState(
+                mruEntries = listOf(MruEntry("com.app.a", lastActiveEpochMs = 1000L)),
+            ),
+        ).apply { readDelayMs = 15L }
+        val tick = AtomicLong(2000L)
+        val burstEngine = MruEngine(
+            catalog = catalog,
+            imeResolver = FakeImeResolver(),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = burstPersistence,
+            clock = { tick.incrementAndGet() },
+            engineScope = backgroundScope,
+        )
+        val jobs = (0 until 50).map { idx ->
+            async(Dispatchers.Default) {
+                when (idx % 4) {
+                    0 -> burstEngine.hydrate()
+                    1 -> burstEngine.recordWindowStateChanged(
+                        eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                        eventWindowId = idx,
+                        eventPackageName = if (idx % 8 == 1) "com.app.b" else "com.app.c",
+                    )
+                    2 -> burstEngine.pinApp(PinnedSetSlot.SHARED, "com.app.c")
+                    else -> burstEngine.setPackageBlacklisted("org.telegram.messenger", idx % 2 == 0)
+                }
+            }
+        }
+        jobs.awaitAll()
+
+        assertTrue(burstEngine.state.value.isHydrated)
+        assertTrue(burstPersistence.state.mruEntries.any { it.packageName == "com.app.a" })
+        assertTrue(burstPersistence.state.pinnedApps.sharedPinned.any { it.packageName == "com.app.c" })
+        burstEngine.close()
+    }
+
+    @Test
+    fun enqueueWindowStateChangedPreservesStrictFifoOrderUnderMultiThreadedBurst() = runTest {
+        val catalog = FakeCatalog(standardCatalog("com.app.a", "com.app.b", "com.app.c", "com.app.d"))
+
+        for (fixedTimestamp in listOf(false, true)) {
+            val counter = AtomicLong(1000L)
+            val engineJob = SupervisorJob()
+            val engineScope = CoroutineScope(engineJob + Dispatchers.Default)
+            val engine = MruEngine(
+                catalog = catalog,
+                imeResolver = FakeImeResolver(),
+                usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+                persistence = FakePersistenceStore(),
+                clock = { if (fixedTimestamp) 1000L else counter.incrementAndGet() },
+                engineScope = engineScope,
+            )
+            try {
+                engine.hydrate()
+                val win = listOf(ObservedWindow(1, WindowKind.APPLICATION, ScreenRect(0, 0, 1080, 2400)))
+                assertTrue(engine.enqueueWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 1, "com.app.a", observedWindows = win))
+                assertTrue(engine.enqueueWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 1, "com.app.b", observedWindows = win))
+                assertTrue(engine.enqueueWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 1, "com.app.c", observedWindows = win))
+                assertTrue(engine.enqueueWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 1, "com.app.d", observedWindows = win))
+
+                engine.awaitEventQueueIdle()
+
+                val snap = engine.state.value
+                assertEquals(
+                    "fixedTimestamp=$fixedTimestamp",
+                    listOf("com.app.d", "com.app.c", "com.app.b", "com.app.a"),
+                    snap.mruHistory.map { it.packageName },
+                )
+                assertEquals("com.app.d", snap.currentExternalForegroundPackage)
+                assertEquals("com.app.c", snap.quickSwitchTarget?.packageName)
+            } finally {
+                engine.close()
+                engineJob.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
+    fun windowFilteringIgnoresNonAppsImesNonApplicationWindowsAndNormalizesActivity() = runTest {
+        val gboard = "com.google.android.inputmethod.latin"
+        val catalog = FakeCatalog(
+            standardCatalog("com.app.a", "com.app.b", gboard),
+        )
+        val engine = MruEngine(
+            ownPackageName = "com.switchr.app",
+            catalog = catalog,
+            imeResolver = FakeImeResolver(setOf(gboard)),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = FakePersistenceStore(),
+            clock = { 5000L },
+            engineScope = backgroundScope,
+        )
+        engine.hydrate()
+
+        // Valid app A with noisy dialog class name -> activity normalized from catalog
+        engine.recordWindowStateChanged(
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 10,
+            eventPackageName = "com.app.a",
+            eventClassName = "android.app.AlertDialog",
+            observedWindows = listOf(ObservedWindow(10, WindowKind.APPLICATION, ScreenRect(0, 0, 1080, 2400))),
+        )
+        assertEquals(listOf("com.app.a"), engine.state.value.mruHistory.map { it.packageName })
+        assertEquals("com.app.a.MainActivity", engine.state.value.mruHistory.single().activityName)
+
+        // Ignored signals: blank, null, ownPackage, SystemUI, TYPE_WINDOWS_CHANGED, dynamic IME, non-launchable, non-APPLICATION windows
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 1, "  ")
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 1, null)
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 1, "com.switchr.app")
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 1, WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE)
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOWS_CHANGED_EVENT, 1, "com.app.b")
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, -1, gboard)
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 1, "com.uninstalled.or.hidden")
+        for (nonAppKind in listOf(WindowKind.INPUT_METHOD, WindowKind.SYSTEM, WindowKind.ACCESSIBILITY_OVERLAY, WindowKind.OTHER)) {
+            engine.recordWindowStateChanged(
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                eventWindowId = 99,
+                eventPackageName = "com.app.b",
+                observedWindows = listOf(ObservedWindow(99, nonAppKind, ScreenRect(0, 0, 1080, 2400))),
+            )
+        }
+
+        assertEquals(listOf("com.app.a"), engine.state.value.mruHistory.map { it.packageName })
+
+        // ImePackageExtractor edge cases
+        assertEquals("com.google.android.inputmethod.latin", ImePackageExtractor.extractPackageFromComponent("com.google.android.inputmethod.latin/.LatinIME"))
+        assertEquals("com.pkg", ImePackageExtractor.extractPackageFromComponent("com.pkg/com.pkg.ImeService"))
+        assertNull(ImePackageExtractor.extractPackageFromComponent("/.Bad"))
+        assertNull(ImePackageExtractor.extractPackageFromComponent("com.bad /.Ime"))
+        assertNull(ImePackageExtractor.extractPackageFromComponent("   "))
+        assertNull(ImePackageExtractor.extractPackageFromComponent(null))
+        engine.close()
+    }
+
+    @Test
+    fun hotUninstallPrunesMruAndPinnedWhereasReplacingPreservesBoth() = runTest {
+        val telegram = "org.telegram.messenger"
+        val chrome = "com.android.chrome"
+        val signal = "org.signal.android"
+        val catalog = FakeCatalog(standardCatalog(telegram, chrome, signal))
+        val persistence = FakePersistenceStore(
+            MruPersistedState(
+                mruEntries = listOf(
+                    MruEntry(telegram, lastActiveEpochMs = 3000L),
+                    MruEntry(chrome, lastActiveEpochMs = 2000L),
+                    MruEntry(signal, lastActiveEpochMs = 1000L),
+                ),
+                pinnedApps = PinnedAppsConfig(
+                    sharedPinned = listOf(
+                        PinnedItemSpec(telegram),
+                        PinnedItemSpec(chrome, secondaryPackageName = telegram),
+                        PinnedItemSpec(signal),
+                    ),
+                    leftPinned = listOf(PinnedItemSpec(telegram)),
+                    rightPinned = listOf(PinnedItemSpec(chrome), PinnedItemSpec(telegram, secondaryPackageName = signal)),
+                ),
+            ),
+        )
+        val engine = MruEngine(
+            catalog = catalog,
+            imeResolver = FakeImeResolver(),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = persistence,
+            clock = { 4000L },
+            engineScope = backgroundScope,
+        )
+        engine.hydrate()
+
+        // replacing = true (in-place update) must preserve both mruHistory and pinnedApps
+        engine.onPackagesUnavailable(listOf(telegram), replacing = true)
+        assertTrue(engine.state.value.mruHistory.any { it.packageName == telegram })
+        assertTrue(engine.state.value.pinnedApps.sharedPinned.any { it.referencesPackage(telegram) })
+
+        // Real uninstall (onPackageRemoved) prunes mruHistory, pinnedApps across all slots, and DataStore
+        catalog.snapshot = standardCatalog(chrome, signal)
+        engine.onPackageRemoved(telegram)
+
+        val snap = engine.state.value
+        assertEquals(listOf(chrome, signal), snap.mruHistory.map { it.packageName })
+        assertEquals(listOf(PinnedItemSpec(signal)), snap.pinnedApps.sharedPinned)
+        assertTrue(snap.pinnedApps.leftPinned.isEmpty())
+        assertEquals(listOf(PinnedItemSpec(chrome)), snap.pinnedApps.rightPinned)
+        assertTrue(snap.leftSwitcherItems.none { it.packageName == telegram || it.secondaryPackageName == telegram })
+        assertTrue(snap.rightSwitcherItems.none { it.packageName == telegram || it.secondaryPackageName == telegram })
+        assertEquals(snap.mruHistory, persistence.state.mruEntries)
+        assertEquals(snap.pinnedApps, persistence.state.pinnedApps)
+
+        // Package losing MAIN/LAUNCHER activity on onPackageChanged is pruned from mruHistory
+        catalog.snapshot = standardCatalog(chrome)
+        engine.onPackageChanged(signal)
+        assertEquals(listOf(chrome), engine.state.value.mruHistory.map { it.packageName })
+        engine.close()
+    }
+
+    @Test
+    fun perEdge1CBlacklistAnd5AExclusionsIntegrateWithGeometryCalculator() = runTest {
+        val catalog = FakeCatalog(standardCatalog("com.left.pin", "com.right.pin", "com.shared.pin", "com.rec.1", "com.rec.2"))
+        val engine = MruEngine(
+            catalog = catalog,
+            imeResolver = FakeImeResolver(),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = FakePersistenceStore(
+                MruPersistedState(
+                    mruEntries = listOf(
+                        MruEntry("com.rec.1", lastActiveEpochMs = 2000L),
+                        MruEntry("com.rec.2", lastActiveEpochMs = 1000L),
+                    ),
+                ),
+            ),
+            clock = { 3000L },
+            engineScope = backgroundScope,
+        )
+        engine.hydrate()
+
+        engine.pinApp(PinnedSetSlot.SHARED, "com.shared.pin")
+        engine.pinApp(PinnedSetSlot.LEFT, "com.left.pin")
+        engine.pinApp(PinnedSetSlot.RIGHT, "com.right.pin")
+
+        // SHARED mode serves sharedPinned to both edges
+        assertEquals(listOf("com.shared.pin", "com.rec.1", "com.rec.2"), engine.state.value.itemsForEdge(EdgeSide.LEFT).map { it.packageName })
+        assertEquals(listOf("com.shared.pin", "com.rec.1", "com.rec.2"), engine.state.value.itemsForEdge(EdgeSide.RIGHT).map { it.packageName })
+
+        // PER_EDGE mode serves distinct pinned lists per edge
+        engine.setPinnedSetBinding(PinnedSetBinding.PER_EDGE)
+        assertEquals(listOf("com.left.pin", "com.rec.1", "com.rec.2"), engine.state.value.itemsForEdge(EdgeSide.LEFT).map { it.packageName })
+        assertEquals(listOf("com.right.pin", "com.rec.1", "com.rec.2"), engine.state.value.itemsForEdge(EdgeSide.RIGHT).map { it.packageName })
+
+        // Blacklist rejects blank names and removes/restores apps cleanly
+        assertTrue(engine.setPackageBlacklisted("   ", true) is MruMutationResult.ValidationRejected)
+        assertTrue(engine.setEdgeExclusion("   ", EdgeExclusionMode.LEFT_ONLY) is MruMutationResult.ValidationRejected)
+        engine.setPackageBlacklisted("com.rec.1", true)
+        assertFalse(engine.state.value.leftSwitcherItems.any { it.packageName == "com.rec.1" })
+        engine.setPackageBlacklisted("com.rec.1", false)
+        assertTrue(engine.state.value.leftSwitcherItems.any { it.packageName == "com.rec.1" })
+
+        // 5A O(1) exclusion modes integrated with EdgeTriggerGeometryCalculator
+        engine.setEdgeExclusion("com.rec.1", EdgeExclusionMode.LEFT_ONLY)
+        engine.setEdgeExclusion("com.rec.2", EdgeExclusionMode.BOTH)
+        assertEquals(EdgeExclusionMode.LEFT_ONLY, engine.exclusionForPackage("com.rec.1"))
+        assertEquals(EdgeExclusionMode.BOTH, engine.exclusionForPackage("com.rec.2"))
+        assertEquals(EdgeExclusionMode.NONE, engine.exclusionForPackage("com.other"))
+
+        val triggerConfig = EdgeTriggerConfig(
+            leftEdge = EdgeBehaviorConfig(pinnedSetBinding = PinnedSetBinding.PER_EDGE),
+            rightEdge = EdgeBehaviorConfig(pinnedSetBinding = PinnedSetBinding.PER_EDGE),
+            appExclusions = engine.state.value.edgeExclusions,
+        )
+        val envLeftExcl = WindowEnvironmentSnapshot(
+            screenBounds = ScreenRect(0, 0, 1080, 2424),
+            density = 2.625f,
+            foregroundAppPackage = "com.rec.1",
+            isImeVisible = false,
+            imeBounds = null,
+            isFullscreen = false,
+        )
+        val evalLeftExcl = EdgeTriggerGeometryCalculator.evaluate(triggerConfig, envLeftExcl)
+        assertFalse(evalLeftExcl.leftStrip.isVisible)
+        assertEquals(StripSuppressionReason.EXCLUDED_APP, evalLeftExcl.leftStrip.suppressionReason)
+        assertTrue(evalLeftExcl.rightStrip.isVisible)
+
+        val evalBothExcl = EdgeTriggerGeometryCalculator.evaluate(
+            triggerConfig,
+            envLeftExcl.copy(foregroundAppPackage = "com.rec.2"),
+        )
+        assertFalse(evalBothExcl.leftStrip.isVisible)
+        assertFalse(evalBothExcl.rightStrip.isVisible)
+        engine.close()
+    }
+
+    @Test
+    fun realFileDataStorePersistsRecoversCorruptionAndRollsBackOnIoException() = runTest {
+        val cat = FakeCatalog(standardCatalog("com.a", "com.b", "com.c"))
+        val storeFile = File(tempFolder.root, "nested/sub/switchr_mru.preferences_pb")
+
+        // 1. Real DataStore persistence across engine/DataStore restart
+        val job1 = SupervisorJob()
+        val scope1 = CoroutineScope(job1 + Dispatchers.IO)
+        val ds1 = createFileBackedMruDataStore(storeFile, scope1)
+        val engine1 = MruEngine(
+            catalog = cat,
+            imeResolver = FakeImeResolver(),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = DataStoreMruPersistence(ds1),
+            clock = { 10_000L },
+            engineScope = scope1,
+        )
+        engine1.hydrate()
+        engine1.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 1, "com.a")
+        engine1.pinApp(PinnedSetSlot.LEFT, PinnedItemSpec("com.b", secondaryPackageName = "com.c"))
+        engine1.setPinnedSetBinding(PinnedSetBinding.PER_EDGE)
+        engine1.setPackageBlacklisted("com.c", true)
+        engine1.setEdgeExclusion("com.a", EdgeExclusionMode.RIGHT_ONLY)
+        engine1.close()
+        job1.cancelAndJoin()
+
+        assertTrue(storeFile.isFile && storeFile.length() > 0L)
+
+        val job2 = SupervisorJob()
+        val scope2 = CoroutineScope(job2 + Dispatchers.IO)
+        val ds2 = createFileBackedMruDataStore(storeFile, scope2)
+        val engine2 = MruEngine(
+            catalog = cat,
+            imeResolver = FakeImeResolver(),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = DataStoreMruPersistence(ds2),
+            clock = { 11_000L },
+            engineScope = scope2,
+        )
+        val reopened = engine2.hydrate()
+        assertEquals(listOf("com.a"), reopened.mruHistory.map { it.packageName })
+        assertEquals(listOf(PinnedItemSpec("com.b", secondaryPackageName = "com.c")), reopened.pinnedApps.leftPinned)
+        assertEquals(PinnedSetBinding.PER_EDGE, reopened.pinnedSetBinding)
+        assertEquals(setOf("com.c"), reopened.blacklistedPackages)
+        assertEquals(mapOf("com.a" to EdgeExclusionMode.RIGHT_ONLY), reopened.edgeExclusions)
+        engine2.close()
+        job2.cancelAndJoin()
+
+        // 2. Corrupt protobuf file recovers via ReplaceFileCorruptionHandler without throwing
+        storeFile.writeBytes(byteArrayOf(0x00, 0xFF.toByte(), 0x13, 0x37, 0x7F))
+        val job3 = SupervisorJob()
+        val scope3 = CoroutineScope(job3 + Dispatchers.IO)
+        val ds3 = createFileBackedMruDataStore(storeFile, scope3)
+        val engine3 = MruEngine(
+            catalog = cat,
+            imeResolver = FakeImeResolver(),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = DataStoreMruPersistence(ds3),
+            clock = { 12_000L },
+            engineScope = scope3,
+        )
+        val recovered = engine3.hydrate()
+        assertTrue(recovered.isHydrated)
+        assertTrue(recovered.mruHistory.isEmpty())
+        engine3.close()
+        job3.cancelAndJoin()
+
+        // 3. Partial line corruption tolerance in MruPreferencesCodec
+        val badB64 = "!!!not-base64!!!"
+        val decodedMru = MruPreferencesCodec.decodeMruEntries(
+            "${MruPreferencesCodec.encodeMruEntries(listOf(MruEntry("com.a", lastActiveEpochMs = 50L)))}\n" +
+                "$badB64::100\n" +
+                "onlytwo:parts\n" +
+                "Y29tLmI::not_a_long\n" +
+                "Y29tLmI::-5",
+        )
+        assertEquals(listOf(MruEntry("com.a", lastActiveEpochMs = 50L)), decodedMru)
+
+        val decodedPinned = MruPreferencesCodec.decodePinnedList(
+            "${MruPreferencesCodec.encodePinnedList(listOf(PinnedItemSpec("com.a", secondaryPackageName = "com.b")))}\n" +
+                "${MruPreferencesCodec.encodePinnedList(listOf(PinnedItemSpec("com.a")))}:extra\n" +
+                "Y29tLmE:Y29tLmE:\n" + // degenerate AppPair
+                "$badB64::",
+        )
+        assertEquals(listOf(PinnedItemSpec("com.a", secondaryPackageName = "com.b")), decodedPinned)
+
+        val decodedExcl = MruPreferencesCodec.decodeEdgeExclusions(
+            "${MruPreferencesCodec.encodeEdgeExclusions(mapOf("com.a" to EdgeExclusionMode.LEFT_ONLY))}\n" +
+                "Y29tLmI:UNKNOWN_MODE\n" +
+                "bad_line",
+        )
+        assertEquals(mapOf("com.a" to EdgeExclusionMode.LEFT_ONLY), decodedExcl)
+
+        // 4. Atomic rollback on IOException("disk_full") + failed initial readState never overwrites disk
+        val initialDisk = MruPersistedState(
+            mruEntries = listOf(MruEntry("com.a", lastActiveEpochMs = 100L)),
+            blacklistedPackages = setOf("com.c"),
+        )
+        val failingReadStore = FakePersistenceStore(initialDisk).apply {
+            readError = IOException("read_io_error")
+        }
+        val unhydratedEngine = MruEngine(
+            catalog = cat,
+            imeResolver = FakeImeResolver(),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = failingReadStore,
+            engineScope = backgroundScope,
+        )
+        val readFailRes = unhydratedEngine.pinApp(PinnedSetSlot.SHARED, "com.b")
+        assertTrue(readFailRes is MruMutationResult.PersistenceFailed)
+        assertEquals(0, failingReadStore.writeStateCount)
+        assertEquals(initialDisk, failingReadStore.state)
+        assertFalse(unhydratedEngine.state.value.isHydrated)
+        assertTrue(unhydratedEngine.state.value.isPersistenceDegraded)
+        unhydratedEngine.close()
+
+        // 5. Write failure on config mutation keeps BOTH memory and disk unchanged; live MRU degradation heals on refreshBootstrap
+        val ioStore = FakePersistenceStore(initialDisk)
+        var clockMs = 500L
+        val rollbackEngine = MruEngine(
+            catalog = cat,
+            imeResolver = FakeImeResolver(),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = ioStore,
+            clock = { clockMs },
+            engineScope = backgroundScope,
+        )
+        rollbackEngine.hydrate()
+
+        ioStore.writeStateError = IOException("disk_full")
+        val mutationRes = rollbackEngine.setPackageBlacklisted("com.b", true)
+        assertTrue(mutationRes is MruMutationResult.PersistenceFailed)
+        assertEquals(setOf("com.c"), rollbackEngine.state.value.blacklistedPackages)
+        assertEquals(setOf("com.c"), ioStore.state.blacklistedPackages)
+        ioStore.writeStateError = null
+
+        // Live MRU transition fails to persist -> keeps in-memory MRU live and marks isPersistenceDegraded = true
+        ioStore.writeMruError = IOException("disk_full")
+        clockMs = 1000L
+        rollbackEngine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 1, "com.b")
+        assertTrue(rollbackEngine.state.value.isPersistenceDegraded)
+        assertEquals(listOf("com.b", "com.a"), rollbackEngine.state.value.mruHistory.map { it.packageName })
+        assertEquals(listOf("com.a"), ioStore.state.mruEntries.map { it.packageName })
+
+        // Disk recovers -> refreshBootstrap preserves degraded in-memory entries and heals disk
+        ioStore.writeMruError = null
+        val healedSnap = rollbackEngine.refreshBootstrap()
+        assertFalse(healedSnap.isPersistenceDegraded)
+        assertEquals(listOf("com.b", "com.a"), healedSnap.mruHistory.map { it.packageName })
+        assertEquals(listOf("com.b", "com.a"), ioStore.state.mruEntries.map { it.packageName })
+        rollbackEngine.close()
+    }
+
+    @Test
+    fun triggerMruSyncCoordinatorAbortsSafelyWhenInitialHydrationFails() = runTest {
+        val initialDisk = MruPersistedState(
+            mruEntries = listOf(MruEntry("com.a", lastActiveEpochMs = 100L)),
+            edgeExclusions = mapOf("com.a" to EdgeExclusionMode.LEFT_ONLY),
+        )
+        val failingStore = FakePersistenceStore(initialDisk).apply {
+            readError = IOException("cold_start_read_failed")
+        }
+        val coordinatorSupervisor = SupervisorJob(coroutineContext[Job])
+        val coordinatorScope = CoroutineScope(coroutineContext + coordinatorSupervisor)
+        val engine = MruEngine(
+            catalog = FakeCatalog(standardCatalog("com.a")),
+            imeResolver = FakeImeResolver(),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = failingStore,
+            engineScope = coordinatorScope,
+        )
+        try {
+            val hub = EdgeTriggerRuntimeHub()
+            val job = TriggerMruSyncCoordinator.start(
+                scope = coordinatorScope,
+                mruEngine = engine,
+                triggerHub = hub,
+                isSessionValid = { true },
+            )
+            advanceUntilIdle()
+
+            assertTrue(job.isCompleted)
+            assertFalse(engine.state.value.isHydrated)
+            assertTrue(engine.state.value.isPersistenceDegraded)
+            assertEquals(0, failingStore.writeStateCount)
+            assertEquals(initialDisk, failingStore.state)
+            assertNotNull(hub.configFlow.value)
+            assertTrue(hub.configFlow.value.appExclusions.isEmpty())
+        } finally {
+            engine.close()
+            coordinatorSupervisor.cancelAndJoin()
+        }
+    }
+}
