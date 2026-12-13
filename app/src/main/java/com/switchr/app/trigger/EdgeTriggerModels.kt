@@ -141,6 +141,33 @@ enum class BackCoexistenceMode {
 }
 
 /**
+ * Controls which physical edges delegate non-Switcher edge zones to GLOBAL_ACTION_BACK
+ * when running in [BackCoexistenceMode.EXTENDED_ABOVE_200DP].
+ */
+enum class ExtendedBackDelegationMode {
+    OFF,
+    LEFT_ONLY,
+    RIGHT_ONLY,
+    BOTH_EDGES,
+    ;
+
+    fun isDelegated(edge: EdgeSide): Boolean = when (this) {
+        OFF -> false
+        LEFT_ONLY -> edge == EdgeSide.LEFT
+        RIGHT_ONLY -> edge == EdgeSide.RIGHT
+        BOTH_EDGES -> true
+    }
+}
+
+/**
+ * Disjoint zone role within a unified edge overlay window.
+ */
+enum class SwipeTargetZone {
+    SWITCHER,
+    DELEGATED_BACK,
+}
+
+/**
  * 5B: Orientation-specific edge strip geometry profile with independent parameter validation
  * so live UI sliders and mode switches never throw on clamping combinations.
  */
@@ -195,6 +222,7 @@ class EdgeTriggerConfig private constructor(
     val autoHideInFullscreen: Boolean,
     val autoPauseInLandscape: Boolean,
     val coexistenceMode: BackCoexistenceMode,
+    val extendedBackDelegationMode: ExtendedBackDelegationMode,
     val requestSystemGestureExclusion: Boolean,
     val diagnosticOverlayVisible: Boolean,
     val appExclusions: Map<String, EdgeExclusionMode>,
@@ -224,6 +252,7 @@ class EdgeTriggerConfig private constructor(
         autoHideInFullscreen: Boolean = this.autoHideInFullscreen,
         autoPauseInLandscape: Boolean = this.autoPauseInLandscape,
         coexistenceMode: BackCoexistenceMode = this.coexistenceMode,
+        extendedBackDelegationMode: ExtendedBackDelegationMode = this.extendedBackDelegationMode,
         requestSystemGestureExclusion: Boolean = this.requestSystemGestureExclusion,
         diagnosticOverlayVisible: Boolean = this.diagnosticOverlayVisible,
         appExclusions: Map<String, EdgeExclusionMode> = this.appExclusions,
@@ -237,6 +266,7 @@ class EdgeTriggerConfig private constructor(
         autoHideInFullscreen = autoHideInFullscreen,
         autoPauseInLandscape = autoPauseInLandscape,
         coexistenceMode = coexistenceMode,
+        extendedBackDelegationMode = extendedBackDelegationMode,
         requestSystemGestureExclusion = requestSystemGestureExclusion,
         diagnosticOverlayVisible = diagnosticOverlayVisible,
         appExclusions = appExclusions,
@@ -254,6 +284,7 @@ class EdgeTriggerConfig private constructor(
             autoHideInFullscreen == other.autoHideInFullscreen &&
             autoPauseInLandscape == other.autoPauseInLandscape &&
             coexistenceMode == other.coexistenceMode &&
+            extendedBackDelegationMode == other.extendedBackDelegationMode &&
             requestSystemGestureExclusion == other.requestSystemGestureExclusion &&
             diagnosticOverlayVisible == other.diagnosticOverlayVisible &&
             appExclusions == other.appExclusions
@@ -269,6 +300,7 @@ class EdgeTriggerConfig private constructor(
         result = 31 * result + autoHideInFullscreen.hashCode()
         result = 31 * result + autoPauseInLandscape.hashCode()
         result = 31 * result + coexistenceMode.hashCode()
+        result = 31 * result + extendedBackDelegationMode.hashCode()
         result = 31 * result + requestSystemGestureExclusion.hashCode()
         result = 31 * result + diagnosticOverlayVisible.hashCode()
         result = 31 * result + appExclusions.hashCode()
@@ -280,7 +312,8 @@ class EdgeTriggerConfig private constructor(
             "portraitProfile=$portraitProfile, landscapeProfile=$landscapeProfile, " +
             "imeBehavior=$imeBehavior, imeBackGapDp=$imeBackGapDp, " +
             "autoHideInFullscreen=$autoHideInFullscreen, autoPauseInLandscape=$autoPauseInLandscape, " +
-            "coexistenceMode=$coexistenceMode, requestSystemGestureExclusion=$requestSystemGestureExclusion, " +
+            "coexistenceMode=$coexistenceMode, extendedBackDelegationMode=$extendedBackDelegationMode, " +
+            "requestSystemGestureExclusion=$requestSystemGestureExclusion, " +
             "diagnosticOverlayVisible=$diagnosticOverlayVisible, appExclusions=$appExclusions)"
 
     companion object {
@@ -301,6 +334,7 @@ class EdgeTriggerConfig private constructor(
             autoHideInFullscreen: Boolean = true,
             autoPauseInLandscape: Boolean = false,
             coexistenceMode: BackCoexistenceMode = BackCoexistenceMode.STANDARD_200DP_CAP,
+            extendedBackDelegationMode: ExtendedBackDelegationMode = ExtendedBackDelegationMode.BOTH_EDGES,
             requestSystemGestureExclusion: Boolean = true,
             diagnosticOverlayVisible: Boolean = false,
             appExclusions: Map<String, EdgeExclusionMode> = emptyMap(),
@@ -325,6 +359,7 @@ class EdgeTriggerConfig private constructor(
                 autoHideInFullscreen = autoHideInFullscreen,
                 autoPauseInLandscape = autoPauseInLandscape,
                 coexistenceMode = coexistenceMode,
+                extendedBackDelegationMode = extendedBackDelegationMode,
                 requestSystemGestureExclusion = requestSystemGestureExclusion,
                 diagnosticOverlayVisible = diagnosticOverlayVisible,
                 appExclusions = java.util.Map.copyOf(normalizedExclusions),
@@ -357,6 +392,7 @@ data class EdgeSwipeRecord(
     val sequenceId: Long,
     val edge: EdgeSide,
     val role: EdgeRole,
+    val targetZone: SwipeTargetZone = SwipeTargetZone.SWITCHER,
     val touchYRatioInScreen: Float,
     val touchYRatioInStrip: Float,
     val verticalZone: VerticalHitZone,
@@ -378,17 +414,24 @@ data class EdgeSwipeRecord(
     }
 }
 
-data class EdgeStripRuntimeState(
+/**
+ * Immutable runtime state for a single edge's overlay window and its disjoint zones.
+ * Uses defensive unmodifiable copying on [delegatedBackZones].
+ */
+class EdgeStripRuntimeState private constructor(
     val edge: EdgeSide,
-    val role: EdgeRole = EdgeRole.SLIDE,
-    val pinnedSetSlot: PinnedSetSlot = PinnedSetSlot.SHARED,
-    val isVisible: Boolean = false,
-    val bounds: ScreenRect = ScreenRect.EMPTY,
-    val isShiftedByIme: Boolean = false,
-    val effectiveHeightDp: Int = 0,
-    val effectiveTopRatio: Float = 0f,
-    val effectiveBottomRatio: Float = 0f,
-    val suppressionReason: StripSuppressionReason = StripSuppressionReason.SERVICE_DISCONNECTED,
+    val role: EdgeRole,
+    val pinnedSetSlot: PinnedSetSlot,
+    val isVisible: Boolean,
+    val isSwitcherActive: Boolean,
+    val bounds: ScreenRect,
+    val windowBounds: ScreenRect,
+    val delegatedBackZones: List<ScreenRect>,
+    val isShiftedByIme: Boolean,
+    val effectiveHeightDp: Int,
+    val effectiveTopRatio: Float,
+    val effectiveBottomRatio: Float,
+    val suppressionReason: StripSuppressionReason,
 ) {
     init {
         require(effectiveHeightDp >= 0) { "effectiveHeightDp ($effectiveHeightDp) must be >= 0" }
@@ -398,6 +441,146 @@ data class EdgeStripRuntimeState(
         require(effectiveBottomRatio.isFinite() && effectiveBottomRatio in 0f..1f) {
             "effectiveBottomRatio ($effectiveBottomRatio) must be in 0f..1f"
         }
+        if (!isVisible) {
+            require(
+                !isSwitcherActive &&
+                    bounds.isEmpty &&
+                    windowBounds.isEmpty &&
+                    delegatedBackZones.isEmpty(),
+            ) {
+                "Hidden strip must not carry active bounds or delegatedBackZones"
+            }
+        } else {
+            require(!windowBounds.isEmpty) { "Visible strip must have non-empty windowBounds" }
+            if (isSwitcherActive) {
+                require(!bounds.isEmpty && windowBounds.contains(bounds)) {
+                    "Active Switcher bounds ($bounds) must be non-empty and contained in windowBounds ($windowBounds)"
+                }
+            } else {
+                require(bounds.isEmpty && delegatedBackZones.isNotEmpty()) {
+                    "Back-only strip must have empty Switcher bounds and non-empty delegatedBackZones"
+                }
+            }
+            for (i in delegatedBackZones.indices) {
+                val zone = delegatedBackZones[i]
+                require(!zone.isEmpty && windowBounds.contains(zone)) {
+                    "Delegated back zone ($zone) must be non-empty and inside windowBounds ($windowBounds)"
+                }
+                require(bounds.intersect(zone) == null) {
+                    "Delegated back zone ($zone) must be disjoint from Switcher bounds ($bounds)"
+                }
+                for (j in (i + 1) until delegatedBackZones.size) {
+                    require(zone.intersect(delegatedBackZones[j]) == null) {
+                        "Delegated back zones ($zone and ${delegatedBackZones[j]}) must be mutually disjoint"
+                    }
+                }
+            }
+        }
+    }
+
+    fun copy(
+        edge: EdgeSide = this.edge,
+        role: EdgeRole = this.role,
+        pinnedSetSlot: PinnedSetSlot = this.pinnedSetSlot,
+        isVisible: Boolean = this.isVisible,
+        isSwitcherActive: Boolean = this.isSwitcherActive,
+        bounds: ScreenRect = this.bounds,
+        windowBounds: ScreenRect = this.windowBounds,
+        delegatedBackZones: List<ScreenRect> = this.delegatedBackZones,
+        isShiftedByIme: Boolean = this.isShiftedByIme,
+        effectiveHeightDp: Int = this.effectiveHeightDp,
+        effectiveTopRatio: Float = this.effectiveTopRatio,
+        effectiveBottomRatio: Float = this.effectiveBottomRatio,
+        suppressionReason: StripSuppressionReason = this.suppressionReason,
+    ): EdgeStripRuntimeState = invoke(
+        edge = edge,
+        role = role,
+        pinnedSetSlot = pinnedSetSlot,
+        isVisible = isVisible,
+        isSwitcherActive = isSwitcherActive,
+        bounds = bounds,
+        windowBounds = windowBounds,
+        delegatedBackZones = delegatedBackZones,
+        isShiftedByIme = isShiftedByIme,
+        effectiveHeightDp = effectiveHeightDp,
+        effectiveTopRatio = effectiveTopRatio,
+        effectiveBottomRatio = effectiveBottomRatio,
+        suppressionReason = suppressionReason,
+    )
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is EdgeStripRuntimeState) return false
+        return edge == other.edge &&
+            role == other.role &&
+            pinnedSetSlot == other.pinnedSetSlot &&
+            isVisible == other.isVisible &&
+            isSwitcherActive == other.isSwitcherActive &&
+            bounds == other.bounds &&
+            windowBounds == other.windowBounds &&
+            delegatedBackZones == other.delegatedBackZones &&
+            isShiftedByIme == other.isShiftedByIme &&
+            effectiveHeightDp == other.effectiveHeightDp &&
+            effectiveTopRatio == other.effectiveTopRatio &&
+            effectiveBottomRatio == other.effectiveBottomRatio &&
+            suppressionReason == other.suppressionReason
+    }
+
+    override fun hashCode(): Int {
+        var result = edge.hashCode()
+        result = 31 * result + role.hashCode()
+        result = 31 * result + pinnedSetSlot.hashCode()
+        result = 31 * result + isVisible.hashCode()
+        result = 31 * result + isSwitcherActive.hashCode()
+        result = 31 * result + bounds.hashCode()
+        result = 31 * result + windowBounds.hashCode()
+        result = 31 * result + delegatedBackZones.hashCode()
+        result = 31 * result + isShiftedByIme.hashCode()
+        result = 31 * result + effectiveHeightDp
+        result = 31 * result + effectiveTopRatio.hashCode()
+        result = 31 * result + effectiveBottomRatio.hashCode()
+        result = 31 * result + suppressionReason.hashCode()
+        return result
+    }
+
+    override fun toString(): String =
+        "EdgeStripRuntimeState(edge=$edge, role=$role, pinnedSetSlot=$pinnedSetSlot, " +
+            "isVisible=$isVisible, isSwitcherActive=$isSwitcherActive, bounds=$bounds, " +
+            "windowBounds=$windowBounds, delegatedBackZones=$delegatedBackZones, " +
+            "isShiftedByIme=$isShiftedByIme, effectiveHeightDp=$effectiveHeightDp, " +
+            "effectiveTopRatio=$effectiveTopRatio, effectiveBottomRatio=$effectiveBottomRatio, " +
+            "suppressionReason=$suppressionReason)"
+
+    companion object {
+        operator fun invoke(
+            edge: EdgeSide,
+            role: EdgeRole = EdgeRole.SLIDE,
+            pinnedSetSlot: PinnedSetSlot = PinnedSetSlot.SHARED,
+            isVisible: Boolean = false,
+            isSwitcherActive: Boolean = false,
+            bounds: ScreenRect = ScreenRect.EMPTY,
+            windowBounds: ScreenRect = bounds,
+            delegatedBackZones: List<ScreenRect> = emptyList(),
+            isShiftedByIme: Boolean = false,
+            effectiveHeightDp: Int = 0,
+            effectiveTopRatio: Float = 0f,
+            effectiveBottomRatio: Float = 0f,
+            suppressionReason: StripSuppressionReason = StripSuppressionReason.SERVICE_DISCONNECTED,
+        ): EdgeStripRuntimeState = EdgeStripRuntimeState(
+            edge = edge,
+            role = role,
+            pinnedSetSlot = pinnedSetSlot,
+            isVisible = isVisible,
+            isSwitcherActive = isSwitcherActive,
+            bounds = bounds,
+            windowBounds = windowBounds,
+            delegatedBackZones = java.util.List.copyOf(delegatedBackZones),
+            isShiftedByIme = isShiftedByIme,
+            effectiveHeightDp = effectiveHeightDp,
+            effectiveTopRatio = effectiveTopRatio,
+            effectiveBottomRatio = effectiveBottomRatio,
+            suppressionReason = suppressionReason,
+        )
     }
 }
 
@@ -419,11 +602,13 @@ class EdgeTriggerDiagnosticsState private constructor(
     val imeBackGapDp: Int,
     val isFullscreen: Boolean,
     val coexistenceMode: BackCoexistenceMode,
+    val extendedBackDelegationMode: ExtendedBackDelegationMode,
     val leftStrip: EdgeStripRuntimeState,
     val rightStrip: EdgeStripRuntimeState,
     val totalCapturedSwipes: Int,
     val leftCapturedSwipes: Int,
     val rightCapturedSwipes: Int,
+    val delegatedBackSwipes: Int,
     val lastSwipe: EdgeSwipeRecord?,
     val recentSwipes: List<EdgeSwipeRecord>,
 ) {
@@ -434,6 +619,7 @@ class EdgeTriggerDiagnosticsState private constructor(
         require(totalCapturedSwipes >= 0) { "totalCapturedSwipes ($totalCapturedSwipes) must be >= 0" }
         require(leftCapturedSwipes >= 0) { "leftCapturedSwipes ($leftCapturedSwipes) must be >= 0" }
         require(rightCapturedSwipes >= 0) { "rightCapturedSwipes ($rightCapturedSwipes) must be >= 0" }
+        require(delegatedBackSwipes >= 0) { "delegatedBackSwipes ($delegatedBackSwipes) must be >= 0" }
     }
 
     fun copy(
@@ -450,11 +636,13 @@ class EdgeTriggerDiagnosticsState private constructor(
         imeBackGapDp: Int = this.imeBackGapDp,
         isFullscreen: Boolean = this.isFullscreen,
         coexistenceMode: BackCoexistenceMode = this.coexistenceMode,
+        extendedBackDelegationMode: ExtendedBackDelegationMode = this.extendedBackDelegationMode,
         leftStrip: EdgeStripRuntimeState = this.leftStrip,
         rightStrip: EdgeStripRuntimeState = this.rightStrip,
         totalCapturedSwipes: Int = this.totalCapturedSwipes,
         leftCapturedSwipes: Int = this.leftCapturedSwipes,
         rightCapturedSwipes: Int = this.rightCapturedSwipes,
+        delegatedBackSwipes: Int = this.delegatedBackSwipes,
         lastSwipe: EdgeSwipeRecord? = this.lastSwipe,
         recentSwipes: List<EdgeSwipeRecord> = this.recentSwipes,
     ): EdgeTriggerDiagnosticsState = invoke(
@@ -471,11 +659,13 @@ class EdgeTriggerDiagnosticsState private constructor(
         imeBackGapDp = imeBackGapDp,
         isFullscreen = isFullscreen,
         coexistenceMode = coexistenceMode,
+        extendedBackDelegationMode = extendedBackDelegationMode,
         leftStrip = leftStrip,
         rightStrip = rightStrip,
         totalCapturedSwipes = totalCapturedSwipes,
         leftCapturedSwipes = leftCapturedSwipes,
         rightCapturedSwipes = rightCapturedSwipes,
+        delegatedBackSwipes = delegatedBackSwipes,
         lastSwipe = lastSwipe,
         recentSwipes = recentSwipes,
     )
@@ -496,11 +686,13 @@ class EdgeTriggerDiagnosticsState private constructor(
             imeBackGapDp == other.imeBackGapDp &&
             isFullscreen == other.isFullscreen &&
             coexistenceMode == other.coexistenceMode &&
+            extendedBackDelegationMode == other.extendedBackDelegationMode &&
             leftStrip == other.leftStrip &&
             rightStrip == other.rightStrip &&
             totalCapturedSwipes == other.totalCapturedSwipes &&
             leftCapturedSwipes == other.leftCapturedSwipes &&
             rightCapturedSwipes == other.rightCapturedSwipes &&
+            delegatedBackSwipes == other.delegatedBackSwipes &&
             lastSwipe == other.lastSwipe &&
             recentSwipes == other.recentSwipes
     }
@@ -519,11 +711,13 @@ class EdgeTriggerDiagnosticsState private constructor(
         result = 31 * result + imeBackGapDp
         result = 31 * result + isFullscreen.hashCode()
         result = 31 * result + coexistenceMode.hashCode()
+        result = 31 * result + extendedBackDelegationMode.hashCode()
         result = 31 * result + leftStrip.hashCode()
         result = 31 * result + rightStrip.hashCode()
         result = 31 * result + totalCapturedSwipes
         result = 31 * result + leftCapturedSwipes
         result = 31 * result + rightCapturedSwipes
+        result = 31 * result + delegatedBackSwipes
         result = 31 * result + (lastSwipe?.hashCode() ?: 0)
         result = 31 * result + recentSwipes.hashCode()
         return result
@@ -536,9 +730,11 @@ class EdgeTriggerDiagnosticsState private constructor(
             "lastExternalForegroundPackage=$lastExternalForegroundPackage, " +
             "activeExclusionMode=$activeExclusionMode, isImeVisible=$isImeVisible, " +
             "imeBounds=$imeBounds, imeBackGapDp=$imeBackGapDp, isFullscreen=$isFullscreen, " +
-            "coexistenceMode=$coexistenceMode, leftStrip=$leftStrip, rightStrip=$rightStrip, " +
+            "coexistenceMode=$coexistenceMode, extendedBackDelegationMode=$extendedBackDelegationMode, " +
+            "leftStrip=$leftStrip, rightStrip=$rightStrip, " +
             "totalCapturedSwipes=$totalCapturedSwipes, leftCapturedSwipes=$leftCapturedSwipes, " +
-            "rightCapturedSwipes=$rightCapturedSwipes, lastSwipe=$lastSwipe, recentSwipes=$recentSwipes)"
+            "rightCapturedSwipes=$rightCapturedSwipes, delegatedBackSwipes=$delegatedBackSwipes, " +
+            "lastSwipe=$lastSwipe, recentSwipes=$recentSwipes)"
 
     companion object {
         operator fun invoke(
@@ -555,11 +751,13 @@ class EdgeTriggerDiagnosticsState private constructor(
             imeBackGapDp: Int = EdgeTriggerConfig.DEFAULT_IME_BACK_GAP_DP,
             isFullscreen: Boolean = false,
             coexistenceMode: BackCoexistenceMode = BackCoexistenceMode.STANDARD_200DP_CAP,
+            extendedBackDelegationMode: ExtendedBackDelegationMode = ExtendedBackDelegationMode.BOTH_EDGES,
             leftStrip: EdgeStripRuntimeState = EdgeStripRuntimeState(edge = EdgeSide.LEFT),
             rightStrip: EdgeStripRuntimeState = EdgeStripRuntimeState(edge = EdgeSide.RIGHT),
             totalCapturedSwipes: Int = 0,
             leftCapturedSwipes: Int = 0,
             rightCapturedSwipes: Int = 0,
+            delegatedBackSwipes: Int = 0,
             lastSwipe: EdgeSwipeRecord? = null,
             recentSwipes: List<EdgeSwipeRecord> = emptyList(),
         ): EdgeTriggerDiagnosticsState = EdgeTriggerDiagnosticsState(
@@ -576,11 +774,13 @@ class EdgeTriggerDiagnosticsState private constructor(
             imeBackGapDp = imeBackGapDp,
             isFullscreen = isFullscreen,
             coexistenceMode = coexistenceMode,
+            extendedBackDelegationMode = extendedBackDelegationMode,
             leftStrip = leftStrip,
             rightStrip = rightStrip,
             totalCapturedSwipes = totalCapturedSwipes,
             leftCapturedSwipes = leftCapturedSwipes,
             rightCapturedSwipes = rightCapturedSwipes,
+            delegatedBackSwipes = delegatedBackSwipes,
             lastSwipe = lastSwipe,
             recentSwipes = java.util.List.copyOf(recentSwipes),
         )

@@ -528,7 +528,17 @@ class EdgeTriggerEngineTest {
         val leftStrip = ScreenRect(0, 0, 53, 1616)
         val threshold = 36f
 
-        assertNull(leftDetector.onTouchEvent(TouchAction.DOWN, 10f, 300f, 100L, leftStrip, 2424, threshold))
+        assertNull(
+            leftDetector.onTouchEvent(
+                action = TouchAction.DOWN,
+                rawX = 10f,
+                rawY = 300f,
+                eventTimeMs = 100L,
+                stripBounds = leftStrip,
+                screenHeightPx = 2424,
+                triggerThresholdPx = threshold,
+            ),
+        )
         var captures = 0
         for (i in 1..20) {
             val res = leftDetector.onTouchEvent(
@@ -548,32 +558,205 @@ class EdgeTriggerEngineTest {
             }
         }
         assertEquals(1, captures)
-        assertNull(leftDetector.onTouchEvent(TouchAction.UP, 210f, 300f, 300L, leftStrip, 2424, threshold))
+        assertNull(
+            leftDetector.onTouchEvent(
+                action = TouchAction.UP,
+                rawX = 210f,
+                rawY = 300f,
+                eventTimeMs = 300L,
+                stripBounds = leftStrip,
+                screenHeightPx = 2424,
+                triggerThresholdPx = threshold,
+            ),
+        )
 
         val rightDetector = EdgeSwipeGestureDetector(EdgeSide.RIGHT)
         val rightStrip = ScreenRect(1027, 0, 1080, 1616)
-        assertNull(rightDetector.onTouchEvent(TouchAction.DOWN, 1070f, 1200f, 400L, rightStrip, 2424, threshold))
-        val upperCenter = rightDetector.onTouchEvent(TouchAction.MOVE, 1020f, 1205f, 440L, rightStrip, 2424, threshold)
+        assertNull(
+            rightDetector.onTouchEvent(
+                action = TouchAction.DOWN,
+                rawX = 1070f,
+                rawY = 1200f,
+                eventTimeMs = 400L,
+                stripBounds = rightStrip,
+                screenHeightPx = 2424,
+                triggerThresholdPx = threshold,
+            ),
+        )
+        val upperCenter = rightDetector.onTouchEvent(
+            action = TouchAction.MOVE,
+            rawX = 1020f,
+            rawY = 1205f,
+            eventTimeMs = 440L,
+            stripBounds = rightStrip,
+            screenHeightPx = 2424,
+            triggerThresholdPx = threshold,
+        )
         assertEquals(VerticalHitZone.UPPER_CENTER, upperCenter?.verticalZone)
-        assertNull(rightDetector.onTouchEvent(TouchAction.CANCEL, 1020f, 1205f, 450L, rightStrip, 2424, threshold))
+        assertNull(
+            rightDetector.onTouchEvent(
+                action = TouchAction.CANCEL,
+                rawX = 1020f,
+                rawY = 1205f,
+                eventTimeMs = 450L,
+                stripBounds = rightStrip,
+                screenHeightPx = 2424,
+                triggerThresholdPx = threshold,
+            ),
+        )
 
-        assertNull(rightDetector.onTouchEvent(TouchAction.DOWN, 1070f, 1616f, 500L, rightStrip, 2424, threshold))
-        val center = rightDetector.onTouchEvent(TouchAction.MOVE, 1020f, 1616f, 532L, rightStrip, 2424, threshold)
+        assertNull(
+            rightDetector.onTouchEvent(
+                action = TouchAction.DOWN,
+                rawX = 1070f,
+                rawY = 1616f,
+                eventTimeMs = 500L,
+                stripBounds = rightStrip,
+                screenHeightPx = 2424,
+                triggerThresholdPx = threshold,
+            ),
+        )
+        val center = rightDetector.onTouchEvent(
+            action = TouchAction.MOVE,
+            rawX = 1020f,
+            rawY = 1616f,
+            eventTimeMs = 532L,
+            stripBounds = rightStrip,
+            screenHeightPx = 2424,
+            triggerThresholdPx = threshold,
+        )
         assertEquals(VerticalHitZone.CENTER, center?.verticalZone)
-        rightDetector.onTouchEvent(TouchAction.UP, 1020f, 1616f, 550L, rightStrip, 2424, threshold)
+        rightDetector.onTouchEvent(
+            action = TouchAction.UP,
+            rawX = 1020f,
+            rawY = 1616f,
+            eventTimeMs = 550L,
+            stripBounds = rightStrip,
+            screenHeightPx = 2424,
+            triggerThresholdPx = threshold,
+        )
 
-        assertNull(leftDetector.onTouchEvent(TouchAction.DOWN, 20f, 500f, 600L, leftStrip, 2424, threshold))
-        assertNull(leftDetector.onTouchEvent(TouchAction.MOVE, 22f, 580f, 616L, leftStrip, 2424, threshold))
-        assertNull(leftDetector.onTouchEvent(TouchAction.MOVE, 120f, 580f, 632L, leftStrip, 2424, threshold))
-        leftDetector.onTouchEvent(TouchAction.UP, 120f, 580f, 640L, leftStrip, 2424, threshold)
+        assertNull(
+            leftDetector.onTouchEvent(
+                action = TouchAction.DOWN,
+                rawX = 20f,
+                rawY = 500f,
+                eventTimeMs = 600L,
+                stripBounds = leftStrip,
+                screenHeightPx = 2424,
+                triggerThresholdPx = threshold,
+            ),
+        )
+        assertNull(
+            leftDetector.onTouchEvent(
+                action = TouchAction.MOVE,
+                rawX = 22f,
+                rawY = 580f,
+                eventTimeMs = 616L,
+                stripBounds = leftStrip,
+                screenHeightPx = 2424,
+                triggerThresholdPx = threshold,
+            ),
+        )
+        assertNull(
+            leftDetector.onTouchEvent(
+                action = TouchAction.MOVE,
+                rawX = 120f,
+                rawY = 580f,
+                eventTimeMs = 632L,
+                stripBounds = leftStrip,
+                screenHeightPx = 2424,
+                triggerThresholdPx = threshold,
+            ),
+        )
+        leftDetector.onTouchEvent(
+            action = TouchAction.UP,
+            rawX = 120f,
+            rawY = 580f,
+            eventTimeMs = 640L,
+            stripBounds = leftStrip,
+            screenHeightPx = 2424,
+            triggerThresholdPx = threshold,
+        )
 
-        assertNull(leftDetector.onTouchEvent(TouchAction.DOWN, 10f, 400f, 700L, leftStrip, 2424, threshold))
-        assertNull(leftDetector.onTouchEvent(TouchAction.MOVE, Float.NaN, 400f, 710L, leftStrip, 2424, threshold))
-        assertNull(leftDetector.onTouchEvent(TouchAction.MOVE, 90f, 400f, 720L, leftStrip, 2424, threshold))
-        assertNull(leftDetector.onTouchEvent(TouchAction.DOWN, Float.POSITIVE_INFINITY, 400f, 730L, leftStrip, 2424, threshold))
-        assertNull(leftDetector.onTouchEvent(TouchAction.DOWN, 10f, Float.NEGATIVE_INFINITY, 740L, leftStrip, 2424, threshold))
-        assertNull(leftDetector.onTouchEvent(TouchAction.DOWN, 10f, 400f, 750L, leftStrip, 2424, 0f))
-        assertNull(leftDetector.onTouchEvent(TouchAction.DOWN, 10f, 400f, 760L, leftStrip, 2424, threshold, maxDriftRatio = Float.NaN))
+        assertNull(
+            leftDetector.onTouchEvent(
+                action = TouchAction.DOWN,
+                rawX = 10f,
+                rawY = 400f,
+                eventTimeMs = 700L,
+                stripBounds = leftStrip,
+                screenHeightPx = 2424,
+                triggerThresholdPx = threshold,
+            ),
+        )
+        assertNull(
+            leftDetector.onTouchEvent(
+                action = TouchAction.MOVE,
+                rawX = Float.NaN,
+                rawY = 400f,
+                eventTimeMs = 710L,
+                stripBounds = leftStrip,
+                screenHeightPx = 2424,
+                triggerThresholdPx = threshold,
+            ),
+        )
+        assertNull(
+            leftDetector.onTouchEvent(
+                action = TouchAction.MOVE,
+                rawX = 90f,
+                rawY = 400f,
+                eventTimeMs = 720L,
+                stripBounds = leftStrip,
+                screenHeightPx = 2424,
+                triggerThresholdPx = threshold,
+            ),
+        )
+        assertNull(
+            leftDetector.onTouchEvent(
+                action = TouchAction.DOWN,
+                rawX = Float.POSITIVE_INFINITY,
+                rawY = 400f,
+                eventTimeMs = 730L,
+                stripBounds = leftStrip,
+                screenHeightPx = 2424,
+                triggerThresholdPx = threshold,
+            ),
+        )
+        assertNull(
+            leftDetector.onTouchEvent(
+                action = TouchAction.DOWN,
+                rawX = 10f,
+                rawY = Float.NEGATIVE_INFINITY,
+                eventTimeMs = 740L,
+                stripBounds = leftStrip,
+                screenHeightPx = 2424,
+                triggerThresholdPx = threshold,
+            ),
+        )
+        assertNull(
+            leftDetector.onTouchEvent(
+                action = TouchAction.DOWN,
+                rawX = 10f,
+                rawY = 400f,
+                eventTimeMs = 750L,
+                stripBounds = leftStrip,
+                screenHeightPx = 2424,
+                triggerThresholdPx = 0f,
+            ),
+        )
+        assertNull(
+            leftDetector.onTouchEvent(
+                action = TouchAction.DOWN,
+                rawX = 10f,
+                rawY = 400f,
+                eventTimeMs = 760L,
+                stripBounds = leftStrip,
+                screenHeightPx = 2424,
+                triggerThresholdPx = threshold,
+                maxDriftRatio = Float.NaN,
+            ),
+        )
     }
 
     @Test
@@ -594,7 +777,17 @@ class EdgeTriggerEngineTest {
         assertEquals(EdgeExclusionMode.NONE, cfg.exclusionForPackage("com.android.chrome"))
 
         val externalSwipes = mutableListOf(
-            EdgeSwipeRecord(1L, EdgeSide.LEFT, EdgeRole.SLIDE, 0.3f, 0.2f, VerticalHitZone.TOP, 40f, 12L),
+            EdgeSwipeRecord(
+                sequenceId = 1L,
+                edge = EdgeSide.LEFT,
+                role = EdgeRole.SLIDE,
+                targetZone = SwipeTargetZone.SWITCHER,
+                touchYRatioInScreen = 0.3f,
+                touchYRatioInStrip = 0.2f,
+                verticalZone = VerticalHitZone.TOP,
+                inwardDeltaXPx = 40f,
+                durationMs = 12L,
+            ),
         )
         val diag = EdgeTriggerDiagnosticsState(recentSwipes = externalSwipes)
         externalSwipes.clear()
@@ -619,7 +812,17 @@ class EdgeTriggerEngineTest {
             EdgeTriggerConfig(appExclusions = mapOf(" com.app " to EdgeExclusionMode.LEFT_ONLY))
         }
         assertThrowsIllegalArgument("SwipeRecord ratio > 1") {
-            EdgeSwipeRecord(1L, EdgeSide.LEFT, EdgeRole.SLIDE, 1.2f, 0.5f, VerticalHitZone.TOP, 40f, 10L)
+            EdgeSwipeRecord(
+                sequenceId = 1L,
+                edge = EdgeSide.LEFT,
+                role = EdgeRole.SLIDE,
+                targetZone = SwipeTargetZone.SWITCHER,
+                touchYRatioInScreen = 1.2f,
+                touchYRatioInStrip = 0.5f,
+                verticalZone = VerticalHitZone.TOP,
+                inwardDeltaXPx = 40f,
+                durationMs = 10L,
+            )
         }
         assertThrowsIllegalArgument("DiagnosticsState NaN density") {
             EdgeTriggerDiagnosticsState(density = Float.NaN)
@@ -727,18 +930,19 @@ class EdgeTriggerEngineTest {
                 evaluation: EdgeTriggerEvaluation,
             ): OverlayApplyOutcome {
                 val strip = evaluation.leftStrip
-                val desiredLayout = if (strip.isVisible) {
+                val hasWindow = strip.isVisible && !strip.windowBounds.isEmpty
+                val desiredLayout = if (hasWindow) {
                     StripWindowLayout(
-                        x = strip.bounds.left - env.screenBounds.left,
-                        y = strip.bounds.top - env.screenBounds.top,
-                        width = strip.bounds.width,
-                        height = strip.bounds.height,
+                        x = strip.windowBounds.left - env.screenBounds.left,
+                        y = strip.windowBounds.top - env.screenBounds.top,
+                        width = strip.windowBounds.width,
+                        height = strip.windowBounds.height,
                     )
                 } else {
                     null
                 }
                 val failed = synchronizer.sync(
-                    isVisible = strip.isVisible,
+                    isVisible = hasWindow,
                     desiredLayout = desiredLayout,
                     edgeLabel = strip.edge.name,
                     applyStripState = { v ->
@@ -885,5 +1089,451 @@ class EdgeTriggerEngineTest {
         assertEquals(2, harness.fakeView.applyStateWhileVisibleCount)
         assertFalse(harness.synchronizer.needsLayoutSync)
         assertEquals(StripSuppressionReason.NONE, harness.hub.diagnosticsFlow.value.leftStrip.suppressionReason)
+    }
+
+    @Test
+    fun standard200DpCapDoesNotDelegateBackEvenWhenDelegationModeIsBothEdges() {
+        val config = EdgeTriggerConfig(
+            coexistenceMode = BackCoexistenceMode.STANDARD_200DP_CAP,
+            extendedBackDelegationMode = ExtendedBackDelegationMode.BOTH_EDGES,
+        )
+        val eval = EdgeTriggerGeometryCalculator.evaluate(config, env())
+
+        assertTrue(eval.leftStrip.isVisible)
+        assertTrue(eval.leftStrip.isSwitcherActive)
+        assertEquals(eval.leftStrip.bounds, eval.leftStrip.windowBounds)
+        assertTrue(eval.leftStrip.delegatedBackZones.isEmpty())
+        assertTrue(eval.rightStrip.delegatedBackZones.isEmpty())
+        assertEquals(525, eval.leftStrip.bounds.height)
+    }
+
+    @Test
+    fun extendedAbove200DpBottomSplitRespects24DpMarginAndDisjointness() {
+        val config = EdgeTriggerConfig(
+            coexistenceMode = BackCoexistenceMode.EXTENDED_ABOVE_200DP,
+            extendedBackDelegationMode = ExtendedBackDelegationMode.BOTH_EDGES,
+            portraitProfile = OrientationTriggerProfile(
+                topOffsetFraction = 0f,
+                extendedHeightFraction = OrientationTriggerProfile.TWO_THIRDS_FRACTION,
+            ),
+        )
+        val eval = EdgeTriggerGeometryCalculator.evaluate(config, env())
+        // 24 dp * 2.625 = 63 px -> 2424 - 63 = 2361
+        assertTrue(eval.leftStrip.isVisible)
+        assertTrue(eval.leftStrip.isSwitcherActive)
+        assertEquals(ScreenRect(0, 0, 53, 1616), eval.leftStrip.bounds)
+        assertEquals(listOf(ScreenRect(0, 1616, 53, 2361)), eval.leftStrip.delegatedBackZones)
+        assertEquals(ScreenRect(0, 0, 53, 2361), eval.leftStrip.windowBounds)
+        assertNull(eval.leftStrip.bounds.intersect(eval.leftStrip.delegatedBackZones.single()))
+        assertEquals(listOf(ScreenRect(1027, 1616, 1080, 2361)), eval.rightStrip.delegatedBackZones)
+        assertEquals(ScreenRect(1027, 0, 1080, 2361), eval.rightStrip.windowBounds)
+    }
+
+    @Test
+    fun extendedAbove200DpMiddleStripGeneratesDisjointUpperAndLowerBackZones() {
+        val config = EdgeTriggerConfig(
+            coexistenceMode = BackCoexistenceMode.EXTENDED_ABOVE_200DP,
+            extendedBackDelegationMode = ExtendedBackDelegationMode.BOTH_EDGES,
+            portraitProfile = OrientationTriggerProfile(
+                topOffsetFraction = 0.20f,
+                extendedHeightFraction = 0.40f,
+            ),
+        )
+        val eval = EdgeTriggerGeometryCalculator.evaluate(config, env())
+        // top = 484, height = round(0.40 * 2424) = 970 -> bottom = 1454; bottom margin = 2361
+        assertTrue(eval.leftStrip.isVisible)
+        assertTrue(eval.leftStrip.isSwitcherActive)
+        assertEquals(ScreenRect(0, 484, 53, 1454), eval.leftStrip.bounds)
+        assertEquals(
+            listOf(
+                ScreenRect(0, 0, 53, 484),
+                ScreenRect(0, 1454, 53, 2361),
+            ),
+            eval.leftStrip.delegatedBackZones,
+        )
+        assertEquals(ScreenRect(0, 0, 53, 2361), eval.leftStrip.windowBounds)
+        for (zone in eval.leftStrip.delegatedBackZones) {
+            assertNull(eval.leftStrip.bounds.intersect(zone))
+            assertTrue(eval.leftStrip.windowBounds.contains(zone))
+        }
+        assertNull(eval.leftStrip.delegatedBackZones[0].intersect(eval.leftStrip.delegatedBackZones[1]))
+    }
+
+    @Test
+    fun extendedSplitWithGboardOpenUnderTrimAboveImeEndsStrictlyAtImeTop() {
+        val config = EdgeTriggerConfig(
+            coexistenceMode = BackCoexistenceMode.EXTENDED_ABOVE_200DP,
+            extendedBackDelegationMode = ExtendedBackDelegationMode.BOTH_EDGES,
+            imeBehavior = ImeBehavior.TRIM_ABOVE_IME,
+            imeBackGapDp = 100,
+            portraitProfile = OrientationTriggerProfile(
+                topOffsetFraction = 0f,
+                extendedHeightFraction = OrientationTriggerProfile.TWO_THIRDS_FRACTION,
+            ),
+        )
+        val imeBounds = ScreenRect(0, 1500, 1080, 2424)
+        val imeEnv = env(isImeVisible = true, imeBounds = imeBounds)
+        val eval = EdgeTriggerGeometryCalculator.evaluate(config, imeEnv)
+
+        // availableBottom = 1500 - 263 = 1237 -> Switcher 0..1237, Back corridor 1237..1500
+        assertTrue(eval.leftStrip.isVisible)
+        assertTrue(eval.leftStrip.isSwitcherActive)
+        assertTrue(eval.leftStrip.isShiftedByIme)
+        assertEquals(ScreenRect(0, 0, 53, 1237), eval.leftStrip.bounds)
+        assertEquals(listOf(ScreenRect(0, 1237, 53, 1500)), eval.leftStrip.delegatedBackZones)
+        assertEquals(ScreenRect(0, 0, 53, 1500), eval.leftStrip.windowBounds)
+        assertNull(eval.leftStrip.windowBounds.intersect(imeBounds))
+    }
+
+    @Test
+    fun extendedDelegationSurvivesInBackOnlyModeOverImeAndRestoresSwitcherOnClose() {
+        val hideConfig = EdgeTriggerConfig(
+            coexistenceMode = BackCoexistenceMode.EXTENDED_ABOVE_200DP,
+            extendedBackDelegationMode = ExtendedBackDelegationMode.BOTH_EDGES,
+            imeBehavior = ImeBehavior.HIDE,
+            portraitProfile = OrientationTriggerProfile(
+                topOffsetFraction = 0f,
+                extendedHeightFraction = OrientationTriggerProfile.TWO_THIRDS_FRACTION,
+            ),
+        )
+        val imeEnv = env(isImeVisible = true, imeBounds = ScreenRect(0, 1500, 1080, 2424))
+        val backOnlyHide = EdgeTriggerGeometryCalculator.evaluate(hideConfig, imeEnv)
+
+        assertTrue(backOnlyHide.leftStrip.isVisible)
+        assertFalse(backOnlyHide.leftStrip.isSwitcherActive)
+        assertEquals(ScreenRect.EMPTY, backOnlyHide.leftStrip.bounds)
+        assertEquals(ScreenRect(0, 0, 53, 1500), backOnlyHide.leftStrip.windowBounds)
+        assertEquals(listOf(ScreenRect(0, 0, 53, 1500)), backOnlyHide.leftStrip.delegatedBackZones)
+        assertEquals(StripSuppressionReason.IME_HIDDEN, backOnlyHide.leftStrip.suppressionReason)
+
+        // Tall IME forcing < 48 dp Switcher still keeps Back-only strip alive above imeTop
+        val trimConfig = hideConfig.copy(imeBehavior = ImeBehavior.TRIM_ABOVE_IME, imeBackGapDp = 100)
+        val tallImeEnv = env(isImeVisible = true, imeBounds = ScreenRect(0, 363, 1080, 2424))
+        val backOnlyTallIme = EdgeTriggerGeometryCalculator.evaluate(trimConfig, tallImeEnv)
+
+        assertTrue(backOnlyTallIme.leftStrip.isVisible)
+        assertFalse(backOnlyTallIme.leftStrip.isSwitcherActive)
+        assertEquals(ScreenRect.EMPTY, backOnlyTallIme.leftStrip.bounds)
+        assertEquals(ScreenRect(0, 0, 53, 363), backOnlyTallIme.leftStrip.windowBounds)
+        assertEquals(listOf(ScreenRect(0, 0, 53, 363)), backOnlyTallIme.leftStrip.delegatedBackZones)
+        assertEquals(StripSuppressionReason.IME_TRIMMED_BELOW_MIN_HEIGHT, backOnlyTallIme.leftStrip.suppressionReason)
+
+        // Closing IME restores full Switcher + Back split
+        val restored = EdgeTriggerGeometryCalculator.evaluate(trimConfig, env())
+        assertTrue(restored.leftStrip.isVisible)
+        assertTrue(restored.leftStrip.isSwitcherActive)
+        assertEquals(ScreenRect(0, 0, 53, 1616), restored.leftStrip.bounds)
+        assertEquals(ScreenRect(0, 0, 53, 2361), restored.leftStrip.windowBounds)
+        assertEquals(listOf(ScreenRect(0, 1616, 53, 2361)), restored.leftStrip.delegatedBackZones)
+        assertEquals(StripSuppressionReason.NONE, restored.leftStrip.suppressionReason)
+    }
+
+    @Test
+    fun fullEdgeGuardsHideBothSwitcherAndDelegatedBackAndPerEdgeDelegationApplies() {
+        val rightOnlyDelegation = EdgeTriggerConfig(
+            coexistenceMode = BackCoexistenceMode.EXTENDED_ABOVE_200DP,
+            extendedBackDelegationMode = ExtendedBackDelegationMode.RIGHT_ONLY,
+            portraitProfile = OrientationTriggerProfile(
+                topOffsetFraction = 0f,
+                extendedHeightFraction = OrientationTriggerProfile.TWO_THIRDS_FRACTION,
+            ),
+            appExclusions = mapOf("org.telegram.messenger" to EdgeExclusionMode.LEFT_ONLY),
+        )
+
+        // Non-excluded app: LEFT has no Back delegation, RIGHT has Back delegation
+        val chromeEval = EdgeTriggerGeometryCalculator.evaluate(
+            rightOnlyDelegation,
+            env(foregroundAppPackage = "com.android.chrome"),
+        )
+        assertTrue(chromeEval.leftStrip.delegatedBackZones.isEmpty())
+        assertEquals(chromeEval.leftStrip.bounds, chromeEval.leftStrip.windowBounds)
+        assertEquals(listOf(ScreenRect(1027, 1616, 1080, 2361)), chromeEval.rightStrip.delegatedBackZones)
+
+        // 5A LEFT_ONLY on Telegram hides entire LEFT window (Switcher + Back) while keeping RIGHT active
+        val bothEdgesTelegramCfg = rightOnlyDelegation.copy(
+            extendedBackDelegationMode = ExtendedBackDelegationMode.BOTH_EDGES,
+        )
+        val telegramEval = EdgeTriggerGeometryCalculator.evaluate(
+            bothEdgesTelegramCfg,
+            env(foregroundAppPackage = "org.telegram.messenger"),
+        )
+        assertFalse(telegramEval.leftStrip.isVisible)
+        assertFalse(telegramEval.leftStrip.isSwitcherActive)
+        assertTrue(telegramEval.leftStrip.delegatedBackZones.isEmpty())
+        assertEquals(StripSuppressionReason.EXCLUDED_APP, telegramEval.leftStrip.suppressionReason)
+        assertTrue(telegramEval.rightStrip.isVisible)
+        assertTrue(telegramEval.rightStrip.delegatedBackZones.isNotEmpty())
+
+        // Fullscreen, Landscape auto-pause, and ROLE_DISABLED hide entire windows
+        val fullscreenEval = EdgeTriggerGeometryCalculator.evaluate(
+            bothEdgesTelegramCfg,
+            env(foregroundAppPackage = "com.android.chrome", isFullscreen = true),
+        )
+        assertFalse(fullscreenEval.leftStrip.isVisible)
+        assertTrue(fullscreenEval.leftStrip.delegatedBackZones.isEmpty())
+        assertFalse(fullscreenEval.rightStrip.isVisible)
+        assertTrue(fullscreenEval.rightStrip.delegatedBackZones.isEmpty())
+
+        val landscapePausedCfg = bothEdgesTelegramCfg.copy(autoPauseInLandscape = true)
+        val landscapePausedEval = EdgeTriggerGeometryCalculator.evaluate(
+            landscapePausedCfg,
+            env(screenBounds = pixel9Landscape, foregroundAppPackage = "com.android.chrome"),
+        )
+        assertFalse(landscapePausedEval.leftStrip.isVisible)
+        assertTrue(landscapePausedEval.leftStrip.delegatedBackZones.isEmpty())
+        assertFalse(landscapePausedEval.rightStrip.isVisible)
+    }
+
+    @Test
+    fun gestureDetectorLocksTargetZoneOnDownAndIsolatesDelegatedBackFailures() {
+        val leftDetector = EdgeSwipeGestureDetector(EdgeSide.LEFT)
+        val switchrBounds = ScreenRect(0, 0, 53, 1616)
+        val backZones = listOf(ScreenRect(0, 1616, 53, 2361))
+        val threshold = 36f
+
+        // (a) DOWN in DELEGATED_BACK (y=1900), diagonal MOVE into SWITCHER (y=1500) stays DELEGATED_BACK
+        assertNull(
+            leftDetector.onTouchEvent(
+                action = TouchAction.DOWN,
+                rawX = 10f,
+                rawY = 1900f,
+                eventTimeMs = 100L,
+                stripBounds = switchrBounds,
+                delegatedBackZones = backZones,
+                screenHeightPx = 2424,
+                triggerThresholdPx = threshold,
+            ),
+        )
+        val backCapture = leftDetector.onTouchEvent(
+            action = TouchAction.MOVE,
+            rawX = 500f,
+            rawY = 1500f,
+            eventTimeMs = 150L,
+            stripBounds = switchrBounds,
+            delegatedBackZones = backZones,
+            screenHeightPx = 2424,
+            triggerThresholdPx = threshold,
+        )
+        assertEquals(SwipeTargetZone.DELEGATED_BACK, backCapture?.targetZone)
+        assertNull(
+            leftDetector.onTouchEvent(
+                action = TouchAction.UP,
+                rawX = 500f,
+                rawY = 1500f,
+                eventTimeMs = 160L,
+                stripBounds = switchrBounds,
+                delegatedBackZones = backZones,
+                screenHeightPx = 2424,
+                triggerThresholdPx = threshold,
+            ),
+        )
+
+        // (b) DOWN in SWITCHER (y=1500), diagonal MOVE into DELEGATED_BACK (y=1900) stays SWITCHER
+        assertNull(
+            leftDetector.onTouchEvent(
+                action = TouchAction.DOWN,
+                rawX = 10f,
+                rawY = 1500f,
+                eventTimeMs = 200L,
+                stripBounds = switchrBounds,
+                delegatedBackZones = backZones,
+                screenHeightPx = 2424,
+                triggerThresholdPx = threshold,
+            ),
+        )
+        val switcherCapture = leftDetector.onTouchEvent(
+            action = TouchAction.MOVE,
+            rawX = 500f,
+            rawY = 1900f,
+            eventTimeMs = 250L,
+            stripBounds = switchrBounds,
+            delegatedBackZones = backZones,
+            screenHeightPx = 2424,
+            triggerThresholdPx = threshold,
+        )
+        assertEquals(SwipeTargetZone.SWITCHER, switcherCapture?.targetZone)
+        leftDetector.onTouchEvent(TouchAction.UP, 500f, 1900f, 260L, switchrBounds, backZones, 2424, threshold)
+
+        // (c) DOWN in 24 dp dead bottom nav margin (y=2400 > 2361) is ignored
+        assertNull(
+            leftDetector.onTouchEvent(
+                action = TouchAction.DOWN,
+                rawX = 10f,
+                rawY = 2400f,
+                eventTimeMs = 300L,
+                stripBounds = switchrBounds,
+                delegatedBackZones = backZones,
+                screenHeightPx = 2424,
+                triggerThresholdPx = threshold,
+            ),
+        )
+        assertNull(
+            leftDetector.onTouchEvent(
+                action = TouchAction.MOVE,
+                rawX = 90f,
+                rawY = 2400f,
+                eventTimeMs = 330L,
+                stripBounds = switchrBounds,
+                delegatedBackZones = backZones,
+                screenHeightPx = 2424,
+                triggerThresholdPx = threshold,
+            ),
+        )
+
+        // (d) Back-only mode over IME (stripBounds = EMPTY, delegatedBackZones = [0..1500]) captures DELEGATED_BACK
+        val imeBackOnly = listOf(ScreenRect(0, 0, 53, 1500))
+        assertNull(
+            leftDetector.onTouchEvent(
+                action = TouchAction.DOWN,
+                rawX = 10f,
+                rawY = 1000f,
+                eventTimeMs = 400L,
+                stripBounds = ScreenRect.EMPTY,
+                delegatedBackZones = imeBackOnly,
+                screenHeightPx = 2424,
+                triggerThresholdPx = threshold,
+            ),
+        )
+        val backOnlyCapture = leftDetector.onTouchEvent(
+            action = TouchAction.MOVE,
+            rawX = 80f,
+            rawY = 1000f,
+            eventTimeMs = 430L,
+            stripBounds = ScreenRect.EMPTY,
+            delegatedBackZones = imeBackOnly,
+            screenHeightPx = 2424,
+            triggerThresholdPx = threshold,
+        )
+        assertEquals(SwipeTargetZone.DELEGATED_BACK, backOnlyCapture?.targetZone)
+        leftDetector.onTouchEvent(TouchAction.UP, 80f, 1000f, 440L, ScreenRect.EMPTY, imeBackOnly, 2424, threshold)
+
+        // (e) Coordinator isolates exceptions in onDelegatedBack, tracks counters separately, and resets all to 0
+        val hub = EdgeTriggerRuntimeHub()
+        val loggedErrors = mutableListOf<String>()
+        var backCalls = 0
+        hub.onSessionConnected(sessionId = 1L)
+        val coordinator = EdgeTriggerOverlayCoordinator(
+            sessionId = 1L,
+            runtimeHub = hub,
+            bridge = object : OverlayStripPlatformBridge {
+                override fun applyOverlayState(
+                    config: EdgeTriggerConfig,
+                    env: WindowEnvironmentSnapshot,
+                    evaluation: EdgeTriggerEvaluation,
+                ): OverlayApplyOutcome = OverlayApplyOutcome()
+
+                override fun detachViews() = Unit
+            },
+            onDelegatedBack = {
+                backCalls++
+                throw IllegalStateException("Service IPC failed during GLOBAL_ACTION_BACK")
+            },
+            onErrorLogger = { msg, _ -> loggedErrors += msg },
+        )
+
+        coordinator.onSwipeCaptured(backCapture!!, EdgeRole.SLIDE)
+        assertEquals(1, backCalls)
+        assertEquals(1, loggedErrors.size)
+        assertEquals(0, hub.diagnosticsFlow.value.totalCapturedSwipes)
+        assertEquals(1, hub.diagnosticsFlow.value.delegatedBackSwipes)
+        assertEquals(SwipeTargetZone.DELEGATED_BACK, hub.diagnosticsFlow.value.lastSwipe?.targetZone)
+
+        coordinator.onSwipeCaptured(switcherCapture!!, EdgeRole.SLIDE)
+        assertEquals(1, backCalls) // Switcher swipe must NEVER fire onDelegatedBack
+        assertEquals(1, hub.diagnosticsFlow.value.totalCapturedSwipes)
+        assertEquals(1, hub.diagnosticsFlow.value.leftCapturedSwipes)
+        assertEquals(1, hub.diagnosticsFlow.value.delegatedBackSwipes)
+        assertEquals(SwipeTargetZone.SWITCHER, hub.diagnosticsFlow.value.lastSwipe?.targetZone)
+
+        hub.resetSwipeTelemetry()
+        assertEquals(0, hub.diagnosticsFlow.value.totalCapturedSwipes)
+        assertEquals(0, hub.diagnosticsFlow.value.leftCapturedSwipes)
+        assertEquals(0, hub.diagnosticsFlow.value.rightCapturedSwipes)
+        assertEquals(0, hub.diagnosticsFlow.value.delegatedBackSwipes)
+        assertNull(hub.diagnosticsFlow.value.lastSwipe)
+        assertTrue(hub.diagnosticsFlow.value.recentSwipes.isEmpty())
+    }
+
+    @Test
+    fun edgeStripRuntimeStateDisjointValidationDefensiveCopiesAndEquality() {
+        val externalZones = mutableListOf(ScreenRect(0, 1616, 53, 2361))
+        val stripState = EdgeStripRuntimeState(
+            edge = EdgeSide.LEFT,
+            isVisible = true,
+            isSwitcherActive = true,
+            bounds = ScreenRect(0, 0, 53, 1616),
+            windowBounds = ScreenRect(0, 0, 53, 2361),
+            delegatedBackZones = externalZones,
+            suppressionReason = StripSuppressionReason.NONE,
+        )
+        externalZones.clear()
+        assertEquals(1, stripState.delegatedBackZones.size)
+        assertEquals(stripState, stripState.copy())
+        assertEquals(stripState.hashCode(), stripState.copy().hashCode())
+
+        val cfg1 = EdgeTriggerConfig(extendedBackDelegationMode = ExtendedBackDelegationMode.LEFT_ONLY)
+        val cfg2 = EdgeTriggerConfig().copy(extendedBackDelegationMode = ExtendedBackDelegationMode.LEFT_ONLY)
+        assertEquals(cfg1, cfg2)
+        assertEquals(cfg1.hashCode(), cfg2.hashCode())
+
+        val diag1 = EdgeTriggerDiagnosticsState(delegatedBackSwipes = 3)
+        val diag2 = EdgeTriggerDiagnosticsState().copy(delegatedBackSwipes = 3)
+        assertEquals(diag1, diag2)
+        assertEquals(diag1.hashCode(), diag2.hashCode())
+
+        // Counterexamples violating disjointness/containment
+        assertThrowsIllegalArgument("hidden strip with delegatedBackZones") {
+            EdgeStripRuntimeState(
+                edge = EdgeSide.LEFT,
+                isVisible = false,
+                delegatedBackZones = listOf(ScreenRect(0, 0, 53, 500)),
+            )
+        }
+        assertThrowsIllegalArgument("back-only with empty delegatedBackZones") {
+            EdgeStripRuntimeState(
+                edge = EdgeSide.LEFT,
+                isVisible = true,
+                isSwitcherActive = false,
+                bounds = ScreenRect.EMPTY,
+                windowBounds = ScreenRect(0, 0, 53, 500),
+                delegatedBackZones = emptyList(),
+            )
+        }
+        assertThrowsIllegalArgument("delegatedBackZone overlapping Switcher bounds") {
+            EdgeStripRuntimeState(
+                edge = EdgeSide.LEFT,
+                isVisible = true,
+                isSwitcherActive = true,
+                bounds = ScreenRect(0, 0, 53, 1616),
+                windowBounds = ScreenRect(0, 0, 53, 2361),
+                delegatedBackZones = listOf(ScreenRect(0, 1500, 53, 2361)),
+            )
+        }
+        assertThrowsIllegalArgument("mutually overlapping delegatedBackZones") {
+            EdgeStripRuntimeState(
+                edge = EdgeSide.LEFT,
+                isVisible = true,
+                isSwitcherActive = true,
+                bounds = ScreenRect(0, 500, 53, 1000),
+                windowBounds = ScreenRect(0, 0, 53, 2361),
+                delegatedBackZones = listOf(
+                    ScreenRect(0, 0, 53, 500),
+                    ScreenRect(0, 400, 53, 500),
+                ),
+            )
+        }
+        assertThrowsIllegalArgument("delegatedBackZone outside windowBounds") {
+            EdgeStripRuntimeState(
+                edge = EdgeSide.LEFT,
+                isVisible = true,
+                isSwitcherActive = true,
+                bounds = ScreenRect(0, 0, 53, 1616),
+                windowBounds = ScreenRect(0, 0, 53, 2000),
+                delegatedBackZones = listOf(ScreenRect(0, 1616, 53, 2361)),
+            )
+        }
+        assertThrowsIllegalArgument("negative delegatedBackSwipes") {
+            EdgeTriggerDiagnosticsState(delegatedBackSwipes = -1)
+        }
     }
 }

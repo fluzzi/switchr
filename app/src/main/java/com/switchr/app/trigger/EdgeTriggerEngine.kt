@@ -167,7 +167,10 @@ data class EdgeStripEvaluation(
     val role: EdgeRole,
     val pinnedSetSlot: PinnedSetSlot,
     val isVisible: Boolean,
+    val isSwitcherActive: Boolean = false,
     val bounds: ScreenRect,
+    val windowBounds: ScreenRect = bounds,
+    val delegatedBackZones: List<ScreenRect> = emptyList(),
     val isShiftedByIme: Boolean = false,
     val effectiveHeightDp: Int = 0,
     val effectiveTopRatio: Float = 0f,
@@ -184,10 +187,12 @@ data class EdgeTriggerEvaluation(
 
 /**
  * Pure JVM geometry engine computing active edge strips under STANDARD_200DP_CAP vs
- * EXTENDED_ABOVE_200DP, IME shift-up/trimming with Back corridor, and 5A/5B/1C suppressions.
+ * EXTENDED_ABOVE_200DP (with unified split Switcher + delegated Back zones),
+ * IME shift-up/trimming with Back corridor, and 5A/5B/1C suppressions.
  */
 object EdgeTriggerGeometryCalculator {
     const val MIN_ACTIVE_STRIP_HEIGHT_DP: Int = 48
+    const val BOTTOM_NAV_SAFE_MARGIN_DP: Int = 24
 
     fun dpToPx(dp: Int, density: Float): Int {
         if (dp <= 0 || !density.isFinite() || density <= 0f) return 0
@@ -270,9 +275,6 @@ object EdgeTriggerGeometryCalculator {
         if (exclusionMode.isExcluded(edge)) {
             return hiddenStrip(edge, behavior, StripSuppressionReason.EXCLUDED_APP)
         }
-        if (config.imeBehavior == ImeBehavior.HIDE && env.isImeVisible) {
-            return hiddenStrip(edge, behavior, StripSuppressionReason.IME_HIDDEN)
-        }
 
         val screenBounds = env.screenBounds
         val l = screenBounds.left
@@ -284,6 +286,31 @@ object EdgeTriggerGeometryCalculator {
 
         val maxHalfWidthPx = w / 2
         val widthPx = dpToPx(profile.thicknessDp, env.density).coerceIn(1, maxHalfWidthPx)
+        val edgeLeft = if (edge == EdgeSide.LEFT) l else r - widthPx
+        val edgeRight = if (edge == EdgeSide.LEFT) l + widthPx else r
+
+        val isBackDelegated = config.coexistenceMode == BackCoexistenceMode.EXTENDED_ABOVE_200DP &&
+            config.extendedBackDelegationMode.isDelegated(edge)
+
+        val delegatedBottomLimitPx = if (env.isImeVisible && env.imeBounds != null) {
+            env.imeBounds.top.coerceIn(t, b)
+        } else {
+            (b - dpToPx(BOTTOM_NAV_SAFE_MARGIN_DP, env.density)).coerceIn(t, b)
+        }
+
+        if (config.imeBehavior == ImeBehavior.HIDE && env.isImeVisible) {
+            return backOnlyOrHiddenForIme(
+                edge = edge,
+                behavior = behavior,
+                edgeLeft = edgeLeft,
+                edgeRight = edgeRight,
+                topPx = t,
+                delegatedBottomLimitPx = delegatedBottomLimitPx,
+                isBackDelegated = isBackDelegated,
+                reason = StripSuppressionReason.IME_HIDDEN,
+            )
+        }
+
         val targetHeightPx = when (config.coexistenceMode) {
             BackCoexistenceMode.STANDARD_200DP_CAP -> {
                 val cappedDp = profile.standardHeightDp.coerceIn(
@@ -320,7 +347,16 @@ object EdgeTriggerGeometryCalculator {
                 finalTopPx = (finalBottomPx - desiredHeight).coerceAtLeast(t)
                 val minActiveHeightPx = dpToPx(MIN_ACTIVE_STRIP_HEIGHT_DP, env.density)
                 if (finalBottomPx - finalTopPx < minActiveHeightPx) {
-                    return hiddenStrip(edge, behavior, StripSuppressionReason.IME_TRIMMED_BELOW_MIN_HEIGHT)
+                    return backOnlyOrHiddenForIme(
+                        edge = edge,
+                        behavior = behavior,
+                        edgeLeft = edgeLeft,
+                        edgeRight = edgeRight,
+                        topPx = t,
+                        delegatedBottomLimitPx = delegatedBottomLimitPx,
+                        isBackDelegated = isBackDelegated,
+                        reason = StripSuppressionReason.IME_TRIMMED_BELOW_MIN_HEIGHT,
+                    )
                 }
                 isShiftedByIme = true
             }
@@ -330,11 +366,30 @@ object EdgeTriggerGeometryCalculator {
             return hiddenStrip(edge, behavior, StripSuppressionReason.INVALID_SCREEN_BOUNDS)
         }
 
-        val stripBounds = if (edge == EdgeSide.LEFT) {
-            ScreenRect(l, finalTopPx, l + widthPx, finalBottomPx)
+        val switchrBounds = ScreenRect(edgeLeft, finalTopPx, edgeRight, finalBottomPx)
+        val zones = if (!isBackDelegated) {
+            emptyList()
         } else {
-            ScreenRect(r - widthPx, finalTopPx, r, finalBottomPx)
+            buildList(2) {
+                if (finalTopPx > t && delegatedBottomLimitPx >= finalTopPx) {
+                    add(ScreenRect(edgeLeft, t, edgeRight, finalTopPx))
+                }
+                if (delegatedBottomLimitPx > finalBottomPx) {
+                    add(ScreenRect(edgeLeft, finalBottomPx, edgeRight, delegatedBottomLimitPx))
+                }
+            }
         }
+        val windowBounds = if (zones.isEmpty()) {
+            switchrBounds
+        } else {
+            ScreenRect(
+                left = edgeLeft,
+                top = minOf(finalTopPx, zones.first().top),
+                right = edgeRight,
+                bottom = maxOf(finalBottomPx, zones.last().bottom),
+            )
+        }
+
         val effectiveHeightDp = ((finalBottomPx - finalTopPx) / env.density).roundToInt().coerceAtLeast(1)
         val effectiveTopRatio = ((finalTopPx - t) / h.toFloat()).coerceIn(0f, 1f)
         val effectiveBottomRatio = ((finalBottomPx - t) / h.toFloat()).coerceIn(0f, 1f)
@@ -344,13 +399,43 @@ object EdgeTriggerGeometryCalculator {
             role = behavior.role,
             pinnedSetSlot = behavior.resolvedPinnedSlot(edge),
             isVisible = true,
-            bounds = stripBounds,
+            isSwitcherActive = true,
+            bounds = switchrBounds,
+            windowBounds = windowBounds,
+            delegatedBackZones = java.util.List.copyOf(zones),
             isShiftedByIme = isShiftedByIme,
             effectiveHeightDp = effectiveHeightDp,
             effectiveTopRatio = effectiveTopRatio,
             effectiveBottomRatio = effectiveBottomRatio,
             suppressionReason = StripSuppressionReason.NONE,
         )
+    }
+
+    private fun backOnlyOrHiddenForIme(
+        edge: EdgeSide,
+        behavior: EdgeBehaviorConfig,
+        edgeLeft: Int,
+        edgeRight: Int,
+        topPx: Int,
+        delegatedBottomLimitPx: Int,
+        isBackDelegated: Boolean,
+        reason: StripSuppressionReason,
+    ): EdgeStripEvaluation {
+        if (isBackDelegated && delegatedBottomLimitPx > topPx) {
+            val backRect = ScreenRect(edgeLeft, topPx, edgeRight, delegatedBottomLimitPx)
+            return EdgeStripEvaluation(
+                edge = edge,
+                role = behavior.role,
+                pinnedSetSlot = behavior.resolvedPinnedSlot(edge),
+                isVisible = true,
+                isSwitcherActive = false,
+                bounds = ScreenRect.EMPTY,
+                windowBounds = backRect,
+                delegatedBackZones = listOf(backRect),
+                suppressionReason = reason,
+            )
+        }
+        return hiddenStrip(edge, behavior, reason)
     }
 
     private fun hiddenStrip(
@@ -362,7 +447,10 @@ object EdgeTriggerGeometryCalculator {
         role = behavior.role,
         pinnedSetSlot = behavior.resolvedPinnedSlot(edge),
         isVisible = false,
+        isSwitcherActive = false,
         bounds = ScreenRect.EMPTY,
+        windowBounds = ScreenRect.EMPTY,
+        delegatedBackZones = emptyList(),
         suppressionReason = reason,
     )
 }
@@ -376,6 +464,7 @@ enum class TouchAction {
 
 data class EdgeSwipeCapture(
     val edge: EdgeSide,
+    val targetZone: SwipeTargetZone = SwipeTargetZone.SWITCHER,
     val touchYRatioInScreen: Float,
     val touchYRatioInStrip: Float,
     val verticalZone: VerticalHitZone,
@@ -385,6 +474,7 @@ data class EdgeSwipeCapture(
 
 /**
  * Zero-allocation-per-MOVE inward swipe detector for 120 Hz edge trigger views.
+ * Resolves and locks [SwipeTargetZone] on [TouchAction.DOWN] until [TouchAction.UP] / [TouchAction.CANCEL].
  */
 class EdgeSwipeGestureDetector(
     val edge: EdgeSide,
@@ -395,6 +485,9 @@ class EdgeSwipeGestureDetector(
     private var downRawX: Float = 0f
     private var downRawY: Float = 0f
     private var downTimeMs: Long = 0L
+    private var activeTargetZone: SwipeTargetZone? = null
+    private var activeZoneTop: Int = 0
+    private var activeZoneHeight: Int = 0
 
     fun onTouchEvent(
         action: TouchAction,
@@ -402,6 +495,7 @@ class EdgeSwipeGestureDetector(
         rawY: Float,
         eventTimeMs: Long,
         stripBounds: ScreenRect,
+        delegatedBackZones: List<ScreenRect> = emptyList(),
         screenHeightPx: Int,
         triggerThresholdPx: Float,
         maxDriftRatio: Float = DEFAULT_MAX_DRIFT_RATIO,
@@ -419,6 +513,43 @@ class EdgeSwipeGestureDetector(
 
         return when (action) {
             TouchAction.DOWN -> {
+                var hasBackBelow = false
+                for (i in 0 until delegatedBackZones.size) {
+                    val zone = delegatedBackZones[i]
+                    if (!zone.isEmpty && !stripBounds.isEmpty && zone.top >= stripBounds.bottom) {
+                        hasBackBelow = true
+                        break
+                    }
+                }
+                val inSwitcher = !stripBounds.isEmpty &&
+                    rawY >= stripBounds.top.toFloat() &&
+                    if (hasBackBelow) {
+                        rawY < stripBounds.bottom.toFloat()
+                    } else {
+                        rawY <= stripBounds.bottom.toFloat()
+                    }
+                if (inSwitcher) {
+                    activeTargetZone = SwipeTargetZone.SWITCHER
+                    activeZoneTop = stripBounds.top
+                    activeZoneHeight = stripBounds.height
+                } else {
+                    var matchedBackZone: ScreenRect? = null
+                    for (i in 0 until delegatedBackZones.size) {
+                        val zone = delegatedBackZones[i]
+                        if (!zone.isEmpty && rawY >= zone.top.toFloat() && rawY <= zone.bottom.toFloat()) {
+                            matchedBackZone = zone
+                            break
+                        }
+                    }
+                    if (matchedBackZone == null) {
+                        reset()
+                        return null
+                    }
+                    activeTargetZone = SwipeTargetZone.DELEGATED_BACK
+                    activeZoneTop = matchedBackZone.top
+                    activeZoneHeight = matchedBackZone.height
+                }
+
                 downRawX = rawX
                 downRawY = rawY
                 downTimeMs = eventTimeMs
@@ -429,10 +560,12 @@ class EdgeSwipeGestureDetector(
             }
 
             TouchAction.MOVE -> {
+                val lockedZone = activeTargetZone
                 if (!isTracking ||
                     capturedInGesture ||
                     cancelledByDrift ||
-                    stripBounds.isEmpty ||
+                    lockedZone == null ||
+                    activeZoneHeight <= 0 ||
                     screenHeightPx <= 0
                 ) {
                     return null
@@ -455,7 +588,7 @@ class EdgeSwipeGestureDetector(
                 if (inwardDx >= triggerThresholdPx && inwardDx * maxDriftRatio >= absDy) {
                     capturedInGesture = true
                     val screenRatio = (downRawY / screenHeightPx.toFloat()).coerceIn(0f, 1f)
-                    val stripRatio = ((downRawY - stripBounds.top) / stripBounds.height.toFloat()).coerceIn(0f, 1f)
+                    val zoneRatio = ((downRawY - activeZoneTop) / activeZoneHeight.toFloat()).coerceIn(0f, 1f)
                     val zone = when {
                         screenRatio < ONE_THIRD -> VerticalHitZone.TOP
                         screenRatio < TWO_THIRDS -> VerticalHitZone.UPPER_CENTER
@@ -463,8 +596,9 @@ class EdgeSwipeGestureDetector(
                     }
                     EdgeSwipeCapture(
                         edge = edge,
+                        targetZone = lockedZone,
                         touchYRatioInScreen = screenRatio,
-                        touchYRatioInStrip = stripRatio,
+                        touchYRatioInStrip = zoneRatio,
                         verticalZone = zone,
                         inwardDeltaXPx = inwardDx,
                         durationMs = (eventTimeMs - downTimeMs).coerceAtLeast(0L),
@@ -490,6 +624,9 @@ class EdgeSwipeGestureDetector(
         downRawX = 0f
         downRawY = 0f
         downTimeMs = 0L
+        activeTargetZone = null
+        activeZoneTop = 0
+        activeZoneHeight = 0
     }
 
     companion object {
@@ -669,6 +806,7 @@ internal class EdgeTriggerRuntimeHub(
                 sessionId = sessionId,
                 imeBackGapDp = configFlow.value.imeBackGapDp,
                 coexistenceMode = configFlow.value.coexistenceMode,
+                extendedBackDelegationMode = configFlow.value.extendedBackDelegationMode,
             )
         }
     }
@@ -687,6 +825,7 @@ internal class EdgeTriggerRuntimeHub(
                 totalCapturedSwipes = 0,
                 leftCapturedSwipes = 0,
                 rightCapturedSwipes = 0,
+                delegatedBackSwipes = 0,
                 lastSwipe = null,
                 recentSwipes = emptyList(),
             )
@@ -729,6 +868,7 @@ internal class EdgeTriggerRuntimeHub(
                 imeBackGapDp = config.imeBackGapDp,
                 isFullscreen = env.isFullscreen,
                 coexistenceMode = config.coexistenceMode,
+                extendedBackDelegationMode = config.extendedBackDelegationMode,
                 leftStrip = evaluation.leftStrip.toRuntimeState(outcome.leftAttachmentFailed),
                 rightStrip = evaluation.rightStrip.toRuntimeState(outcome.rightAttachmentFailed),
             )
@@ -747,6 +887,7 @@ internal class EdgeTriggerRuntimeHub(
             sequenceId = swipeSequence.incrementAndGet(),
             edge = capture.edge,
             role = role,
+            targetZone = capture.targetZone,
             touchYRatioInScreen = capture.touchYRatioInScreen,
             touchYRatioInStrip = capture.touchYRatioInStrip,
             verticalZone = capture.verticalZone,
@@ -765,10 +906,14 @@ internal class EdgeTriggerRuntimeHub(
                     add(current.recentSwipes[i])
                 }
             }
+            val isSwitcherSwipe = capture.targetZone == SwipeTargetZone.SWITCHER
             current.copy(
-                totalCapturedSwipes = current.totalCapturedSwipes + 1,
-                leftCapturedSwipes = current.leftCapturedSwipes + if (capture.edge == EdgeSide.LEFT) 1 else 0,
-                rightCapturedSwipes = current.rightCapturedSwipes + if (capture.edge == EdgeSide.RIGHT) 1 else 0,
+                totalCapturedSwipes = current.totalCapturedSwipes + if (isSwitcherSwipe) 1 else 0,
+                leftCapturedSwipes = current.leftCapturedSwipes +
+                    if (isSwitcherSwipe && capture.edge == EdgeSide.LEFT) 1 else 0,
+                rightCapturedSwipes = current.rightCapturedSwipes +
+                    if (isSwitcherSwipe && capture.edge == EdgeSide.RIGHT) 1 else 0,
+                delegatedBackSwipes = current.delegatedBackSwipes + if (!isSwitcherSwipe) 1 else 0,
                 lastSwipe = record,
                 recentSwipes = updatedRecent,
             )
@@ -793,7 +938,10 @@ internal class EdgeTriggerRuntimeHub(
                 role = role,
                 pinnedSetSlot = pinnedSetSlot,
                 isVisible = false,
+                isSwitcherActive = false,
                 bounds = ScreenRect.EMPTY,
+                windowBounds = ScreenRect.EMPTY,
+                delegatedBackZones = emptyList(),
                 isShiftedByIme = false,
                 effectiveHeightDp = 0,
                 effectiveTopRatio = 0f,
@@ -806,7 +954,10 @@ internal class EdgeTriggerRuntimeHub(
                 role = role,
                 pinnedSetSlot = pinnedSetSlot,
                 isVisible = isVisible,
+                isSwitcherActive = isSwitcherActive,
                 bounds = bounds,
+                windowBounds = windowBounds,
+                delegatedBackZones = delegatedBackZones,
                 isShiftedByIme = isShiftedByIme,
                 effectiveHeightDp = effectiveHeightDp,
                 effectiveTopRatio = effectiveTopRatio,
@@ -830,6 +981,7 @@ internal class EdgeTriggerOverlayCoordinator(
     private val runtimeHub: EdgeTriggerRuntimeHub,
     private val bridge: OverlayStripPlatformBridge,
     private val calculator: EdgeTriggerGeometryCalculator = EdgeTriggerGeometryCalculator,
+    private val onDelegatedBack: () -> Boolean = { false },
     private val onErrorLogger: (String, Exception) -> Unit = { _, _ -> },
 ) {
     @Volatile
@@ -867,6 +1019,13 @@ internal class EdgeTriggerOverlayCoordinator(
         role: EdgeRole,
     ) {
         if (isTornDown || !runtimeHub.isCurrentActiveSession(sessionId)) return
+        if (capture.targetZone == SwipeTargetZone.DELEGATED_BACK) {
+            try {
+                onDelegatedBack()
+            } catch (e: Exception) {
+                onErrorLogger("Delegated back action failed", e)
+            }
+        }
         runtimeHub.recordSwipe(
             sessionId = sessionId,
             capture = capture,

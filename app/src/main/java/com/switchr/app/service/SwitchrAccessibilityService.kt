@@ -170,6 +170,9 @@ class SwitchrAccessibilityService : AccessibilityService() {
                 },
                 onErrorLogger = { message, error -> Log.e(TAG, message, error) },
             ),
+            onDelegatedBack = {
+                runCatching { performGlobalAction(GLOBAL_ACTION_BACK) }.getOrDefault(false)
+            },
             onErrorLogger = { message, error -> Log.e(TAG, message, error) },
         )
         overlayCoordinator = localCoordinator

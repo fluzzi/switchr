@@ -53,6 +53,7 @@ import com.switchr.app.trigger.EdgeRole
 import com.switchr.app.trigger.EdgeStripRuntimeState
 import com.switchr.app.trigger.EdgeTriggerConfig
 import com.switchr.app.trigger.EdgeTriggerDiagnosticsState
+import com.switchr.app.trigger.ExtendedBackDelegationMode
 import com.switchr.app.trigger.ImeBehavior
 import com.switchr.app.trigger.OrientationTriggerProfile
 import com.switchr.app.trigger.PinnedSetBinding
@@ -271,14 +272,18 @@ private fun EmpiricalTelemetryCard(diagnostics: EdgeTriggerDiagnosticsState) {
                 style = MaterialTheme.typography.bodySmall,
             )
             Text(
-                text = stringResource(
-                    R.string.spike_hybrid_coexistence_status,
-                    if (diagnostics.coexistenceMode == BackCoexistenceMode.STANDARD_200DP_CAP) {
-                        stringResource(R.string.spike_mode_standard_label)
-                    } else {
-                        stringResource(R.string.spike_mode_extended_label)
-                    },
-                ),
+                text = if (diagnostics.coexistenceMode == BackCoexistenceMode.STANDARD_200DP_CAP) {
+                    stringResource(
+                        R.string.spike_hybrid_coexistence_status,
+                        stringResource(R.string.spike_mode_standard_label),
+                    )
+                } else {
+                    stringResource(
+                        R.string.spike_hybrid_coexistence_extended_status,
+                        stringResource(R.string.spike_mode_extended_label),
+                        diagnostics.extendedBackDelegationMode.name,
+                    )
+                },
                 style = MaterialTheme.typography.bodySmall,
             )
 
@@ -295,6 +300,7 @@ private fun EmpiricalTelemetryCard(diagnostics: EdgeTriggerDiagnosticsState) {
                     diagnostics.totalCapturedSwipes,
                     diagnostics.leftCapturedSwipes,
                     diagnostics.rightCapturedSwipes,
+                    diagnostics.delegatedBackSwipes,
                 ),
                 style = MaterialTheme.typography.bodyMedium,
             )
@@ -305,6 +311,7 @@ private fun EmpiricalTelemetryCard(diagnostics: EdgeTriggerDiagnosticsState) {
                     stringResource(
                         R.string.spike_last_swipe_detail,
                         lastSwipe.sequenceId,
+                        lastSwipe.targetZone.name,
                         lastSwipe.edge.name,
                         lastSwipe.role.name,
                         lastSwipe.verticalZone.name,
@@ -328,6 +335,7 @@ private fun EmpiricalTelemetryCard(diagnostics: EdgeTriggerDiagnosticsState) {
                         text = stringResource(
                             R.string.spike_recent_swipe_row,
                             swipe.sequenceId,
+                            swipe.targetZone.name,
                             swipe.edge.name,
                             swipe.verticalZone.name,
                             swipe.touchYRatioInScreen,
@@ -350,34 +358,56 @@ private fun EmpiricalTelemetryCard(diagnostics: EdgeTriggerDiagnosticsState) {
 
 @Composable
 private fun StripStatusText(strip: EdgeStripRuntimeState) {
-    val text = if (strip.isVisible) {
-        val shiftedSuffix = if (strip.isShiftedByIme) {
-            stringResource(R.string.spike_strip_ime_shifted)
-        } else {
-            ""
+    val text = when {
+        strip.isVisible && strip.isSwitcherActive -> {
+            val shiftedSuffix = if (strip.isShiftedByIme) {
+                stringResource(R.string.spike_strip_ime_shifted)
+            } else {
+                ""
+            }
+            val backSuffix = if (strip.delegatedBackZones.isNotEmpty()) {
+                stringResource(R.string.spike_strip_back_zones_suffix, strip.delegatedBackZones.size)
+            } else {
+                ""
+            }
+            stringResource(
+                R.string.spike_strip_visible,
+                strip.edge.name,
+                strip.role.name,
+                strip.pinnedSetSlot.name,
+                strip.bounds.left,
+                strip.bounds.top,
+                strip.bounds.right,
+                strip.bounds.bottom,
+                strip.effectiveTopRatio,
+                strip.effectiveBottomRatio,
+                strip.effectiveHeightDp,
+                shiftedSuffix,
+                backSuffix,
+            )
         }
-        stringResource(
-            R.string.spike_strip_visible,
-            strip.edge.name,
-            strip.role.name,
-            strip.pinnedSetSlot.name,
-            strip.bounds.left,
-            strip.bounds.top,
-            strip.bounds.right,
-            strip.bounds.bottom,
-            strip.effectiveTopRatio,
-            strip.effectiveBottomRatio,
-            strip.effectiveHeightDp,
-            shiftedSuffix,
-        )
-    } else {
-        stringResource(
-            R.string.spike_strip_suppressed,
-            strip.edge.name,
-            strip.role.name,
-            strip.pinnedSetSlot.name,
-            strip.suppressionReason.name,
-        )
+
+        strip.isVisible -> {
+            stringResource(
+                R.string.spike_strip_back_only_ime,
+                strip.edge.name,
+                strip.suppressionReason.name,
+                strip.windowBounds.left,
+                strip.windowBounds.top,
+                strip.windowBounds.right,
+                strip.windowBounds.bottom,
+            )
+        }
+
+        else -> {
+            stringResource(
+                R.string.spike_strip_suppressed,
+                strip.edge.name,
+                strip.role.name,
+                strip.pinnedSetSlot.name,
+                strip.suppressionReason.name,
+            )
+        }
     }
     Text(text = text, style = MaterialTheme.typography.bodySmall)
 }
@@ -463,6 +493,33 @@ private fun CalibrationControlsCard(
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.padding(12.dp),
                     )
+                }
+
+                Text(
+                    text = stringResource(R.string.spike_extended_back_delegation_section),
+                    style = MaterialTheme.typography.labelLarge,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    listOf(
+                        ExtendedBackDelegationMode.OFF to R.string.spike_back_delegation_off,
+                        ExtendedBackDelegationMode.LEFT_ONLY to R.string.spike_back_delegation_left,
+                        ExtendedBackDelegationMode.RIGHT_ONLY to R.string.spike_back_delegation_right,
+                        ExtendedBackDelegationMode.BOTH_EDGES to R.string.spike_back_delegation_both,
+                    ).forEach { (mode, labelRes) ->
+                        SelectableOptionButton(
+                            label = stringResource(labelRes),
+                            selected = config.extendedBackDelegationMode == mode,
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                SwitchrAccessibilityService.updateTriggerConfig {
+                                    it.copy(extendedBackDelegationMode = mode)
+                                }
+                            },
+                        )
+                    }
                 }
             }
 

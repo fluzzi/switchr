@@ -16,7 +16,8 @@ import com.switchr.app.model.EdgeSide
 
 /**
  * Native 120 Hz Canvas/View edge trigger strip attached via TYPE_ACCESSIBILITY_OVERLAY.
- * Zero Jetpack Compose, zero I/O, and zero allocations in onDraw() or ACTION_MOVE.
+ * Supports unified split SWITCHER + DELEGATED_BACK zones with zero Jetpack Compose, zero I/O,
+ * and zero object allocations in onDraw() or ACTION_MOVE.
  */
 @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
 internal class EdgeTriggerStripView(
@@ -35,8 +36,22 @@ internal class EdgeTriggerStripView(
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
     }
+    private val backFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0x44FF5252
+    }
+    private val backStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xCCFF5252.toInt()
+    }
+    private val dividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = 0xFFFFFFFF.toInt()
+    }
 
-    private var currentStripBounds: ScreenRect = ScreenRect.EMPTY
+    private var currentSwitchrBounds: ScreenRect = ScreenRect.EMPTY
+    private var currentWindowBounds: ScreenRect = ScreenRect.EMPTY
+    private var currentDelegatedBackZones: List<ScreenRect> = emptyList()
     private var currentScreenHeightPx: Int = 0
     private var currentRole: EdgeRole = EdgeRole.SLIDE
     private var currentDiagnosticVisible: Boolean = false
@@ -44,8 +59,17 @@ internal class EdgeTriggerStripView(
     private var swipeThresholdPx: Float = 36f
     private var strokeWidthPx: Float = 2f
 
+    private var hasLocalSwitchr: Boolean = false
+    private var localSwitchrTop: Float = 0f
+    private var localSwitchrBottom: Float = 0f
+    private var backZoneCount: Int = 0
+    private val backZoneTops = FloatArray(2)
+    private val backZoneBottoms = FloatArray(2)
+
     fun applyStripState(
-        stripBounds: ScreenRect,
+        switchrBounds: ScreenRect,
+        windowBounds: ScreenRect,
+        delegatedBackZones: List<ScreenRect>,
         screenHeightPx: Int,
         role: EdgeRole,
         diagnosticVisible: Boolean,
@@ -54,8 +78,13 @@ internal class EdgeTriggerStripView(
     ) {
         val visualChanged = currentRole != role ||
             currentDiagnosticVisible != diagnosticVisible ||
-            currentStripBounds != stripBounds
-        currentStripBounds = stripBounds
+            currentSwitchrBounds != switchrBounds ||
+            currentWindowBounds != windowBounds ||
+            currentDelegatedBackZones != delegatedBackZones
+
+        currentSwitchrBounds = switchrBounds
+        currentWindowBounds = windowBounds
+        currentDelegatedBackZones = java.util.List.copyOf(delegatedBackZones)
         currentScreenHeightPx = screenHeightPx
         currentRole = role
         currentDiagnosticVisible = diagnosticVisible
@@ -65,10 +94,30 @@ internal class EdgeTriggerStripView(
             .coerceAtLeast(1f)
         strokeWidthPx = EdgeTriggerGeometryCalculator.dpToPx(1, density).toFloat().coerceAtLeast(1f)
 
+        val winTop = windowBounds.top.toFloat()
+        hasLocalSwitchr = !switchrBounds.isEmpty && !windowBounds.isEmpty
+        if (hasLocalSwitchr) {
+            localSwitchrTop = (switchrBounds.top - winTop).coerceAtLeast(0f)
+            localSwitchrBottom = (switchrBounds.bottom - winTop).coerceAtLeast(localSwitchrTop)
+        } else {
+            localSwitchrTop = 0f
+            localSwitchrBottom = 0f
+        }
+
+        val count = minOf(delegatedBackZones.size, backZoneTops.size)
+        backZoneCount = count
+        for (i in 0 until count) {
+            val z = delegatedBackZones[i]
+            val zTop = (z.top - winTop).coerceAtLeast(0f)
+            val zBottom = (z.bottom - winTop).coerceAtLeast(zTop)
+            backZoneTops[i] = zTop
+            backZoneBottoms[i] = zBottom
+        }
+
         updateDiagnosticPaints()
         applyGestureExclusionRects(
-            widthOverride = stripBounds.width,
-            heightOverride = stripBounds.height,
+            widthOverride = windowBounds.width,
+            heightOverride = windowBounds.height,
         )
 
         if (visualChanged) {
@@ -90,10 +139,46 @@ internal class EdgeTriggerStripView(
         val w = width.toFloat()
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
-        canvas.drawRect(0f, 0f, w, h, fillPaint)
         val halfStroke = strokeWidthPx * 0.5f
-        if (w > strokeWidthPx && h > strokeWidthPx) {
-            canvas.drawRect(halfStroke, halfStroke, w - halfStroke, h - halfStroke, strokePaint)
+
+        for (i in 0 until backZoneCount) {
+            val zTop = backZoneTops[i]
+            val zBottom = backZoneBottoms[i].coerceAtMost(h)
+            if (zBottom > zTop) {
+                canvas.drawRect(0f, zTop, w, zBottom, backFillPaint)
+                if (w > strokeWidthPx && zBottom - zTop > strokeWidthPx) {
+                    canvas.drawRect(
+                        halfStroke,
+                        zTop + halfStroke,
+                        w - halfStroke,
+                        zBottom - halfStroke,
+                        backStrokePaint,
+                    )
+                }
+            }
+        }
+
+        if (hasLocalSwitchr) {
+            val sTop = localSwitchrTop
+            val sBottom = localSwitchrBottom.coerceAtMost(h)
+            if (sBottom > sTop) {
+                canvas.drawRect(0f, sTop, w, sBottom, fillPaint)
+                if (w > strokeWidthPx && sBottom - sTop > strokeWidthPx) {
+                    canvas.drawRect(
+                        halfStroke,
+                        sTop + halfStroke,
+                        w - halfStroke,
+                        sBottom - halfStroke,
+                        strokePaint,
+                    )
+                }
+                if (sTop > 0f) {
+                    canvas.drawLine(0f, sTop, w, sTop, dividerPaint)
+                }
+                if (sBottom < h) {
+                    canvas.drawLine(0f, sBottom, w, sBottom, dividerPaint)
+                }
+            }
         }
     }
 
@@ -117,7 +202,8 @@ internal class EdgeTriggerStripView(
             rawX = event.rawX,
             rawY = event.rawY,
             eventTimeMs = event.eventTime,
-            stripBounds = currentStripBounds,
+            stripBounds = currentSwitchrBounds,
+            delegatedBackZones = currentDelegatedBackZones,
             screenHeightPx = currentScreenHeightPx,
             triggerThresholdPx = swipeThresholdPx,
         )
@@ -136,9 +222,21 @@ internal class EdgeTriggerStripView(
     private fun applyGestureExclusionRects(widthOverride: Int, heightOverride: Int) {
         val targetWidth = if (widthOverride > 0) widthOverride else width
         val targetHeight = if (heightOverride > 0) heightOverride else height
-        if (visibility == VISIBLE && currentRequestGestureExclusion && targetWidth > 0 && targetHeight > 0) {
-            exclusionRect.set(0, 0, targetWidth, targetHeight)
-            systemGestureExclusionRects = exclusionRectList
+        if (visibility == VISIBLE &&
+            currentRequestGestureExclusion &&
+            targetWidth > 0 &&
+            targetHeight > 0 &&
+            !currentSwitchrBounds.isEmpty &&
+            !currentWindowBounds.isEmpty
+        ) {
+            val exclTop = (currentSwitchrBounds.top - currentWindowBounds.top).coerceIn(0, targetHeight)
+            val exclBottom = (currentSwitchrBounds.bottom - currentWindowBounds.top).coerceIn(exclTop, targetHeight)
+            if (exclBottom > exclTop) {
+                exclusionRect.set(0, exclTop, targetWidth, exclBottom)
+                systemGestureExclusionRects = exclusionRectList
+            } else {
+                systemGestureExclusionRects = emptyList()
+            }
         } else {
             systemGestureExclusionRects = emptyList()
         }
@@ -163,6 +261,8 @@ internal class EdgeTriggerStripView(
         fillPaint.color = fillColor
         strokePaint.color = strokeColor
         strokePaint.strokeWidth = strokeWidthPx
+        backStrokePaint.strokeWidth = strokeWidthPx
+        dividerPaint.strokeWidth = strokeWidthPx * 1.5f
     }
 
     private companion object {
@@ -274,23 +374,26 @@ internal class WindowManagerEdgeTriggerController(
         density: Float,
         config: EdgeTriggerConfig,
     ): Boolean {
-        val desiredLayout = if (stripEval.isVisible) {
+        val hasWindow = stripEval.isVisible && !stripEval.windowBounds.isEmpty
+        val desiredLayout = if (hasWindow) {
             StripWindowLayout(
-                x = stripEval.bounds.left - screenBounds.left,
-                y = stripEval.bounds.top - screenBounds.top,
-                width = stripEval.bounds.width,
-                height = stripEval.bounds.height,
+                x = stripEval.windowBounds.left - screenBounds.left,
+                y = stripEval.windowBounds.top - screenBounds.top,
+                width = stripEval.windowBounds.width,
+                height = stripEval.windowBounds.height,
             )
         } else {
             null
         }
         return synchronizer.sync(
-            isVisible = stripEval.isVisible,
+            isVisible = hasWindow,
             desiredLayout = desiredLayout,
             edgeLabel = stripEval.edge.name,
             applyStripState = { view ->
                 view.applyStripState(
-                    stripBounds = stripEval.bounds,
+                    switchrBounds = stripEval.bounds,
+                    windowBounds = stripEval.windowBounds,
+                    delegatedBackZones = stripEval.delegatedBackZones,
                     screenHeightPx = screenBounds.height,
                     role = stripEval.role,
                     diagnosticVisible = config.diagnosticOverlayVisible,

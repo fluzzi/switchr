@@ -21,22 +21,30 @@
     <string name="spike_fullscreen_yes">Fullscreen: Yes</string>
     <string name="spike_fullscreen_no">Fullscreen: No</string>
     <string name="spike_hybrid_coexistence_status">Back mode: %1$s</string>
+    <string name="spike_hybrid_coexistence_extended_status">Back mode: %1$s • Delegated Back: %2$s</string>
     <string name="spike_mode_standard_label">Standard (≤200 dp)</string>
     <string name="spike_mode_extended_label">Extended (&gt;200 dp)</string>
-    <string name="spike_strip_visible">%1$s [%2$s/%3$s]: Visible (%4$d,%5$d–%6$d,%7$d) • y=%8$.2f..%9$.2f (%10$d dp)%11$s</string>
+    <string name="spike_strip_visible">%1$s [%2$s/%3$s]: Visible (%4$d,%5$d–%6$d,%7$d) • y=%8$.2f..%9$.2f (%10$d dp)%11$s%12$s</string>
     <string name="spike_strip_ime_shifted"> [IME shift-up]</string>
+    <string name="spike_strip_back_zones_suffix"> + %1$d Back</string>
+    <string name="spike_strip_back_only_ime">%1$s: Back-only (IME: %2$s) (%3$d,%4$d–%5$d,%6$d)</string>
     <string name="spike_strip_suppressed">%1$s [%2$s/%3$s]: Suppressed (%4$s)</string>
-    <string name="spike_swipe_counters">Captured Swipes — Total: %1$d | Left: %2$d | Right: %3$d</string>
-    <string name="spike_last_swipe_detail">Last: #%1$d %2$s (%3$s) zone=%4$s yScreen=%5$.2f yStrip=%6$.2f %7$dms</string>
+    <string name="spike_swipe_counters">Switchr Swipes — Total: %1$d (L:%2$d R:%3$d) • Delegated Back: %4$d</string>
+    <string name="spike_last_swipe_detail">Last: #%1$d [%2$s] %3$s (%4$s) zone=%5$s yScreen=%6$.2f yZone=%7$.2f %8$dms</string>
     <string name="spike_last_swipe_none">Last swipe: None yet</string>
     <string name="spike_recent_swipes_header">Recent swipes (up to 10):</string>
-    <string name="spike_recent_swipe_row">#%1$d %2$s %3$s • y=%4$.2f • %5$dms</string>
+    <string name="spike_recent_swipe_row">#%1$d [%2$s] %3$s %4$s • y=%5$.2f • %6$dms</string>
     <string name="spike_reset_swipes">Reset Swipe Counter</string>
 
     <string name="spike_controls_title">Live Calibration Controls</string>
     <string name="spike_diagnostic_overlay_toggle">Diagnostic Visual Overlay (120 Hz Canvas)</string>
     <string name="spike_coexistence_section">Predictive Back Coexistence (AOSP 200 dp Cap)</string>
     <string name="spike_extended_adb_guide">Extended mode (&gt;200 dp) requires disabling the Back inset via ADB (or future Shizuku TKT-007):\n• Unlock: adb shell settings put secure back_gesture_inset_scale_left -1 &amp;&amp; adb shell settings put secure back_gesture_inset_scale_right -1\n• Restore: adb shell settings delete secure back_gesture_inset_scale_left &amp;&amp; adb shell settings delete secure back_gesture_inset_scale_right</string>
+    <string name="spike_extended_back_delegation_section">Extended Back Delegation (GLOBAL_ACTION_BACK)</string>
+    <string name="spike_back_delegation_off">OFF</string>
+    <string name="spike_back_delegation_left">LEFT</string>
+    <string name="spike_back_delegation_right">RIGHT</string>
+    <string name="spike_back_delegation_both">BOTH</string>
     <string name="spike_system_gesture_exclusion_toggle">Request System Gesture Exclusion Rects</string>
     <string name="spike_geometry_section">5B — Live Strip Geometry</string>
     <string name="spike_profile_portrait">Portrait Profile</string>

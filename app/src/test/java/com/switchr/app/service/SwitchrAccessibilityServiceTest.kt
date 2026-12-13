@@ -9,12 +9,16 @@ import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.model.SwitcherRenderState
 import com.switchr.app.render.SwitcherRenderer
 import com.switchr.app.trigger.BackCoexistenceMode
+import com.switchr.app.trigger.EdgeSwipeCapture
 import com.switchr.app.trigger.EdgeTriggerConfig
 import com.switchr.app.trigger.EdgeTriggerOverlayCoordinator
 import com.switchr.app.trigger.EdgeTriggerRuntimeHub
+import com.switchr.app.trigger.ExtendedBackDelegationMode
 import com.switchr.app.trigger.OverlayApplyOutcome
 import com.switchr.app.trigger.OverlayStripPlatformBridge
 import com.switchr.app.trigger.ScreenRect
+import com.switchr.app.trigger.SwipeTargetZone
+import com.switchr.app.trigger.VerticalHitZone
 import com.switchr.app.trigger.WindowEnvironmentSnapshot
 import java.lang.reflect.Modifier
 import java.util.IdentityHashMap
@@ -307,7 +311,12 @@ class SwitchrAccessibilityServiceTest {
     @Test
     fun overlappingSessionTeardownDoesNotClobberTriggerDiagnosticsOrLastExternalPackage() {
         val hub = EdgeTriggerRuntimeHub(ownPackageName = "com.switchr.app")
-        hub.updateConfig { it.copy(coexistenceMode = BackCoexistenceMode.EXTENDED_ABOVE_200DP) }
+        hub.updateConfig {
+            it.copy(
+                coexistenceMode = BackCoexistenceMode.EXTENDED_ABOVE_200DP,
+                extendedBackDelegationMode = ExtendedBackDelegationMode.RIGHT_ONLY,
+            )
+        }
 
         var bridge1DetachCalls = 0
         val bridge1 = object : OverlayStripPlatformBridge {
@@ -335,6 +344,8 @@ class SwitchrAccessibilityServiceTest {
             }
         }
 
+        var session1BackCalls = 0
+        var session2BackCalls = 0
         val screen = ScreenRect(0, 0, 1080, 2424)
         hub.onSessionConnected(sessionId = 1L)
         val coord1 = EdgeTriggerOverlayCoordinator(
@@ -342,6 +353,10 @@ class SwitchrAccessibilityServiceTest {
             ownPackageName = "com.switchr.app",
             runtimeHub = hub,
             bridge = bridge1,
+            onDelegatedBack = {
+                session1BackCalls++
+                true
+            },
         )
         coord1.evaluateAndApply(
             env = WindowEnvironmentSnapshot(
@@ -355,6 +370,9 @@ class SwitchrAccessibilityServiceTest {
             config = hub.configFlow.value,
         )
         assertEquals("org.telegram.messenger", hub.diagnosticsFlow.value.lastExternalForegroundPackage)
+        assertEquals(ExtendedBackDelegationMode.RIGHT_ONLY, hub.diagnosticsFlow.value.extendedBackDelegationMode)
+        assertTrue(hub.diagnosticsFlow.value.rightStrip.delegatedBackZones.isNotEmpty())
+        assertTrue(hub.diagnosticsFlow.value.leftStrip.delegatedBackZones.isEmpty())
 
         // Switching to Switchr's MainActivity keeps lastExternalForegroundPackage intact
         coord1.evaluateAndApply(
@@ -378,6 +396,10 @@ class SwitchrAccessibilityServiceTest {
             ownPackageName = "com.switchr.app",
             runtimeHub = hub,
             bridge = bridge2,
+            onDelegatedBack = {
+                session2BackCalls++
+                true
+            },
         )
         coord2.evaluateAndApply(
             env = WindowEnvironmentSnapshot(
@@ -390,6 +412,23 @@ class SwitchrAccessibilityServiceTest {
             ),
             config = hub.configFlow.value,
         )
+
+        // Stale swipe from session 1 must NOT trigger delegated Back or increment session 2 counters
+        coord1.onSwipeCaptured(
+            capture = EdgeSwipeCapture(
+                edge = EdgeSide.RIGHT,
+                targetZone = SwipeTargetZone.DELEGATED_BACK,
+                touchYRatioInScreen = 0.85f,
+                touchYRatioInStrip = 0.5f,
+                verticalZone = VerticalHitZone.CENTER,
+                inwardDeltaXPx = 50f,
+                durationMs = 40L,
+            ),
+            role = com.switchr.app.trigger.EdgeRole.SLIDE,
+        )
+        assertEquals(0, session1BackCalls)
+        assertEquals(0, session2BackCalls)
+        assertEquals(0, hub.diagnosticsFlow.value.delegatedBackSwipes)
 
         // Late teardown of session 1 detaches bridge1 without clobbering session 2 diagnostics
         assertFalse(hub.isCurrentActiveSession(1L))
@@ -404,6 +443,7 @@ class SwitchrAccessibilityServiceTest {
         assertEquals("com.android.chrome", hub.diagnosticsFlow.value.foregroundAppPackage)
         assertEquals("com.android.chrome", hub.diagnosticsFlow.value.lastExternalForegroundPackage)
         assertEquals(BackCoexistenceMode.EXTENDED_ABOVE_200DP, hub.diagnosticsFlow.value.coexistenceMode)
+        assertEquals(ExtendedBackDelegationMode.RIGHT_ONLY, hub.diagnosticsFlow.value.extendedBackDelegationMode)
 
         // Active session 2 teardown resets diagnostics and lastExternalForegroundPackage cleanly
         coord2.teardown()
@@ -411,5 +451,6 @@ class SwitchrAccessibilityServiceTest {
         assertEquals(1, bridge2DetachCalls)
         assertFalse(hub.diagnosticsFlow.value.isServiceConnected)
         assertNull(hub.diagnosticsFlow.value.lastExternalForegroundPackage)
+        assertEquals(0, hub.diagnosticsFlow.value.delegatedBackSwipes)
     }
 }
