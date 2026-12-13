@@ -3,8 +3,11 @@ package com.switchr.app.trigger
 import com.switchr.app.model.EdgeSide
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 class EdgeTriggerEngineTest {
@@ -650,5 +653,287 @@ class EdgeTriggerEngineTest {
 
         coordinator.teardown(clearPassthrough = true)
         assertEquals(3, loggedErrors.size)
+    }
+
+    private class FakeStripView {
+        var visible: Boolean = false
+        var exclusionClearedCount: Int = 0
+        var applyStateCallCount: Int = 0
+        var applyStateWhileVisibleCount: Int = 0
+    }
+
+    private class FakeWindowParams(
+        val layout: StripWindowLayout,
+    )
+
+    private class SynchronizerHarness(
+        val synchronizer: StripOverlaySynchronizer<FakeStripView, FakeWindowParams>,
+        val fakeView: FakeStripView,
+        val hub: EdgeTriggerRuntimeHub,
+        val coordinator: EdgeTriggerOverlayCoordinator,
+        val errors: MutableList<String>,
+        val getAddCalls: () -> Int,
+        val getUpdateCalls: () -> Int,
+        val getDetachCalls: () -> Int,
+        val setThrowOnUpdate: (Boolean) -> Unit,
+    )
+
+    private fun createSynchronizerHarness(): SynchronizerHarness {
+        val fakeView = FakeStripView()
+        var addCalls = 0
+        var updateCalls = 0
+        var detachCalls = 0
+        var throwOnUpdate = false
+        val errors = mutableListOf<String>()
+
+        val synchronizer = StripOverlaySynchronizer<FakeStripView, FakeWindowParams>(
+            createView = { fakeView },
+            createLayoutParams = { layout -> FakeWindowParams(layout) },
+            extractLayout = { lp -> lp.layout },
+            isViewVisible = { view -> view.visible },
+            setViewVisible = { view, isVisible -> view.visible = isVisible },
+            clearExclusionAndResetGesture = { view -> view.exclusionClearedCount++ },
+            addView = { _, _ -> addCalls++ },
+            updateViewLayout = { _, _ ->
+                updateCalls++
+                if (throwOnUpdate) {
+                    throw IllegalStateException("WindowManager updateViewLayout failed")
+                }
+            },
+            removeViewImmediate = { _ -> detachCalls++ },
+            onErrorLogger = { msg, _ -> errors += msg },
+        )
+
+        val hub = EdgeTriggerRuntimeHub()
+        hub.onSessionConnected(sessionId = 1L, passthroughApiSupported = true)
+
+        val bridge = object : OverlayStripPlatformBridge {
+            override fun applyOverlayState(
+                config: EdgeTriggerConfig,
+                env: WindowEnvironmentSnapshot,
+                evaluation: EdgeTriggerEvaluation,
+            ): OverlayApplyOutcome {
+                val strip = evaluation.leftStrip
+                val desiredLayout = if (strip.isVisible) {
+                    StripWindowLayout(
+                        x = strip.bounds.left - env.screenBounds.left,
+                        y = strip.bounds.top - env.screenBounds.top,
+                        width = strip.bounds.width,
+                        height = strip.bounds.height,
+                    )
+                } else {
+                    null
+                }
+                val failed = synchronizer.sync(
+                    isVisible = strip.isVisible,
+                    desiredLayout = desiredLayout,
+                    edgeLabel = strip.edge.name,
+                    applyStripState = { v ->
+                        v.applyStateCallCount++
+                        if (v.visible) {
+                            v.applyStateWhileVisibleCount++
+                        }
+                    },
+                )
+                return OverlayApplyOutcome(
+                    leftAttachmentFailed = failed,
+                    rightAttachmentFailed = false,
+                    passthroughApiSupported = true,
+                    passthroughApplied = false,
+                )
+            }
+
+            override fun clearPassthroughRegions() = Unit
+
+            override fun detachViews() {
+                synchronizer.detach(EdgeSide.LEFT.name)
+            }
+        }
+
+        val coordinator = EdgeTriggerOverlayCoordinator(
+            sessionId = 1L,
+            runtimeHub = hub,
+            bridge = bridge,
+            onErrorLogger = { msg, _ -> errors += msg },
+        )
+
+        return SynchronizerHarness(
+            synchronizer = synchronizer,
+            fakeView = fakeView,
+            hub = hub,
+            coordinator = coordinator,
+            errors = errors,
+            getAddCalls = { addCalls },
+            getUpdateCalls = { updateCalls },
+            getDetachCalls = { detachCalls },
+            setThrowOnUpdate = { value -> throwOnUpdate = value },
+        )
+    }
+
+    @Test
+    fun stripOverlaySynchronizerUpdateLayoutFailureRollsBackAndRecoversOnIdenticalBounds() {
+        val harness = createSynchronizerHarness()
+        val config = EdgeTriggerConfig(imeBehavior = ImeBehavior.TRIM_ABOVE_IME)
+
+        // 1. Initial attach succeeds with full 2/3 height (1616 px)
+        harness.coordinator.evaluateAndApply(env(), config)
+        val initialLp = harness.synchronizer.committedParams!!
+        assertEquals(1, harness.getAddCalls())
+        assertEquals(0, harness.getUpdateCalls())
+        assertEquals(StripWindowLayout(0, 0, 53, 1616), initialLp.layout)
+        assertTrue(harness.fakeView.visible)
+        assertEquals(1, harness.fakeView.applyStateCallCount)
+        assertFalse(harness.synchronizer.needsLayoutSync)
+        assertEquals(StripSuppressionReason.NONE, harness.hub.diagnosticsFlow.value.leftStrip.suppressionReason)
+
+        // 2. Geometry changes (IME trims to 1400 px) and updateViewLayout throws
+        harness.setThrowOnUpdate(true)
+        val imeEnv = env(isImeVisible = true, imeBounds = ScreenRect(0, 1400, 1080, 2424))
+        harness.coordinator.evaluateAndApply(imeEnv, config)
+
+        assertEquals(1, harness.getUpdateCalls())
+        assertEquals(1, harness.errors.size)
+        assertSame(initialLp, harness.synchronizer.committedParams)
+        assertEquals(StripWindowLayout(0, 0, 53, 1616), harness.synchronizer.committedParams?.layout)
+        assertFalse(harness.fakeView.visible)
+        assertEquals(1, harness.fakeView.exclusionClearedCount)
+        assertEquals(1, harness.fakeView.applyStateCallCount)
+        assertTrue(harness.synchronizer.needsLayoutSync)
+        assertEquals(
+            StripSuppressionReason.ATTACHMENT_FAILED,
+            harness.hub.diagnosticsFlow.value.leftStrip.suppressionReason,
+        )
+
+        // 3. Next tick with identical IME bounds succeeds and recovers via needsLayoutSync
+        harness.setThrowOnUpdate(false)
+        harness.coordinator.evaluateAndApply(imeEnv, config)
+
+        assertEquals(2, harness.getUpdateCalls())
+        val updatedLp = harness.synchronizer.committedParams!!
+        assertNotSame(initialLp, updatedLp)
+        assertEquals(StripWindowLayout(0, 0, 53, 1400), updatedLp.layout)
+        assertTrue(harness.fakeView.visible)
+        assertEquals(2, harness.fakeView.applyStateCallCount)
+        assertEquals(2, harness.fakeView.applyStateWhileVisibleCount)
+        assertFalse(harness.synchronizer.needsLayoutSync)
+        assertEquals(StripSuppressionReason.NONE, harness.hub.diagnosticsFlow.value.leftStrip.suppressionReason)
+
+        // 4. Detach cleans up attached state cleanly
+        harness.coordinator.teardown(clearPassthrough = true)
+        assertEquals(1, harness.getDetachCalls())
+        assertNull(harness.synchronizer.view)
+        assertNull(harness.synchronizer.committedParams)
+        assertFalse(harness.synchronizer.isAttached)
+        assertFalse(harness.synchronizer.needsLayoutSync)
+    }
+
+    @Test
+    fun stripOverlaySynchronizerGoneToVisibleTransientFailureRecoversOnIdenticalBounds() {
+        val harness = createSynchronizerHarness()
+        val config = EdgeTriggerConfig(imeBehavior = ImeBehavior.HIDE)
+
+        // 1. Initial attach succeeds
+        harness.coordinator.evaluateAndApply(env(), config)
+        val initialLp = harness.synchronizer.committedParams!!
+        assertTrue(harness.fakeView.visible)
+        assertEquals(1, harness.fakeView.applyStateCallCount)
+
+        // 2. IME opens under HIDE -> transitions to GONE and clears exclusion
+        harness.coordinator.evaluateAndApply(
+            env(isImeVisible = true, imeBounds = ScreenRect(0, 1400, 1080, 2424)),
+            config,
+        )
+        assertFalse(harness.fakeView.visible)
+        assertEquals(1, harness.fakeView.exclusionClearedCount)
+        assertSame(initialLp, harness.synchronizer.committedParams)
+
+        // 3. IME closes (identical bounds 0,0,53,1616), transient updateViewLayout failure during GONE -> VISIBLE
+        harness.setThrowOnUpdate(true)
+        harness.coordinator.evaluateAndApply(env(), config)
+
+        assertEquals(1, harness.getUpdateCalls())
+        assertFalse(harness.fakeView.visible)
+        assertEquals(2, harness.fakeView.exclusionClearedCount)
+        assertEquals(1, harness.fakeView.applyStateCallCount)
+        assertSame(initialLp, harness.synchronizer.committedParams)
+        assertTrue(harness.synchronizer.needsLayoutSync)
+        assertEquals(
+            StripSuppressionReason.ATTACHMENT_FAILED,
+            harness.hub.diagnosticsFlow.value.leftStrip.suppressionReason,
+        )
+
+        // 4. Next tick with identical bounds recovers VISIBLE, exclusion state, and NONE
+        harness.setThrowOnUpdate(false)
+        harness.coordinator.evaluateAndApply(env(), config)
+
+        assertEquals(2, harness.getUpdateCalls())
+        assertTrue(harness.fakeView.visible)
+        assertEquals(2, harness.fakeView.applyStateCallCount)
+        assertEquals(2, harness.fakeView.applyStateWhileVisibleCount)
+        assertFalse(harness.synchronizer.needsLayoutSync)
+        assertEquals(StripSuppressionReason.NONE, harness.hub.diagnosticsFlow.value.leftStrip.suppressionReason)
+    }
+
+    @Test
+    fun passthroughRegionTransactionRollbackAndIndependentClearCounterexamples() {
+        // Case A: apply rolls back gesture detection when touch exploration throws
+        var rollbackCalls = 0
+        try {
+            PassthroughRegionTransaction.apply(
+                applyGestureDetection = { },
+                applyTouchExploration = { throw IllegalStateException("touch failed") },
+                rollbackGestureDetection = { rollbackCalls++ },
+            )
+            fail("Expected IllegalStateException from apply")
+        } catch (e: IllegalStateException) {
+            assertEquals("touch failed", e.message)
+        }
+        assertEquals(1, rollbackCalls)
+
+        // Case B: rollback exception is added as suppressed and never masks primary exception
+        try {
+            PassthroughRegionTransaction.apply(
+                applyGestureDetection = { },
+                applyTouchExploration = { throw IllegalStateException("primary touch") },
+                rollbackGestureDetection = { throw IllegalArgumentException("rollback failed") },
+            )
+            fail("Expected primary IllegalStateException")
+        } catch (e: IllegalStateException) {
+            assertEquals("primary touch", e.message)
+            assertEquals(1, e.suppressed.size)
+            assertTrue(e.suppressed[0] is IllegalArgumentException)
+            assertEquals("rollback failed", e.suppressed[0].message)
+        }
+
+        // Case C: clear invokes touch exploration clear even when gesture detection clear throws
+        var touchClearCalls = 0
+        try {
+            PassthroughRegionTransaction.clear(
+                clearGestureDetection = { throw IllegalStateException("gesture clear failed") },
+                clearTouchExploration = { touchClearCalls++ },
+            )
+            fail("Expected IllegalStateException from clear")
+        } catch (e: IllegalStateException) {
+            assertEquals("gesture clear failed", e.message)
+        }
+        assertEquals(1, touchClearCalls)
+
+        // Case D: clear invokes both and suppresses secondary failure if both throw
+        var secondTouchClearCalls = 0
+        try {
+            PassthroughRegionTransaction.clear(
+                clearGestureDetection = { throw IllegalStateException("gesture clear failed") },
+                clearTouchExploration = {
+                    secondTouchClearCalls++
+                    throw IllegalArgumentException("touch clear failed")
+                },
+            )
+            fail("Expected first IllegalStateException from clear")
+        } catch (e: IllegalStateException) {
+            assertEquals("gesture clear failed", e.message)
+            assertEquals(1, secondTouchClearCalls)
+            assertEquals(1, e.suppressed.size)
+            assertTrue(e.suppressed[0] is IllegalArgumentException)
+        }
     }
 }

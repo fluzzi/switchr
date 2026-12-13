@@ -181,14 +181,28 @@ private object Api33PassthroughApplier {
         for (rect in rects) {
             region.op(rect.left, rect.top, rect.right, rect.bottom, Region.Op.UNION)
         }
-        service.setGestureDetectionPassthroughRegion(Display.DEFAULT_DISPLAY, region)
-        service.setTouchExplorationPassthroughRegion(Display.DEFAULT_DISPLAY, region)
+        PassthroughRegionTransaction.apply(
+            applyGestureDetection = {
+                service.setGestureDetectionPassthroughRegion(Display.DEFAULT_DISPLAY, region)
+            },
+            applyTouchExploration = {
+                service.setTouchExplorationPassthroughRegion(Display.DEFAULT_DISPLAY, region)
+            },
+            rollbackGestureDetection = {
+                service.setGestureDetectionPassthroughRegion(Display.DEFAULT_DISPLAY, Region())
+            },
+        )
     }
 
     fun clear(service: AccessibilityService) {
-        val empty = Region()
-        service.setGestureDetectionPassthroughRegion(Display.DEFAULT_DISPLAY, empty)
-        service.setTouchExplorationPassthroughRegion(Display.DEFAULT_DISPLAY, empty)
+        PassthroughRegionTransaction.clear(
+            clearGestureDetection = {
+                service.setGestureDetectionPassthroughRegion(Display.DEFAULT_DISPLAY, Region())
+            },
+            clearTouchExploration = {
+                service.setTouchExplorationPassthroughRegion(Display.DEFAULT_DISPLAY, Region())
+            },
+        )
     }
 }
 
@@ -201,17 +215,11 @@ internal class WindowManagerEdgeTriggerController(
     private val onErrorLogger: (String, Exception) -> Unit,
 ) : OverlayStripPlatformBridge {
 
-    private data class StripHolder(
-        var view: EdgeTriggerStripView? = null,
-        var params: WindowManager.LayoutParams? = null,
-        var isAttached: Boolean = false,
-    )
-
     private val windowManager: WindowManager? by lazy {
         service.getSystemService(WindowManager::class.java)
     }
-    private val leftHolder = StripHolder()
-    private val rightHolder = StripHolder()
+    private val leftSynchronizer = createSynchronizer(EdgeSide.LEFT)
+    private val rightSynchronizer = createSynchronizer(EdgeSide.RIGHT)
 
     override fun applyOverlayState(
         config: EdgeTriggerConfig,
@@ -225,17 +233,15 @@ internal class WindowManagerEdgeTriggerController(
             leftFailed = evaluation.leftStrip.isVisible
             rightFailed = evaluation.rightStrip.isVisible
         } else {
-            leftFailed = applySingleStrip(
-                wm = wm,
-                holder = leftHolder,
+            leftFailed = syncStrip(
+                synchronizer = leftSynchronizer,
                 stripEval = evaluation.leftStrip,
                 screenBounds = env.screenBounds,
                 density = env.density,
                 config = config,
             )
-            rightFailed = applySingleStrip(
-                wm = wm,
-                holder = rightHolder,
+            rightFailed = syncStrip(
+                synchronizer = rightSynchronizer,
                 stripEval = evaluation.rightStrip,
                 screenBounds = env.screenBounds,
                 density = env.density,
@@ -281,138 +287,102 @@ internal class WindowManagerEdgeTriggerController(
     }
 
     override fun detachViews() {
-        detachSingleHolder(leftHolder)
-        detachSingleHolder(rightHolder)
+        leftSynchronizer.detach(EdgeSide.LEFT.name)
+        rightSynchronizer.detach(EdgeSide.RIGHT.name)
     }
 
-    private fun applySingleStrip(
-        wm: WindowManager,
-        holder: StripHolder,
+    private fun createSynchronizer(
+        edge: EdgeSide,
+    ): StripOverlaySynchronizer<EdgeTriggerStripView, WindowManager.LayoutParams> =
+        StripOverlaySynchronizer(
+            createView = {
+                EdgeTriggerStripView(
+                    context = service,
+                    edge = edge,
+                    onSwipeCaptured = onSwipeCaptured,
+                )
+            },
+            createLayoutParams = ::createLayoutParams,
+            extractLayout = { lp ->
+                StripWindowLayout(
+                    x = lp.x,
+                    y = lp.y,
+                    width = lp.width,
+                    height = lp.height,
+                )
+            },
+            isViewVisible = { view -> view.visibility == View.VISIBLE },
+            setViewVisible = { view, visible ->
+                view.visibility = if (visible) View.VISIBLE else View.GONE
+            },
+            clearExclusionAndResetGesture = { view ->
+                view.systemGestureExclusionRects = emptyList()
+                view.resetGestureTracking()
+            },
+            addView = { view, lp ->
+                val wm = windowManager ?: throw IllegalStateException("WindowManager unavailable")
+                wm.addView(view, lp)
+            },
+            updateViewLayout = { view, lp ->
+                val wm = windowManager ?: throw IllegalStateException("WindowManager unavailable")
+                wm.updateViewLayout(view, lp)
+            },
+            removeViewImmediate = { view ->
+                windowManager?.removeViewImmediate(view)
+            },
+            onErrorLogger = onErrorLogger,
+        )
+
+    private fun syncStrip(
+        synchronizer: StripOverlaySynchronizer<EdgeTriggerStripView, WindowManager.LayoutParams>,
         stripEval: EdgeStripEvaluation,
         screenBounds: ScreenRect,
         density: Float,
         config: EdgeTriggerConfig,
     ): Boolean {
-        if (!stripEval.isVisible) {
-            val view = holder.view
-            if (holder.isAttached && view != null) {
-                view.systemGestureExclusionRects = emptyList()
-                view.resetGestureTracking()
-                if (view.visibility != View.GONE) {
-                    view.visibility = View.GONE
-                }
-            }
-            return false
-        }
-
-        val view = holder.view ?: EdgeTriggerStripView(
-            context = service,
-            edge = stripEval.edge,
-            onSwipeCaptured = onSwipeCaptured,
-        )
-        val desiredX = stripEval.bounds.left - screenBounds.left
-        val desiredY = stripEval.bounds.top - screenBounds.top
-        val desiredW = stripEval.bounds.width
-        val desiredH = stripEval.bounds.height
-
-        if (!holder.isAttached) {
-            val lp = createLayoutParams(stripEval.bounds, screenBounds)
-            view.visibility = View.VISIBLE
-            view.applyStripState(
-                stripBounds = stripEval.bounds,
-                screenHeightPx = screenBounds.height,
-                role = stripEval.role,
-                diagnosticVisible = config.diagnosticOverlayVisible,
-                requestGestureExclusion = config.requestSystemGestureExclusion,
-                density = density,
+        val desiredLayout = if (stripEval.isVisible) {
+            StripWindowLayout(
+                x = stripEval.bounds.left - screenBounds.left,
+                y = stripEval.bounds.top - screenBounds.top,
+                width = stripEval.bounds.width,
+                height = stripEval.bounds.height,
             )
-            return try {
-                wm.addView(view, lp)
-                holder.view = view
-                holder.params = lp
-                holder.isAttached = true
-                false
-            } catch (e: Exception) {
-                onErrorLogger("Failed to attach ${stripEval.edge} edge trigger view", e)
-                holder.view = null
-                holder.params = null
-                holder.isAttached = false
-                true
-            }
+        } else {
+            null
         }
-
-        val wasGone = view.visibility != View.VISIBLE
-        val lp = holder.params ?: createLayoutParams(stripEval.bounds, screenBounds)
-        val layoutChanged = lp.x != desiredX ||
-            lp.y != desiredY ||
-            lp.width != desiredW ||
-            lp.height != desiredH
-        lp.x = desiredX
-        lp.y = desiredY
-        lp.width = desiredW
-        lp.height = desiredH
-
-        if (wasGone) {
-            view.visibility = View.VISIBLE
-        }
-        view.applyStripState(
-            stripBounds = stripEval.bounds,
-            screenHeightPx = screenBounds.height,
-            role = stripEval.role,
-            diagnosticVisible = config.diagnosticOverlayVisible,
-            requestGestureExclusion = config.requestSystemGestureExclusion,
-            density = density,
+        return synchronizer.sync(
+            isVisible = stripEval.isVisible,
+            desiredLayout = desiredLayout,
+            edgeLabel = stripEval.edge.name,
+            applyStripState = { view ->
+                view.applyStripState(
+                    stripBounds = stripEval.bounds,
+                    screenHeightPx = screenBounds.height,
+                    role = stripEval.role,
+                    diagnosticVisible = config.diagnosticOverlayVisible,
+                    requestGestureExclusion = config.requestSystemGestureExclusion,
+                    density = density,
+                )
+            },
         )
-
-        if (layoutChanged || wasGone) {
-            return try {
-                wm.updateViewLayout(view, lp)
-                holder.params = lp
-                false
-            } catch (e: Exception) {
-                onErrorLogger("Failed to update ${stripEval.edge} edge trigger layout", e)
-                true
-            }
-        }
-
-        return false
-    }
-
-    private fun detachSingleHolder(holder: StripHolder) {
-        val view = holder.view
-        val attached = holder.isAttached
-        holder.view = null
-        holder.params = null
-        holder.isAttached = false
-        if (attached && view != null) {
-            try {
-                view.systemGestureExclusionRects = emptyList()
-                view.resetGestureTracking()
-                windowManager?.removeViewImmediate(view)
-            } catch (e: Exception) {
-                onErrorLogger("Failed to detach edge trigger view", e)
-            }
-        }
     }
 
     @SuppressLint("RtlHardcoded")
-    private fun createLayoutParams(
-        bounds: ScreenRect,
-        screenBounds: ScreenRect,
-    ): WindowManager.LayoutParams = WindowManager.LayoutParams(
-        bounds.width,
-        bounds.height,
-        WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-        PixelFormat.TRANSLUCENT,
-    ).apply {
-        // Physical glass edges (LEFT/RIGHT) must stay independent of RTL mirroring.
-        gravity = Gravity.TOP or Gravity.LEFT
-        x = bounds.left - screenBounds.left
-        y = bounds.top - screenBounds.top
-        layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-        setFitInsetsTypes(0)
-    }
+    private fun createLayoutParams(layout: StripWindowLayout): WindowManager.LayoutParams =
+        WindowManager.LayoutParams(
+            layout.width,
+            layout.height,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            // Physical glass edges (LEFT/RIGHT) must stay independent of RTL mirroring.
+            gravity = Gravity.TOP or Gravity.LEFT
+            x = layout.x
+            y = layout.y
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            setFitInsetsTypes(0)
+        }
 }

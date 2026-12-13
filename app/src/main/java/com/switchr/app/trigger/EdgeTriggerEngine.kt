@@ -544,6 +544,179 @@ class EdgeSwipeGestureDetector(
     }
 }
 
+data class StripWindowLayout(
+    val x: Int,
+    val y: Int,
+    val width: Int,
+    val height: Int,
+)
+
+/**
+ * Pure JVM transactional synchronizer for a single edge strip's view and window layout params.
+ * Never mutates [committedParams] in-place and rolls back to GONE + cleared gesture exclusion if
+ * layout update fails, guaranteeing retry via [needsLayoutSync] even on identical bounds.
+ */
+internal class StripOverlaySynchronizer<V : Any, LP : Any>(
+    private val createView: () -> V,
+    private val createLayoutParams: (StripWindowLayout) -> LP,
+    private val extractLayout: (LP) -> StripWindowLayout,
+    private val isViewVisible: (V) -> Boolean,
+    private val setViewVisible: (V, Boolean) -> Unit,
+    private val clearExclusionAndResetGesture: (V) -> Unit,
+    private val addView: (V, LP) -> Unit,
+    private val updateViewLayout: (V, LP) -> Unit,
+    private val removeViewImmediate: (V) -> Unit,
+    private val onErrorLogger: (String, Exception) -> Unit = { _, _ -> },
+) {
+    var view: V? = null
+        private set
+
+    var committedParams: LP? = null
+        private set
+
+    var isAttached: Boolean = false
+        private set
+
+    var needsLayoutSync: Boolean = false
+        private set
+
+    fun sync(
+        isVisible: Boolean,
+        desiredLayout: StripWindowLayout?,
+        edgeLabel: String = "EDGE",
+        applyStripState: (V) -> Unit,
+    ): Boolean {
+        if (!isVisible || desiredLayout == null) {
+            val attachedView = view
+            if (isAttached && attachedView != null) {
+                clearExclusionAndResetGesture(attachedView)
+                if (isViewVisible(attachedView)) {
+                    setViewVisible(attachedView, false)
+                }
+            }
+            return false
+        }
+
+        if (!isAttached) {
+            val targetView = view ?: createView()
+            val candidateLp = createLayoutParams(desiredLayout)
+            setViewVisible(targetView, true)
+            applyStripState(targetView)
+            return try {
+                addView(targetView, candidateLp)
+                view = targetView
+                committedParams = candidateLp
+                isAttached = true
+                needsLayoutSync = false
+                false
+            } catch (e: Exception) {
+                onErrorLogger("Failed to attach $edgeLabel edge trigger view", e)
+                clearExclusionAndResetGesture(targetView)
+                setViewVisible(targetView, false)
+                view = null
+                committedParams = null
+                isAttached = false
+                needsLayoutSync = false
+                true
+            }
+        }
+
+        val currentView = view ?: return true
+        val wasGone = !isViewVisible(currentView)
+        val currentCommitted = committedParams
+        val layoutChanged = currentCommitted == null || extractLayout(currentCommitted) != desiredLayout
+
+        if (layoutChanged || wasGone || needsLayoutSync) {
+            val candidateLp = createLayoutParams(desiredLayout)
+            return try {
+                updateViewLayout(currentView, candidateLp)
+                committedParams = candidateLp
+                needsLayoutSync = false
+                if (!isViewVisible(currentView)) {
+                    setViewVisible(currentView, true)
+                }
+                applyStripState(currentView)
+                false
+            } catch (e: Exception) {
+                onErrorLogger("Failed to update $edgeLabel edge trigger layout", e)
+                needsLayoutSync = true
+                clearExclusionAndResetGesture(currentView)
+                if (isViewVisible(currentView)) {
+                    setViewVisible(currentView, false)
+                }
+                true
+            }
+        }
+
+        applyStripState(currentView)
+        return false
+    }
+
+    fun detach(edgeLabel: String = "EDGE") {
+        val attachedView = view
+        val wasAttached = isAttached
+        view = null
+        committedParams = null
+        isAttached = false
+        needsLayoutSync = false
+        if (wasAttached && attachedView != null) {
+            try {
+                clearExclusionAndResetGesture(attachedView)
+                removeViewImmediate(attachedView)
+            } catch (e: Exception) {
+                onErrorLogger("Failed to detach $edgeLabel edge trigger view", e)
+            }
+        }
+    }
+}
+
+/**
+ * Compensating transaction for API 33+ gesture-detection and touch-exploration passthrough regions.
+ */
+object PassthroughRegionTransaction {
+    fun apply(
+        applyGestureDetection: () -> Unit,
+        applyTouchExploration: () -> Unit,
+        rollbackGestureDetection: () -> Unit,
+    ) {
+        applyGestureDetection()
+        try {
+            applyTouchExploration()
+        } catch (primary: Throwable) {
+            try {
+                rollbackGestureDetection()
+            } catch (rollbackError: Throwable) {
+                primary.addSuppressed(rollbackError)
+            }
+            throw primary
+        }
+    }
+
+    fun clear(
+        clearGestureDetection: () -> Unit,
+        clearTouchExploration: () -> Unit,
+    ) {
+        var firstError: Throwable? = null
+        try {
+            clearGestureDetection()
+        } catch (e: Throwable) {
+            firstError = e
+        }
+        try {
+            clearTouchExploration()
+        } catch (e: Throwable) {
+            if (firstError == null) {
+                firstError = e
+            } else {
+                firstError.addSuppressed(e)
+            }
+        }
+        if (firstError != null) {
+            throw firstError
+        }
+    }
+}
+
 data class OverlayApplyOutcome(
     val leftAttachmentFailed: Boolean = false,
     val rightAttachmentFailed: Boolean = false,
