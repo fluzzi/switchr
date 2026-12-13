@@ -168,6 +168,10 @@ data class EdgeStripEvaluation(
     val pinnedSetSlot: PinnedSetSlot,
     val isVisible: Boolean,
     val bounds: ScreenRect,
+    val isShiftedByIme: Boolean = false,
+    val effectiveHeightDp: Int = 0,
+    val effectiveTopRatio: Float = 0f,
+    val effectiveBottomRatio: Float = 0f,
     val suppressionReason: StripSuppressionReason,
 )
 
@@ -176,13 +180,11 @@ data class EdgeTriggerEvaluation(
     val exclusionMode: EdgeExclusionMode,
     val leftStrip: EdgeStripEvaluation,
     val rightStrip: EdgeStripEvaluation,
-    val passthroughRects: List<ScreenRect>,
-    val shouldApplyPassthroughRegion: Boolean,
 )
 
 /**
- * Pure JVM geometry engine computing active edge strips (2/3 upper zone),
- * IME trimming, 5A/5B/1C suppressions, and exact Plan B passthrough partitions.
+ * Pure JVM geometry engine computing active edge strips under STANDARD_200DP_CAP vs
+ * EXTENDED_ABOVE_200DP, IME shift-up/trimming with Back corridor, and 5A/5B/1C suppressions.
  */
 object EdgeTriggerGeometryCalculator {
     const val MIN_ACTIVE_STRIP_HEIGHT_DP: Int = 48
@@ -190,6 +192,11 @@ object EdgeTriggerGeometryCalculator {
     fun dpToPx(dp: Int, density: Float): Int {
         if (dp <= 0 || !density.isFinite() || density <= 0f) return 0
         return (dp * density).roundToInt().coerceAtLeast(1)
+    }
+
+    fun dpToPxFloor(dp: Int, density: Float): Int {
+        if (dp <= 0 || !density.isFinite() || density <= 0f) return 0
+        return (dp * density).toInt()
     }
 
     fun evaluate(
@@ -208,8 +215,6 @@ object EdgeTriggerGeometryCalculator {
                 exclusionMode = exclusionMode,
                 leftStrip = hiddenStrip(EdgeSide.LEFT, leftBehavior, StripSuppressionReason.INVALID_SCREEN_BOUNDS),
                 rightStrip = hiddenStrip(EdgeSide.RIGHT, rightBehavior, StripSuppressionReason.INVALID_SCREEN_BOUNDS),
-                passthroughRects = emptyList(),
-                shouldApplyPassthroughRegion = false,
             )
         }
 
@@ -233,24 +238,11 @@ object EdgeTriggerGeometryCalculator {
             env = env,
         )
 
-        val shouldApplyPassthrough = config.coexistenceMode == BackCoexistenceMode.PLAN_B_PASSTHROUGH_CALIBRATED
-        val passthroughRects = if (shouldApplyPassthrough) {
-            computePassthroughRects(
-                screenBounds = screenBounds,
-                leftStripBounds = leftStrip.bounds.takeIf { leftStrip.isVisible },
-                rightStripBounds = rightStrip.bounds.takeIf { rightStrip.isVisible },
-            )
-        } else {
-            emptyList()
-        }
-
         return EdgeTriggerEvaluation(
             orientation = orientation,
             exclusionMode = exclusionMode,
             leftStrip = leftStrip,
             rightStrip = rightStrip,
-            passthroughRects = passthroughRects,
-            shouldApplyPassthroughRegion = shouldApplyPassthrough,
         )
     }
 
@@ -292,40 +284,60 @@ object EdgeTriggerGeometryCalculator {
 
         val maxHalfWidthPx = w / 2
         val widthPx = dpToPx(profile.thicknessDp, env.density).coerceIn(1, maxHalfWidthPx)
-        val topPx = (t + (h * profile.topOffsetFraction).toInt()).coerceIn(t, b)
-        val rawBottomPx = (t + ((profile.topOffsetFraction + profile.heightFraction) * h).toInt()).coerceIn(topPx, b)
+        val targetHeightPx = when (config.coexistenceMode) {
+            BackCoexistenceMode.STANDARD_200DP_CAP -> {
+                val cappedDp = profile.standardHeightDp.coerceIn(
+                    OrientationTriggerProfile.MIN_STANDARD_HEIGHT_DP,
+                    OrientationTriggerProfile.MAX_STANDARD_HEIGHT_DP,
+                )
+                dpToPxFloor(cappedDp, env.density).coerceAtMost(h)
+            }
 
-        val extraBufferPx = if (config.coexistenceMode == BackCoexistenceMode.PLAN_B_PASSTHROUGH_CALIBRATED &&
-            config.planBBottomExtraBufferDp > 0
-        ) {
-            dpToPx(config.planBBottomExtraBufferDp, env.density)
-        } else {
-            0
+            BackCoexistenceMode.EXTENDED_ABOVE_200DP ->
+                (profile.extendedHeightFraction * h).roundToInt().coerceIn(1, h)
         }
-        val effectiveBottomPx = (rawBottomPx - extraBufferPx).coerceAtLeast(topPx)
+        if (targetHeightPx <= 0) {
+            return hiddenStrip(edge, behavior, StripSuppressionReason.INVALID_SCREEN_BOUNDS)
+        }
 
-        val finalBottomPx = if (config.imeBehavior == ImeBehavior.TRIM_ABOVE_IME &&
+        val maxTopPx = (b - targetHeightPx).coerceAtLeast(t)
+        val desiredTopPx = (t + (h * profile.topOffsetFraction).toInt()).coerceIn(t, maxTopPx)
+        val desiredBottomPx = (desiredTopPx + targetHeightPx).coerceAtMost(b)
+
+        var finalTopPx = desiredTopPx
+        var finalBottomPx = desiredBottomPx
+        var isShiftedByIme = false
+
+        if (config.imeBehavior == ImeBehavior.TRIM_ABOVE_IME &&
             env.isImeVisible &&
             env.imeBounds != null
         ) {
-            val trimmed = minOf(effectiveBottomPx, env.imeBounds.top).coerceIn(topPx, b)
-            val minActiveHeightPx = dpToPx(MIN_ACTIVE_STRIP_HEIGHT_DP, env.density)
-            if (trimmed - topPx < minActiveHeightPx) {
-                return hiddenStrip(edge, behavior, StripSuppressionReason.IME_TRIMMED_BELOW_MIN_HEIGHT)
+            val imeGapPx = if (config.imeBackGapDp > 0) dpToPx(config.imeBackGapDp, env.density) else 0
+            val availableBottomPx = (env.imeBounds.top - imeGapPx).coerceIn(t, b)
+            if (desiredBottomPx > availableBottomPx) {
+                val desiredHeight = desiredBottomPx - desiredTopPx
+                finalBottomPx = availableBottomPx
+                finalTopPx = (finalBottomPx - desiredHeight).coerceAtLeast(t)
+                val minActiveHeightPx = dpToPx(MIN_ACTIVE_STRIP_HEIGHT_DP, env.density)
+                if (finalBottomPx - finalTopPx < minActiveHeightPx) {
+                    return hiddenStrip(edge, behavior, StripSuppressionReason.IME_TRIMMED_BELOW_MIN_HEIGHT)
+                }
+                isShiftedByIme = true
             }
-            trimmed
-        } else {
-            if (effectiveBottomPx - topPx <= 0) {
-                return hiddenStrip(edge, behavior, StripSuppressionReason.INVALID_SCREEN_BOUNDS)
-            }
-            effectiveBottomPx
+        }
+
+        if (finalBottomPx - finalTopPx <= 0) {
+            return hiddenStrip(edge, behavior, StripSuppressionReason.INVALID_SCREEN_BOUNDS)
         }
 
         val stripBounds = if (edge == EdgeSide.LEFT) {
-            ScreenRect(l, topPx, l + widthPx, finalBottomPx)
+            ScreenRect(l, finalTopPx, l + widthPx, finalBottomPx)
         } else {
-            ScreenRect(r - widthPx, topPx, r, finalBottomPx)
+            ScreenRect(r - widthPx, finalTopPx, r, finalBottomPx)
         }
+        val effectiveHeightDp = ((finalBottomPx - finalTopPx) / env.density).roundToInt().coerceAtLeast(1)
+        val effectiveTopRatio = ((finalTopPx - t) / h.toFloat()).coerceIn(0f, 1f)
+        val effectiveBottomRatio = ((finalBottomPx - t) / h.toFloat()).coerceIn(0f, 1f)
 
         return EdgeStripEvaluation(
             edge = edge,
@@ -333,6 +345,10 @@ object EdgeTriggerGeometryCalculator {
             pinnedSetSlot = behavior.resolvedPinnedSlot(edge),
             isVisible = true,
             bounds = stripBounds,
+            isShiftedByIme = isShiftedByIme,
+            effectiveHeightDp = effectiveHeightDp,
+            effectiveTopRatio = effectiveTopRatio,
+            effectiveBottomRatio = effectiveBottomRatio,
             suppressionReason = StripSuppressionReason.NONE,
         )
     }
@@ -349,67 +365,6 @@ object EdgeTriggerGeometryCalculator {
         bounds = ScreenRect.EMPTY,
         suppressionReason = reason,
     )
-
-    /**
-     * Exact 3-column disjoint partition of [screenBounds] minus visible strips.
-     * Guarantees area conservation: area(left) + area(right) + sum(passthroughRects) == screenBounds.area.
-     */
-    fun computePassthroughRects(
-        screenBounds: ScreenRect,
-        leftStripBounds: ScreenRect?,
-        rightStripBounds: ScreenRect?,
-    ): List<ScreenRect> {
-        if (screenBounds.width < 2 || screenBounds.height < 1) return emptyList()
-
-        val l = screenBounds.left
-        val t = screenBounds.top
-        val r = screenBounds.right
-        val b = screenBounds.bottom
-
-        val visibleLeft = leftStripBounds?.takeUnless { it.isEmpty }?.intersect(screenBounds)
-        val visibleRight = rightStripBounds?.takeUnless { it.isEmpty }?.intersect(screenBounds)
-
-        val rects = ArrayList<ScreenRect>(5)
-
-        val leftColumnEnd = visibleLeft?.right ?: l
-        if (visibleLeft != null) {
-            if (visibleLeft.left > l) {
-                rects += ScreenRect(l, t, visibleLeft.left, b)
-            }
-            if (leftColumnEnd > visibleLeft.left) {
-                if (visibleLeft.top > t) {
-                    rects += ScreenRect(visibleLeft.left, t, leftColumnEnd, visibleLeft.top)
-                }
-                if (visibleLeft.bottom < b) {
-                    rects += ScreenRect(visibleLeft.left, visibleLeft.bottom, leftColumnEnd, b)
-                }
-            }
-        }
-
-        val centerStart = leftColumnEnd
-        val centerEnd = maxOf(centerStart, visibleRight?.left ?: r)
-        if (centerEnd > centerStart) {
-            rects += ScreenRect(centerStart, t, centerEnd, b)
-        }
-
-        if (visibleRight != null) {
-            val rightStart = maxOf(centerEnd, visibleRight.left)
-            val rightColEnd = visibleRight.right
-            if (rightColEnd > rightStart) {
-                if (visibleRight.top > t) {
-                    rects += ScreenRect(rightStart, t, rightColEnd, visibleRight.top)
-                }
-                if (visibleRight.bottom < b) {
-                    rects += ScreenRect(rightStart, visibleRight.bottom, rightColEnd, b)
-                }
-            }
-            if (r > rightColEnd) {
-                rects += ScreenRect(rightColEnd, t, r, b)
-            }
-        }
-
-        return rects
-    }
 }
 
 enum class TouchAction {
@@ -670,62 +625,13 @@ internal class StripOverlaySynchronizer<V : Any, LP : Any>(
     }
 }
 
-/**
- * Compensating transaction for API 33+ gesture-detection and touch-exploration passthrough regions.
- */
-object PassthroughRegionTransaction {
-    fun apply(
-        applyGestureDetection: () -> Unit,
-        applyTouchExploration: () -> Unit,
-        rollbackGestureDetection: () -> Unit,
-    ) {
-        applyGestureDetection()
-        try {
-            applyTouchExploration()
-        } catch (primary: Throwable) {
-            try {
-                rollbackGestureDetection()
-            } catch (rollbackError: Throwable) {
-                primary.addSuppressed(rollbackError)
-            }
-            throw primary
-        }
-    }
-
-    fun clear(
-        clearGestureDetection: () -> Unit,
-        clearTouchExploration: () -> Unit,
-    ) {
-        var firstError: Throwable? = null
-        try {
-            clearGestureDetection()
-        } catch (e: Throwable) {
-            firstError = e
-        }
-        try {
-            clearTouchExploration()
-        } catch (e: Throwable) {
-            if (firstError == null) {
-                firstError = e
-            } else {
-                firstError.addSuppressed(e)
-            }
-        }
-        if (firstError != null) {
-            throw firstError
-        }
-    }
-}
-
 data class OverlayApplyOutcome(
     val leftAttachmentFailed: Boolean = false,
     val rightAttachmentFailed: Boolean = false,
-    val passthroughApiSupported: Boolean = false,
-    val passthroughApplied: Boolean = false,
 )
 
 /**
- * Pure JVM seam separating WindowManager / API 33 passthrough side-effects from geometry and telemetry logic.
+ * Pure JVM seam separating WindowManager side-effects from geometry and telemetry logic.
  */
 interface OverlayStripPlatformBridge {
     fun applyOverlayState(
@@ -733,8 +639,6 @@ interface OverlayStripPlatformBridge {
         env: WindowEnvironmentSnapshot,
         evaluation: EdgeTriggerEvaluation,
     ): OverlayApplyOutcome
-
-    fun clearPassthroughRegions()
 
     fun detachViews()
 }
@@ -757,16 +661,13 @@ internal class EdgeTriggerRuntimeHub(
         return current.isServiceConnected && current.sessionId == sessionId
     }
 
-    fun onSessionConnected(
-        sessionId: Long,
-        passthroughApiSupported: Boolean,
-    ) {
+    fun onSessionConnected(sessionId: Long) {
         require(sessionId > 0L) { "sessionId ($sessionId) must be > 0" }
         diagnosticsFlow.update {
             EdgeTriggerDiagnosticsState(
                 isServiceConnected = true,
                 sessionId = sessionId,
-                isPassthroughApiSupported = passthroughApiSupported,
+                imeBackGapDp = configFlow.value.imeBackGapDp,
                 coexistenceMode = configFlow.value.coexistenceMode,
             )
         }
@@ -825,11 +726,9 @@ internal class EdgeTriggerRuntimeHub(
                 activeExclusionMode = evaluation.exclusionMode,
                 isImeVisible = env.isImeVisible,
                 imeBounds = env.imeBounds,
+                imeBackGapDp = config.imeBackGapDp,
                 isFullscreen = env.isFullscreen,
                 coexistenceMode = config.coexistenceMode,
-                isPassthroughApiSupported = outcome.passthroughApiSupported,
-                isPassthroughRegionActive = outcome.passthroughApplied,
-                passthroughRects = if (outcome.passthroughApplied) evaluation.passthroughRects else emptyList(),
                 leftStrip = evaluation.leftStrip.toRuntimeState(outcome.leftAttachmentFailed),
                 rightStrip = evaluation.rightStrip.toRuntimeState(outcome.rightAttachmentFailed),
             )
@@ -895,6 +794,10 @@ internal class EdgeTriggerRuntimeHub(
                 pinnedSetSlot = pinnedSetSlot,
                 isVisible = false,
                 bounds = ScreenRect.EMPTY,
+                isShiftedByIme = false,
+                effectiveHeightDp = 0,
+                effectiveTopRatio = 0f,
+                effectiveBottomRatio = 0f,
                 suppressionReason = StripSuppressionReason.ATTACHMENT_FAILED,
             )
         } else {
@@ -904,6 +807,10 @@ internal class EdgeTriggerRuntimeHub(
                 pinnedSetSlot = pinnedSetSlot,
                 isVisible = isVisible,
                 bounds = bounds,
+                isShiftedByIme = isShiftedByIme,
+                effectiveHeightDp = effectiveHeightDp,
+                effectiveTopRatio = effectiveTopRatio,
+                effectiveBottomRatio = effectiveBottomRatio,
                 suppressionReason = suppressionReason,
             )
         }
@@ -942,8 +849,6 @@ internal class EdgeTriggerOverlayCoordinator(
             OverlayApplyOutcome(
                 leftAttachmentFailed = evaluation.leftStrip.isVisible,
                 rightAttachmentFailed = evaluation.rightStrip.isVisible,
-                passthroughApiSupported = false,
-                passthroughApplied = false,
             )
         }
 
@@ -969,15 +874,8 @@ internal class EdgeTriggerOverlayCoordinator(
         )
     }
 
-    fun teardown(clearPassthrough: Boolean) {
+    fun teardown() {
         isTornDown = true
-        if (clearPassthrough) {
-            try {
-                bridge.clearPassthroughRegions()
-            } catch (e: Exception) {
-                onErrorLogger("Failed to clear passthrough regions during teardown", e)
-            }
-        }
         try {
             bridge.detachViews()
         } catch (e: Exception) {

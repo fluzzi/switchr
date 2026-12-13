@@ -4,7 +4,6 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Rect
-import android.os.Build
 import android.util.Log
 import android.view.WindowInsets
 import android.view.WindowManager
@@ -156,11 +155,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
         sessionObservedImePackages.clear()
         refreshKnownNonAppPackages()
 
-        val passthroughSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-        runtimeHub.onSessionConnected(
-            sessionId = sessionId,
-            passthroughApiSupported = passthroughSupported,
-        )
+        runtimeHub.onSessionConnected(sessionId = sessionId)
 
         val localCoordinator = EdgeTriggerOverlayCoordinator(
             sessionId = sessionId,
@@ -357,10 +352,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
 
         try {
             scopeToCancel?.cancel()
-            if (coordinatorToTeardown != null) {
-                val shouldClearPassthrough = runtimeHub.isCurrentActiveSession(closingId)
-                coordinatorToTeardown.teardown(clearPassthrough = shouldClearPassthrough)
-            }
+            coordinatorToTeardown?.teardown()
         } finally {
             runtimeHub.onSessionDisconnected(closingId)
         }

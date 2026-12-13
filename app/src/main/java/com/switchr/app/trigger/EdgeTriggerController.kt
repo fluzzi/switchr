@@ -7,15 +7,11 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.Rect
-import android.graphics.Region
-import android.os.Build
-import android.view.Display
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
-import androidx.annotation.RequiresApi
 import com.switchr.app.model.EdgeSide
 
 /**
@@ -174,40 +170,9 @@ internal class EdgeTriggerStripView(
     }
 }
 
-@RequiresApi(Build.VERSION_CODES.TIRAMISU)
-private object Api33PassthroughApplier {
-    fun apply(service: AccessibilityService, rects: List<ScreenRect>) {
-        val region = Region()
-        for (rect in rects) {
-            region.op(rect.left, rect.top, rect.right, rect.bottom, Region.Op.UNION)
-        }
-        PassthroughRegionTransaction.apply(
-            applyGestureDetection = {
-                service.setGestureDetectionPassthroughRegion(Display.DEFAULT_DISPLAY, region)
-            },
-            applyTouchExploration = {
-                service.setTouchExplorationPassthroughRegion(Display.DEFAULT_DISPLAY, region)
-            },
-            rollbackGestureDetection = {
-                service.setGestureDetectionPassthroughRegion(Display.DEFAULT_DISPLAY, Region())
-            },
-        )
-    }
-
-    fun clear(service: AccessibilityService) {
-        PassthroughRegionTransaction.clear(
-            clearGestureDetection = {
-                service.setGestureDetectionPassthroughRegion(Display.DEFAULT_DISPLAY, Region())
-            },
-            clearTouchExploration = {
-                service.setTouchExplorationPassthroughRegion(Display.DEFAULT_DISPLAY, Region())
-            },
-        )
-    }
-}
-
 /**
- * Android WindowManager + API 33+ passthrough implementation of [OverlayStripPlatformBridge].
+ * Android WindowManager implementation of [OverlayStripPlatformBridge] delegating transactional
+ * view/layout synchronization to [StripOverlaySynchronizer].
  */
 internal class WindowManagerEdgeTriggerController(
     private val service: AccessibilityService,
@@ -249,41 +214,10 @@ internal class WindowManagerEdgeTriggerController(
             )
         }
 
-        val passthroughSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-        var passthroughApplied = false
-        if (passthroughSupported) {
-            if (evaluation.shouldApplyPassthroughRegion) {
-                try {
-                    Api33PassthroughApplier.apply(service, evaluation.passthroughRects)
-                    passthroughApplied = true
-                } catch (e: Exception) {
-                    onErrorLogger("Failed to apply Plan B passthrough regions", e)
-                }
-            } else {
-                try {
-                    Api33PassthroughApplier.clear(service)
-                } catch (e: Exception) {
-                    onErrorLogger("Failed to clear passthrough regions", e)
-                }
-            }
-        }
-
         return OverlayApplyOutcome(
             leftAttachmentFailed = leftFailed,
             rightAttachmentFailed = rightFailed,
-            passthroughApiSupported = passthroughSupported,
-            passthroughApplied = passthroughApplied,
         )
-    }
-
-    override fun clearPassthroughRegions() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            try {
-                Api33PassthroughApplier.clear(service)
-            } catch (e: Exception) {
-                onErrorLogger("Failed to clear passthrough regions", e)
-            }
-        }
     }
 
     override fun detachViews() {

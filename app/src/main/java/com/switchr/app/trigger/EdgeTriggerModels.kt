@@ -124,31 +124,42 @@ enum class ImeBehavior {
 }
 
 /**
- * Coexistence strategy between upper 2/3 Switchr edge strips and bottom 1/3 Predictive Back.
+ * Hybrid coexistence strategy between Switchr edge strips and AOSP SystemUI EdgeBackGestureHandler.
  */
 enum class BackCoexistenceMode {
-    PLAN_A_OVERLAY_EXCLUSION,
-    PLAN_B_PASSTHROUGH_CALIBRATED,
+    /**
+     * Unprivileged Android 12–17 mode: keeps each strip <= 200 dp tall (truncated via floor)
+     * so View.setSystemGestureExclusionRects prevents EdgeBackGestureHandler pilfering 10/10 times.
+     */
+    STANDARD_200DP_CAP,
+
+    /**
+     * Power-user opt-in mode allowing strip heights > 200 dp (e.g. 2/3 screen height)
+     * when paired with ADB back_gesture_inset_scale override or future Shizuku integration (TKT-007).
+     */
+    EXTENDED_ABOVE_200DP,
 }
 
 /**
- * 5B: Orientation-specific edge strip geometry profile.
+ * 5B: Orientation-specific edge strip geometry profile with independent parameter validation
+ * so live UI sliders and mode switches never throw on clamping combinations.
  */
 data class OrientationTriggerProfile(
     val enabled: Boolean = true,
     val topOffsetFraction: Float = 0f,
-    val heightFraction: Float = TWO_THIRDS_FRACTION,
+    val standardHeightDp: Int = DEFAULT_STANDARD_HEIGHT_DP,
+    val extendedHeightFraction: Float = TWO_THIRDS_FRACTION,
     val thicknessDp: Int = DEFAULT_THICKNESS_DP,
 ) {
     init {
         require(topOffsetFraction.isFinite() && topOffsetFraction in 0f..MAX_TOP_OFFSET_FRACTION) {
             "topOffsetFraction ($topOffsetFraction) must be finite and in 0f..$MAX_TOP_OFFSET_FRACTION"
         }
-        require(heightFraction.isFinite() && heightFraction in MIN_HEIGHT_FRACTION..1f) {
-            "heightFraction ($heightFraction) must be finite and in $MIN_HEIGHT_FRACTION..1f"
+        require(standardHeightDp in MIN_STANDARD_HEIGHT_DP..MAX_STANDARD_HEIGHT_DP) {
+            "standardHeightDp ($standardHeightDp) must be in $MIN_STANDARD_HEIGHT_DP..$MAX_STANDARD_HEIGHT_DP"
         }
-        require(topOffsetFraction + heightFraction <= 1.0001f) {
-            "topOffsetFraction ($topOffsetFraction) + heightFraction ($heightFraction) must not exceed 1.0"
+        require(extendedHeightFraction.isFinite() && extendedHeightFraction in MIN_EXTENDED_HEIGHT_FRACTION..1f) {
+            "extendedHeightFraction ($extendedHeightFraction) must be finite and in $MIN_EXTENDED_HEIGHT_FRACTION..1f"
         }
         require(thicknessDp in MIN_THICKNESS_DP..MAX_THICKNESS_DP) {
             "thicknessDp ($thicknessDp) must be in $MIN_THICKNESS_DP..$MAX_THICKNESS_DP"
@@ -157,8 +168,13 @@ data class OrientationTriggerProfile(
 
     companion object {
         const val TWO_THIRDS_FRACTION: Float = 2f / 3f
-        const val MIN_HEIGHT_FRACTION: Float = 0.10f
+        const val MIN_EXTENDED_HEIGHT_FRACTION: Float = 0.10f
         const val MAX_TOP_OFFSET_FRACTION: Float = 0.90f
+        const val DEFAULT_PORTRAIT_TOP_OFFSET_FRACTION: Float = 0.22f
+        const val DEFAULT_LANDSCAPE_TOP_OFFSET_FRACTION: Float = 0.0f
+        const val MIN_STANDARD_HEIGHT_DP: Int = 48
+        const val MAX_STANDARD_HEIGHT_DP: Int = 200
+        const val DEFAULT_STANDARD_HEIGHT_DP: Int = 200
         const val DEFAULT_THICKNESS_DP: Int = 20
         const val MIN_THICKNESS_DP: Int = 8
         const val MAX_THICKNESS_DP: Int = 64
@@ -175,17 +191,17 @@ class EdgeTriggerConfig private constructor(
     val portraitProfile: OrientationTriggerProfile,
     val landscapeProfile: OrientationTriggerProfile,
     val imeBehavior: ImeBehavior,
+    val imeBackGapDp: Int,
     val autoHideInFullscreen: Boolean,
     val autoPauseInLandscape: Boolean,
     val coexistenceMode: BackCoexistenceMode,
     val requestSystemGestureExclusion: Boolean,
-    val planBBottomExtraBufferDp: Int,
     val diagnosticOverlayVisible: Boolean,
     val appExclusions: Map<String, EdgeExclusionMode>,
 ) {
     init {
-        require(planBBottomExtraBufferDp in 0..MAX_PLAN_B_BUFFER_DP) {
-            "planBBottomExtraBufferDp ($planBBottomExtraBufferDp) must be in 0..$MAX_PLAN_B_BUFFER_DP"
+        require(imeBackGapDp in 0..MAX_IME_BACK_GAP_DP) {
+            "imeBackGapDp ($imeBackGapDp) must be in 0..$MAX_IME_BACK_GAP_DP"
         }
     }
 
@@ -204,11 +220,11 @@ class EdgeTriggerConfig private constructor(
         portraitProfile: OrientationTriggerProfile = this.portraitProfile,
         landscapeProfile: OrientationTriggerProfile = this.landscapeProfile,
         imeBehavior: ImeBehavior = this.imeBehavior,
+        imeBackGapDp: Int = this.imeBackGapDp,
         autoHideInFullscreen: Boolean = this.autoHideInFullscreen,
         autoPauseInLandscape: Boolean = this.autoPauseInLandscape,
         coexistenceMode: BackCoexistenceMode = this.coexistenceMode,
         requestSystemGestureExclusion: Boolean = this.requestSystemGestureExclusion,
-        planBBottomExtraBufferDp: Int = this.planBBottomExtraBufferDp,
         diagnosticOverlayVisible: Boolean = this.diagnosticOverlayVisible,
         appExclusions: Map<String, EdgeExclusionMode> = this.appExclusions,
     ): EdgeTriggerConfig = invoke(
@@ -217,11 +233,11 @@ class EdgeTriggerConfig private constructor(
         portraitProfile = portraitProfile,
         landscapeProfile = landscapeProfile,
         imeBehavior = imeBehavior,
+        imeBackGapDp = imeBackGapDp,
         autoHideInFullscreen = autoHideInFullscreen,
         autoPauseInLandscape = autoPauseInLandscape,
         coexistenceMode = coexistenceMode,
         requestSystemGestureExclusion = requestSystemGestureExclusion,
-        planBBottomExtraBufferDp = planBBottomExtraBufferDp,
         diagnosticOverlayVisible = diagnosticOverlayVisible,
         appExclusions = appExclusions,
     )
@@ -234,11 +250,11 @@ class EdgeTriggerConfig private constructor(
             portraitProfile == other.portraitProfile &&
             landscapeProfile == other.landscapeProfile &&
             imeBehavior == other.imeBehavior &&
+            imeBackGapDp == other.imeBackGapDp &&
             autoHideInFullscreen == other.autoHideInFullscreen &&
             autoPauseInLandscape == other.autoPauseInLandscape &&
             coexistenceMode == other.coexistenceMode &&
             requestSystemGestureExclusion == other.requestSystemGestureExclusion &&
-            planBBottomExtraBufferDp == other.planBBottomExtraBufferDp &&
             diagnosticOverlayVisible == other.diagnosticOverlayVisible &&
             appExclusions == other.appExclusions
     }
@@ -249,11 +265,11 @@ class EdgeTriggerConfig private constructor(
         result = 31 * result + portraitProfile.hashCode()
         result = 31 * result + landscapeProfile.hashCode()
         result = 31 * result + imeBehavior.hashCode()
+        result = 31 * result + imeBackGapDp
         result = 31 * result + autoHideInFullscreen.hashCode()
         result = 31 * result + autoPauseInLandscape.hashCode()
         result = 31 * result + coexistenceMode.hashCode()
         result = 31 * result + requestSystemGestureExclusion.hashCode()
-        result = 31 * result + planBBottomExtraBufferDp
         result = 31 * result + diagnosticOverlayVisible.hashCode()
         result = 31 * result + appExclusions.hashCode()
         return result
@@ -262,26 +278,30 @@ class EdgeTriggerConfig private constructor(
     override fun toString(): String =
         "EdgeTriggerConfig(leftEdge=$leftEdge, rightEdge=$rightEdge, " +
             "portraitProfile=$portraitProfile, landscapeProfile=$landscapeProfile, " +
-            "imeBehavior=$imeBehavior, autoHideInFullscreen=$autoHideInFullscreen, " +
-            "autoPauseInLandscape=$autoPauseInLandscape, coexistenceMode=$coexistenceMode, " +
-            "requestSystemGestureExclusion=$requestSystemGestureExclusion, " +
-            "planBBottomExtraBufferDp=$planBBottomExtraBufferDp, " +
+            "imeBehavior=$imeBehavior, imeBackGapDp=$imeBackGapDp, " +
+            "autoHideInFullscreen=$autoHideInFullscreen, autoPauseInLandscape=$autoPauseInLandscape, " +
+            "coexistenceMode=$coexistenceMode, requestSystemGestureExclusion=$requestSystemGestureExclusion, " +
             "diagnosticOverlayVisible=$diagnosticOverlayVisible, appExclusions=$appExclusions)"
 
     companion object {
-        const val MAX_PLAN_B_BUFFER_DP: Int = 120
+        const val DEFAULT_IME_BACK_GAP_DP: Int = 100
+        const val MAX_IME_BACK_GAP_DP: Int = 200
 
         operator fun invoke(
             leftEdge: EdgeBehaviorConfig = EdgeBehaviorConfig(),
             rightEdge: EdgeBehaviorConfig = EdgeBehaviorConfig(),
-            portraitProfile: OrientationTriggerProfile = OrientationTriggerProfile(),
-            landscapeProfile: OrientationTriggerProfile = OrientationTriggerProfile(),
+            portraitProfile: OrientationTriggerProfile = OrientationTriggerProfile(
+                topOffsetFraction = OrientationTriggerProfile.DEFAULT_PORTRAIT_TOP_OFFSET_FRACTION,
+            ),
+            landscapeProfile: OrientationTriggerProfile = OrientationTriggerProfile(
+                topOffsetFraction = OrientationTriggerProfile.DEFAULT_LANDSCAPE_TOP_OFFSET_FRACTION,
+            ),
             imeBehavior: ImeBehavior = ImeBehavior.TRIM_ABOVE_IME,
+            imeBackGapDp: Int = DEFAULT_IME_BACK_GAP_DP,
             autoHideInFullscreen: Boolean = true,
             autoPauseInLandscape: Boolean = false,
-            coexistenceMode: BackCoexistenceMode = BackCoexistenceMode.PLAN_A_OVERLAY_EXCLUSION,
+            coexistenceMode: BackCoexistenceMode = BackCoexistenceMode.STANDARD_200DP_CAP,
             requestSystemGestureExclusion: Boolean = true,
-            planBBottomExtraBufferDp: Int = 0,
             diagnosticOverlayVisible: Boolean = false,
             appExclusions: Map<String, EdgeExclusionMode> = emptyMap(),
         ): EdgeTriggerConfig {
@@ -301,11 +321,11 @@ class EdgeTriggerConfig private constructor(
                 portraitProfile = portraitProfile,
                 landscapeProfile = landscapeProfile,
                 imeBehavior = imeBehavior,
+                imeBackGapDp = imeBackGapDp,
                 autoHideInFullscreen = autoHideInFullscreen,
                 autoPauseInLandscape = autoPauseInLandscape,
                 coexistenceMode = coexistenceMode,
                 requestSystemGestureExclusion = requestSystemGestureExclusion,
-                planBBottomExtraBufferDp = planBBottomExtraBufferDp,
                 diagnosticOverlayVisible = diagnosticOverlayVisible,
                 appExclusions = java.util.Map.copyOf(normalizedExclusions),
             )
@@ -364,12 +384,26 @@ data class EdgeStripRuntimeState(
     val pinnedSetSlot: PinnedSetSlot = PinnedSetSlot.SHARED,
     val isVisible: Boolean = false,
     val bounds: ScreenRect = ScreenRect.EMPTY,
+    val isShiftedByIme: Boolean = false,
+    val effectiveHeightDp: Int = 0,
+    val effectiveTopRatio: Float = 0f,
+    val effectiveBottomRatio: Float = 0f,
     val suppressionReason: StripSuppressionReason = StripSuppressionReason.SERVICE_DISCONNECTED,
-)
+) {
+    init {
+        require(effectiveHeightDp >= 0) { "effectiveHeightDp ($effectiveHeightDp) must be >= 0" }
+        require(effectiveTopRatio.isFinite() && effectiveTopRatio in 0f..1f) {
+            "effectiveTopRatio ($effectiveTopRatio) must be in 0f..1f"
+        }
+        require(effectiveBottomRatio.isFinite() && effectiveBottomRatio in 0f..1f) {
+            "effectiveBottomRatio ($effectiveBottomRatio) must be in 0f..1f"
+        }
+    }
+}
 
 /**
  * Immutable runtime diagnostics and swipe telemetry snapshot published to MainActivity.
- * Uses defensive unmodifiable copying on [passthroughRects] and [recentSwipes].
+ * Uses defensive unmodifiable copying on [recentSwipes].
  */
 class EdgeTriggerDiagnosticsState private constructor(
     val isServiceConnected: Boolean,
@@ -382,11 +416,9 @@ class EdgeTriggerDiagnosticsState private constructor(
     val activeExclusionMode: EdgeExclusionMode,
     val isImeVisible: Boolean,
     val imeBounds: ScreenRect?,
+    val imeBackGapDp: Int,
     val isFullscreen: Boolean,
     val coexistenceMode: BackCoexistenceMode,
-    val isPassthroughApiSupported: Boolean,
-    val isPassthroughRegionActive: Boolean,
-    val passthroughRects: List<ScreenRect>,
     val leftStrip: EdgeStripRuntimeState,
     val rightStrip: EdgeStripRuntimeState,
     val totalCapturedSwipes: Int,
@@ -398,6 +430,7 @@ class EdgeTriggerDiagnosticsState private constructor(
     init {
         require(sessionId >= 0L) { "sessionId ($sessionId) must be >= 0" }
         require(density.isFinite() && density > 0f) { "density ($density) must be finite and > 0f" }
+        require(imeBackGapDp >= 0) { "imeBackGapDp ($imeBackGapDp) must be >= 0" }
         require(totalCapturedSwipes >= 0) { "totalCapturedSwipes ($totalCapturedSwipes) must be >= 0" }
         require(leftCapturedSwipes >= 0) { "leftCapturedSwipes ($leftCapturedSwipes) must be >= 0" }
         require(rightCapturedSwipes >= 0) { "rightCapturedSwipes ($rightCapturedSwipes) must be >= 0" }
@@ -414,11 +447,9 @@ class EdgeTriggerDiagnosticsState private constructor(
         activeExclusionMode: EdgeExclusionMode = this.activeExclusionMode,
         isImeVisible: Boolean = this.isImeVisible,
         imeBounds: ScreenRect? = this.imeBounds,
+        imeBackGapDp: Int = this.imeBackGapDp,
         isFullscreen: Boolean = this.isFullscreen,
         coexistenceMode: BackCoexistenceMode = this.coexistenceMode,
-        isPassthroughApiSupported: Boolean = this.isPassthroughApiSupported,
-        isPassthroughRegionActive: Boolean = this.isPassthroughRegionActive,
-        passthroughRects: List<ScreenRect> = this.passthroughRects,
         leftStrip: EdgeStripRuntimeState = this.leftStrip,
         rightStrip: EdgeStripRuntimeState = this.rightStrip,
         totalCapturedSwipes: Int = this.totalCapturedSwipes,
@@ -437,11 +468,9 @@ class EdgeTriggerDiagnosticsState private constructor(
         activeExclusionMode = activeExclusionMode,
         isImeVisible = isImeVisible,
         imeBounds = imeBounds,
+        imeBackGapDp = imeBackGapDp,
         isFullscreen = isFullscreen,
         coexistenceMode = coexistenceMode,
-        isPassthroughApiSupported = isPassthroughApiSupported,
-        isPassthroughRegionActive = isPassthroughRegionActive,
-        passthroughRects = passthroughRects,
         leftStrip = leftStrip,
         rightStrip = rightStrip,
         totalCapturedSwipes = totalCapturedSwipes,
@@ -464,11 +493,9 @@ class EdgeTriggerDiagnosticsState private constructor(
             activeExclusionMode == other.activeExclusionMode &&
             isImeVisible == other.isImeVisible &&
             imeBounds == other.imeBounds &&
+            imeBackGapDp == other.imeBackGapDp &&
             isFullscreen == other.isFullscreen &&
             coexistenceMode == other.coexistenceMode &&
-            isPassthroughApiSupported == other.isPassthroughApiSupported &&
-            isPassthroughRegionActive == other.isPassthroughRegionActive &&
-            passthroughRects == other.passthroughRects &&
             leftStrip == other.leftStrip &&
             rightStrip == other.rightStrip &&
             totalCapturedSwipes == other.totalCapturedSwipes &&
@@ -489,11 +516,9 @@ class EdgeTriggerDiagnosticsState private constructor(
         result = 31 * result + activeExclusionMode.hashCode()
         result = 31 * result + isImeVisible.hashCode()
         result = 31 * result + (imeBounds?.hashCode() ?: 0)
+        result = 31 * result + imeBackGapDp
         result = 31 * result + isFullscreen.hashCode()
         result = 31 * result + coexistenceMode.hashCode()
-        result = 31 * result + isPassthroughApiSupported.hashCode()
-        result = 31 * result + isPassthroughRegionActive.hashCode()
-        result = 31 * result + passthroughRects.hashCode()
         result = 31 * result + leftStrip.hashCode()
         result = 31 * result + rightStrip.hashCode()
         result = 31 * result + totalCapturedSwipes
@@ -510,10 +535,8 @@ class EdgeTriggerDiagnosticsState private constructor(
             "foregroundAppPackage=$foregroundAppPackage, " +
             "lastExternalForegroundPackage=$lastExternalForegroundPackage, " +
             "activeExclusionMode=$activeExclusionMode, isImeVisible=$isImeVisible, " +
-            "imeBounds=$imeBounds, isFullscreen=$isFullscreen, coexistenceMode=$coexistenceMode, " +
-            "isPassthroughApiSupported=$isPassthroughApiSupported, " +
-            "isPassthroughRegionActive=$isPassthroughRegionActive, " +
-            "passthroughRects=$passthroughRects, leftStrip=$leftStrip, rightStrip=$rightStrip, " +
+            "imeBounds=$imeBounds, imeBackGapDp=$imeBackGapDp, isFullscreen=$isFullscreen, " +
+            "coexistenceMode=$coexistenceMode, leftStrip=$leftStrip, rightStrip=$rightStrip, " +
             "totalCapturedSwipes=$totalCapturedSwipes, leftCapturedSwipes=$leftCapturedSwipes, " +
             "rightCapturedSwipes=$rightCapturedSwipes, lastSwipe=$lastSwipe, recentSwipes=$recentSwipes)"
 
@@ -529,11 +552,9 @@ class EdgeTriggerDiagnosticsState private constructor(
             activeExclusionMode: EdgeExclusionMode = EdgeExclusionMode.NONE,
             isImeVisible: Boolean = false,
             imeBounds: ScreenRect? = null,
+            imeBackGapDp: Int = EdgeTriggerConfig.DEFAULT_IME_BACK_GAP_DP,
             isFullscreen: Boolean = false,
-            coexistenceMode: BackCoexistenceMode = BackCoexistenceMode.PLAN_A_OVERLAY_EXCLUSION,
-            isPassthroughApiSupported: Boolean = false,
-            isPassthroughRegionActive: Boolean = false,
-            passthroughRects: List<ScreenRect> = emptyList(),
+            coexistenceMode: BackCoexistenceMode = BackCoexistenceMode.STANDARD_200DP_CAP,
             leftStrip: EdgeStripRuntimeState = EdgeStripRuntimeState(edge = EdgeSide.LEFT),
             rightStrip: EdgeStripRuntimeState = EdgeStripRuntimeState(edge = EdgeSide.RIGHT),
             totalCapturedSwipes: Int = 0,
@@ -552,11 +573,9 @@ class EdgeTriggerDiagnosticsState private constructor(
             activeExclusionMode = activeExclusionMode,
             isImeVisible = isImeVisible,
             imeBounds = imeBounds,
+            imeBackGapDp = imeBackGapDp,
             isFullscreen = isFullscreen,
             coexistenceMode = coexistenceMode,
-            isPassthroughApiSupported = isPassthroughApiSupported,
-            isPassthroughRegionActive = isPassthroughRegionActive,
-            passthroughRects = java.util.List.copyOf(passthroughRects),
             leftStrip = leftStrip,
             rightStrip = rightStrip,
             totalCapturedSwipes = totalCapturedSwipes,

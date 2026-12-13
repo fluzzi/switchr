@@ -307,44 +307,28 @@ class SwitchrAccessibilityServiceTest {
     @Test
     fun overlappingSessionTeardownDoesNotClobberTriggerDiagnosticsOrLastExternalPackage() {
         val hub = EdgeTriggerRuntimeHub(ownPackageName = "com.switchr.app")
-        hub.updateConfig { it.copy(coexistenceMode = BackCoexistenceMode.PLAN_B_PASSTHROUGH_CALIBRATED) }
+        hub.updateConfig { it.copy(coexistenceMode = BackCoexistenceMode.EXTENDED_ABOVE_200DP) }
 
-        var bridge1ClearCalls = 0
         var bridge1DetachCalls = 0
         val bridge1 = object : OverlayStripPlatformBridge {
             override fun applyOverlayState(
                 config: EdgeTriggerConfig,
                 env: WindowEnvironmentSnapshot,
                 evaluation: com.switchr.app.trigger.EdgeTriggerEvaluation,
-            ): OverlayApplyOutcome = OverlayApplyOutcome(
-                passthroughApiSupported = true,
-                passthroughApplied = evaluation.shouldApplyPassthroughRegion,
-            )
-
-            override fun clearPassthroughRegions() {
-                bridge1ClearCalls++
-            }
+            ): OverlayApplyOutcome = OverlayApplyOutcome()
 
             override fun detachViews() {
                 bridge1DetachCalls++
             }
         }
 
-        var bridge2ClearCalls = 0
         var bridge2DetachCalls = 0
         val bridge2 = object : OverlayStripPlatformBridge {
             override fun applyOverlayState(
                 config: EdgeTriggerConfig,
                 env: WindowEnvironmentSnapshot,
                 evaluation: com.switchr.app.trigger.EdgeTriggerEvaluation,
-            ): OverlayApplyOutcome = OverlayApplyOutcome(
-                passthroughApiSupported = true,
-                passthroughApplied = evaluation.shouldApplyPassthroughRegion,
-            )
-
-            override fun clearPassthroughRegions() {
-                bridge2ClearCalls++
-            }
+            ): OverlayApplyOutcome = OverlayApplyOutcome()
 
             override fun detachViews() {
                 bridge2DetachCalls++
@@ -352,7 +336,7 @@ class SwitchrAccessibilityServiceTest {
         }
 
         val screen = ScreenRect(0, 0, 1080, 2424)
-        hub.onSessionConnected(sessionId = 1L, passthroughApiSupported = true)
+        hub.onSessionConnected(sessionId = 1L)
         val coord1 = EdgeTriggerOverlayCoordinator(
             sessionId = 1L,
             ownPackageName = "com.switchr.app",
@@ -388,7 +372,7 @@ class SwitchrAccessibilityServiceTest {
         assertEquals("org.telegram.messenger", hub.diagnosticsFlow.value.lastExternalForegroundPackage)
 
         // New service instance connects before old instance tears down
-        hub.onSessionConnected(sessionId = 2L, passthroughApiSupported = true)
+        hub.onSessionConnected(sessionId = 2L)
         val coord2 = EdgeTriggerOverlayCoordinator(
             sessionId = 2L,
             ownPackageName = "com.switchr.app",
@@ -407,26 +391,23 @@ class SwitchrAccessibilityServiceTest {
             config = hub.configFlow.value,
         )
 
-        // Late teardown of session 1 must NOT clear passthrough or clobber session 2 diagnostics
+        // Late teardown of session 1 detaches bridge1 without clobbering session 2 diagnostics
         assertFalse(hub.isCurrentActiveSession(1L))
         assertTrue(hub.isCurrentActiveSession(2L))
-        coord1.teardown(clearPassthrough = hub.isCurrentActiveSession(1L))
+        coord1.teardown()
         hub.onSessionDisconnected(1L)
 
-        assertEquals(0, bridge1ClearCalls)
         assertEquals(1, bridge1DetachCalls)
-        assertEquals(0, bridge2ClearCalls)
         assertEquals(0, bridge2DetachCalls)
         assertTrue(hub.diagnosticsFlow.value.isServiceConnected)
         assertEquals(2L, hub.diagnosticsFlow.value.sessionId)
         assertEquals("com.android.chrome", hub.diagnosticsFlow.value.foregroundAppPackage)
         assertEquals("com.android.chrome", hub.diagnosticsFlow.value.lastExternalForegroundPackage)
-        assertTrue(hub.diagnosticsFlow.value.isPassthroughRegionActive)
+        assertEquals(BackCoexistenceMode.EXTENDED_ABOVE_200DP, hub.diagnosticsFlow.value.coexistenceMode)
 
-        // Active session 2 teardown cleans up passthrough and resets lastExternalForegroundPackage
-        coord2.teardown(clearPassthrough = hub.isCurrentActiveSession(2L))
+        // Active session 2 teardown resets diagnostics and lastExternalForegroundPackage cleanly
+        coord2.teardown()
         hub.onSessionDisconnected(2L)
-        assertEquals(1, bridge2ClearCalls)
         assertEquals(1, bridge2DetachCalls)
         assertFalse(hub.diagnosticsFlow.value.isServiceConnected)
         assertNull(hub.diagnosticsFlow.value.lastExternalForegroundPackage)

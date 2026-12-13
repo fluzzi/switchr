@@ -26,6 +26,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -33,6 +34,9 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -50,7 +54,10 @@ import com.switchr.app.trigger.EdgeStripRuntimeState
 import com.switchr.app.trigger.EdgeTriggerConfig
 import com.switchr.app.trigger.EdgeTriggerDiagnosticsState
 import com.switchr.app.trigger.ImeBehavior
+import com.switchr.app.trigger.OrientationTriggerProfile
 import com.switchr.app.trigger.PinnedSetBinding
+import com.switchr.app.trigger.ScreenOrientation
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -194,8 +201,6 @@ private fun ServiceStatusCard(
 @Composable
 private fun EmpiricalTelemetryCard(diagnostics: EdgeTriggerDiagnosticsState) {
     val noneLabel = stringResource(R.string.spike_value_none)
-    val yesLabel = stringResource(R.string.spike_value_yes)
-    val noLabel = stringResource(R.string.spike_value_no)
 
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(
@@ -248,9 +253,10 @@ private fun EmpiricalTelemetryCard(diagnostics: EdgeTriggerDiagnosticsState) {
                         imeBounds.top,
                         imeBounds.right,
                         imeBounds.bottom,
+                        diagnostics.imeBackGapDp,
                     )
                 } else {
-                    stringResource(R.string.spike_ime_hidden)
+                    stringResource(R.string.spike_ime_hidden, diagnostics.imeBackGapDp)
                 },
                 style = MaterialTheme.typography.bodySmall,
             )
@@ -266,15 +272,12 @@ private fun EmpiricalTelemetryCard(diagnostics: EdgeTriggerDiagnosticsState) {
             )
             Text(
                 text = stringResource(
-                    R.string.spike_coexistence_status,
-                    if (diagnostics.coexistenceMode == BackCoexistenceMode.PLAN_A_OVERLAY_EXCLUSION) {
-                        stringResource(R.string.spike_plan_a_label)
+                    R.string.spike_hybrid_coexistence_status,
+                    if (diagnostics.coexistenceMode == BackCoexistenceMode.STANDARD_200DP_CAP) {
+                        stringResource(R.string.spike_mode_standard_label)
                     } else {
-                        stringResource(R.string.spike_plan_b_label)
+                        stringResource(R.string.spike_mode_extended_label)
                     },
-                    if (diagnostics.isPassthroughApiSupported) yesLabel else noLabel,
-                    if (diagnostics.isPassthroughRegionActive) yesLabel else noLabel,
-                    diagnostics.passthroughRects.size,
                 ),
                 style = MaterialTheme.typography.bodySmall,
             )
@@ -348,6 +351,11 @@ private fun EmpiricalTelemetryCard(diagnostics: EdgeTriggerDiagnosticsState) {
 @Composable
 private fun StripStatusText(strip: EdgeStripRuntimeState) {
     val text = if (strip.isVisible) {
+        val shiftedSuffix = if (strip.isShiftedByIme) {
+            stringResource(R.string.spike_strip_ime_shifted)
+        } else {
+            ""
+        }
         stringResource(
             R.string.spike_strip_visible,
             strip.edge.name,
@@ -357,6 +365,10 @@ private fun StripStatusText(strip: EdgeStripRuntimeState) {
             strip.bounds.top,
             strip.bounds.right,
             strip.bounds.bottom,
+            strip.effectiveTopRatio,
+            strip.effectiveBottomRatio,
+            strip.effectiveHeightDp,
+            shiftedSuffix,
         )
     } else {
         stringResource(
@@ -376,6 +388,18 @@ private fun CalibrationControlsCard(
     diagnostics: EdgeTriggerDiagnosticsState,
     ownPackageName: String,
 ) {
+    var editingOrientation by remember { mutableStateOf(ScreenOrientation.PORTRAIT) }
+    val activeProfile = config.profileFor(editingOrientation)
+    val updateActiveProfile: ((OrientationTriggerProfile) -> OrientationTriggerProfile) -> Unit = { transform ->
+        SwitchrAccessibilityService.updateTriggerConfig { current ->
+            if (editingOrientation == ScreenOrientation.PORTRAIT) {
+                current.copy(portraitProfile = transform(current.portraitProfile))
+            } else {
+                current.copy(landscapeProfile = transform(current.landscapeProfile))
+            }
+        }
+    }
+
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -407,25 +431,39 @@ private fun CalibrationControlsCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 SelectableOptionButton(
-                    label = stringResource(R.string.spike_plan_a_label),
-                    selected = config.coexistenceMode == BackCoexistenceMode.PLAN_A_OVERLAY_EXCLUSION,
+                    label = stringResource(R.string.spike_mode_standard_label),
+                    selected = config.coexistenceMode == BackCoexistenceMode.STANDARD_200DP_CAP,
                     modifier = Modifier.weight(1f),
                     onClick = {
                         SwitchrAccessibilityService.updateTriggerConfig {
-                            it.copy(coexistenceMode = BackCoexistenceMode.PLAN_A_OVERLAY_EXCLUSION)
+                            it.copy(coexistenceMode = BackCoexistenceMode.STANDARD_200DP_CAP)
                         }
                     },
                 )
                 SelectableOptionButton(
-                    label = stringResource(R.string.spike_plan_b_label),
-                    selected = config.coexistenceMode == BackCoexistenceMode.PLAN_B_PASSTHROUGH_CALIBRATED,
+                    label = stringResource(R.string.spike_mode_extended_label),
+                    selected = config.coexistenceMode == BackCoexistenceMode.EXTENDED_ABOVE_200DP,
                     modifier = Modifier.weight(1f),
                     onClick = {
                         SwitchrAccessibilityService.updateTriggerConfig {
-                            it.copy(coexistenceMode = BackCoexistenceMode.PLAN_B_PASSTHROUGH_CALIBRATED)
+                            it.copy(coexistenceMode = BackCoexistenceMode.EXTENDED_ABOVE_200DP)
                         }
                     },
                 )
+            }
+
+            if (config.coexistenceMode == BackCoexistenceMode.EXTENDED_ABOVE_200DP) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = MaterialTheme.shapes.small,
+                ) {
+                    Text(
+                        text = stringResource(R.string.spike_extended_adb_guide),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(12.dp),
+                    )
+                }
             }
 
             SwitchRow(
@@ -438,31 +476,109 @@ private fun CalibrationControlsCard(
                 },
             )
 
+            HorizontalDivider()
+
             Text(
-                text = stringResource(R.string.spike_plan_b_buffer_label),
-                style = MaterialTheme.typography.bodySmall,
+                text = stringResource(R.string.spike_geometry_section),
+                style = MaterialTheme.typography.labelLarge,
             )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                listOf(
-                    0 to R.string.spike_buffer_0_dp,
-                    24 to R.string.spike_buffer_24_dp,
-                    48 to R.string.spike_buffer_48_dp,
-                ).forEach { (bufferDp, labelRes) ->
-                    SelectableOptionButton(
-                        label = stringResource(labelRes),
-                        selected = config.planBBottomExtraBufferDp == bufferDp,
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            SwitchrAccessibilityService.updateTriggerConfig {
-                                it.copy(planBBottomExtraBufferDp = bufferDp)
-                            }
-                        },
-                    )
-                }
+                SelectableOptionButton(
+                    label = stringResource(R.string.spike_profile_portrait),
+                    selected = editingOrientation == ScreenOrientation.PORTRAIT,
+                    modifier = Modifier.weight(1f),
+                    onClick = { editingOrientation = ScreenOrientation.PORTRAIT },
+                )
+                SelectableOptionButton(
+                    label = stringResource(R.string.spike_profile_landscape),
+                    selected = editingOrientation == ScreenOrientation.LANDSCAPE,
+                    modifier = Modifier.weight(1f),
+                    onClick = { editingOrientation = ScreenOrientation.LANDSCAPE },
+                )
             }
+
+            val liveStrip = if (editingOrientation == diagnostics.orientation) {
+                diagnostics.leftStrip.takeIf { it.isVisible }
+                    ?: diagnostics.rightStrip.takeIf { it.isVisible }
+            } else {
+                null
+            }
+            val topOffsetPct = (activeProfile.topOffsetFraction * 100f).roundToInt()
+            Text(
+                text = if (liveStrip != null) {
+                    stringResource(
+                        R.string.spike_slider_top_offset_live,
+                        topOffsetPct,
+                        liveStrip.effectiveTopRatio,
+                        liveStrip.effectiveBottomRatio,
+                        liveStrip.effectiveHeightDp,
+                    )
+                } else {
+                    stringResource(R.string.spike_slider_top_offset, topOffsetPct)
+                },
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Slider(
+                value = activeProfile.topOffsetFraction,
+                onValueChange = { value ->
+                    val clamped = value.coerceIn(0f, OrientationTriggerProfile.MAX_TOP_OFFSET_FRACTION)
+                    updateActiveProfile { it.copy(topOffsetFraction = clamped) }
+                },
+                valueRange = 0f..OrientationTriggerProfile.MAX_TOP_OFFSET_FRACTION,
+            )
+
+            if (config.coexistenceMode == BackCoexistenceMode.STANDARD_200DP_CAP) {
+                Text(
+                    text = stringResource(R.string.spike_slider_standard_height, activeProfile.standardHeightDp),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Slider(
+                    value = activeProfile.standardHeightDp.toFloat(),
+                    onValueChange = { value ->
+                        val dp = value.roundToInt().coerceIn(
+                            OrientationTriggerProfile.MIN_STANDARD_HEIGHT_DP,
+                            OrientationTriggerProfile.MAX_STANDARD_HEIGHT_DP,
+                        )
+                        updateActiveProfile { it.copy(standardHeightDp = dp) }
+                    },
+                    valueRange = OrientationTriggerProfile.MIN_STANDARD_HEIGHT_DP.toFloat()..
+                        OrientationTriggerProfile.MAX_STANDARD_HEIGHT_DP.toFloat(),
+                )
+            } else {
+                val extendedPct = (activeProfile.extendedHeightFraction * 100f).roundToInt()
+                Text(
+                    text = stringResource(R.string.spike_slider_extended_height, extendedPct),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Slider(
+                    value = activeProfile.extendedHeightFraction.coerceIn(0.15f, 1.0f),
+                    onValueChange = { value ->
+                        val fraction = value.coerceIn(0.15f, 1.0f)
+                        updateActiveProfile { it.copy(extendedHeightFraction = fraction) }
+                    },
+                    valueRange = 0.15f..1.0f,
+                )
+            }
+
+            Text(
+                text = stringResource(R.string.spike_slider_thickness, activeProfile.thicknessDp),
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Slider(
+                value = activeProfile.thicknessDp.toFloat(),
+                onValueChange = { value ->
+                    val dp = value.roundToInt().coerceIn(
+                        OrientationTriggerProfile.MIN_THICKNESS_DP,
+                        OrientationTriggerProfile.MAX_THICKNESS_DP,
+                    )
+                    updateActiveProfile { it.copy(thicknessDp = dp) }
+                },
+                valueRange = OrientationTriggerProfile.MIN_THICKNESS_DP.toFloat()..
+                    OrientationTriggerProfile.MAX_THICKNESS_DP.toFloat(),
+            )
 
             HorizontalDivider()
 
@@ -491,6 +607,21 @@ private fun CalibrationControlsCard(
                     )
                 }
             }
+
+            Text(
+                text = stringResource(R.string.spike_slider_ime_gap, config.imeBackGapDp),
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Slider(
+                value = config.imeBackGapDp.coerceIn(0, 180).toFloat(),
+                onValueChange = { value ->
+                    val gapDp = value.roundToInt().coerceIn(0, 180)
+                    SwitchrAccessibilityService.updateTriggerConfig {
+                        it.copy(imeBackGapDp = gapDp)
+                    }
+                },
+                valueRange = 0f..180f,
+            )
 
             HorizontalDivider()
 

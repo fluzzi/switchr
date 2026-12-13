@@ -16,12 +16,15 @@
     <string name="spike_foreground_active">Foreground app: %1$s</string>
     <string name="spike_foreground_external">Last external app (5A target): %1$s</string>
     <string name="spike_exclusion_active">Active 5A exclusion: %1$s</string>
-    <string name="spike_ime_visible">IME: Visible (%1$d,%2$d–%3$d,%4$d)</string>
-    <string name="spike_ime_hidden">IME: Hidden</string>
+    <string name="spike_ime_visible">IME: Visible (%1$d,%2$d–%3$d,%4$d) • Back gap: %5$d dp</string>
+    <string name="spike_ime_hidden">IME: Hidden • Back gap: %1$d dp</string>
     <string name="spike_fullscreen_yes">Fullscreen: Yes</string>
     <string name="spike_fullscreen_no">Fullscreen: No</string>
-    <string name="spike_coexistence_status">Coexistence: %1$s • API33 Passthrough: %2$s (Active: %3$s, Rects: %4$d)</string>
-    <string name="spike_strip_visible">%1$s [%2$s/%3$s]: Visible (%4$d,%5$d–%6$d,%7$d)</string>
+    <string name="spike_hybrid_coexistence_status">Back mode: %1$s</string>
+    <string name="spike_mode_standard_label">Standard (≤200 dp)</string>
+    <string name="spike_mode_extended_label">Extended (&gt;200 dp)</string>
+    <string name="spike_strip_visible">%1$s [%2$s/%3$s]: Visible (%4$d,%5$d–%6$d,%7$d) • y=%8$.2f..%9$.2f (%10$d dp)%11$s</string>
+    <string name="spike_strip_ime_shifted"> [IME shift-up]</string>
     <string name="spike_strip_suppressed">%1$s [%2$s/%3$s]: Suppressed (%4$s)</string>
     <string name="spike_swipe_counters">Captured Swipes — Total: %1$d | Left: %2$d | Right: %3$d</string>
     <string name="spike_last_swipe_detail">Last: #%1$d %2$s (%3$s) zone=%4$s yScreen=%5$.2f yStrip=%6$.2f %7$dms</string>
@@ -32,18 +35,22 @@
 
     <string name="spike_controls_title">Live Calibration Controls</string>
     <string name="spike_diagnostic_overlay_toggle">Diagnostic Visual Overlay (120 Hz Canvas)</string>
-    <string name="spike_coexistence_section">Predictive Back Coexistence</string>
-    <string name="spike_plan_a_label">Plan A (Overlay)</string>
-    <string name="spike_plan_b_label">Plan B (Passthrough)</string>
+    <string name="spike_coexistence_section">Predictive Back Coexistence (AOSP 200 dp Cap)</string>
+    <string name="spike_extended_adb_guide">Extended mode (&gt;200 dp) requires disabling the Back inset via ADB (or future Shizuku TKT-007):\n• Unlock: adb shell settings put secure back_gesture_inset_scale_left -1 &amp;&amp; adb shell settings put secure back_gesture_inset_scale_right -1\n• Restore: adb shell settings delete secure back_gesture_inset_scale_left &amp;&amp; adb shell settings delete secure back_gesture_inset_scale_right</string>
     <string name="spike_system_gesture_exclusion_toggle">Request System Gesture Exclusion Rects</string>
-    <string name="spike_plan_b_buffer_label">Plan B bottom extra buffer:</string>
-    <string name="spike_buffer_0_dp">0 dp</string>
-    <string name="spike_buffer_24_dp">24 dp</string>
-    <string name="spike_buffer_48_dp">48 dp</string>
-    <string name="spike_ime_policy_section">1B — IME Behavior</string>
+    <string name="spike_geometry_section">5B — Live Strip Geometry</string>
+    <string name="spike_profile_portrait">Portrait Profile</string>
+    <string name="spike_profile_landscape">Landscape Profile</string>
+    <string name="spike_slider_top_offset">Vertical Y offset: %1$d%%</string>
+    <string name="spike_slider_top_offset_live">Vertical Y offset: %1$d%% • Live y=%2$.2f..%3$.2f (%4$d dp)</string>
+    <string name="spike_slider_standard_height">Strip height (≤200 dp cap): %1$d dp</string>
+    <string name="spike_slider_extended_height">Extended strip height: %1$d%%</string>
+    <string name="spike_slider_thickness">Edge thickness: %1$d dp</string>
+    <string name="spike_ime_policy_section">1B — IME Behavior &amp; Back Corridor</string>
     <string name="spike_ime_trim">TRIM_ABOVE_IME</string>
     <string name="spike_ime_hide">HIDE</string>
     <string name="spike_ime_disabled">DISABLED</string>
+    <string name="spike_slider_ime_gap">Back corridor above Gboard: %1$d dp</string>
     <string name="spike_edge_roles_section">1C — Edge Roles &amp; Pinned Binding</string>
     <string name="spike_preset_both_slide">Both SLIDE</string>
     <string name="spike_preset_left_slidebar">L:SLIDEBAR / R:SLIDE</string>
@@ -56,7 +63,5 @@
     <string name="spike_toggle_left_only_external_none">Toggle LEFT_ONLY on External (None yet)</string>
     <string name="spike_toggle_left_only_switchr">Toggle LEFT_ONLY on Switchr (com.switchr.app)</string>
     <string name="spike_reset_config">Reset Trigger Config</string>
-    <string name="spike_value_yes">Yes</string>
-    <string name="spike_value_no">No</string>
     <string name="spike_value_none">None</string>
 </resources>

@@ -7,7 +7,6 @@ import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
-import org.junit.Assert.fail
 import org.junit.Test
 
 class EdgeTriggerEngineTest {
@@ -32,36 +31,6 @@ class EdgeTriggerEngineTest {
         isFullscreen = isFullscreen,
     )
 
-    private fun assertExactPartition(
-        screenBounds: ScreenRect,
-        leftVisible: ScreenRect?,
-        rightVisible: ScreenRect?,
-        passthroughRects: List<ScreenRect>,
-    ) {
-        for (rect in passthroughRects) {
-            assertFalse("Passthrough rect must not be empty: $rect", rect.isEmpty)
-            assertTrue("Passthrough rect $rect must lie inside $screenBounds", screenBounds.contains(rect))
-            if (leftVisible != null) {
-                assertNull("Passthrough $rect overlaps left strip $leftVisible", rect.intersect(leftVisible))
-            }
-            if (rightVisible != null) {
-                assertNull("Passthrough $rect overlaps right strip $rightVisible", rect.intersect(rightVisible))
-            }
-        }
-        for (i in passthroughRects.indices) {
-            for (j in (i + 1) until passthroughRects.size) {
-                assertNull(
-                    "Passthrough rects ${passthroughRects[i]} and ${passthroughRects[j]} overlap",
-                    passthroughRects[i].intersect(passthroughRects[j]),
-                )
-            }
-        }
-        val leftArea = leftVisible?.area ?: 0L
-        val rightArea = rightVisible?.area ?: 0L
-        val passArea = passthroughRects.sumOf { it.area }
-        assertEquals(screenBounds.area, leftArea + rightArea + passArea)
-    }
-
     private fun assertThrowsIllegalArgument(caseName: String, block: () -> Unit) {
         try {
             block()
@@ -72,21 +41,96 @@ class EdgeTriggerEngineTest {
     }
 
     @Test
-    fun pixel9PortraitUpperTwoThirdsLeavesBottomOneThirdUntouched() {
-        val eval = EdgeTriggerGeometryCalculator.evaluate(EdgeTriggerConfig(), env())
+    fun standard200DpCapEnforcesFloorAndSupportsFreeVerticalPositioningWithoutCrashing() {
+        // Default Portrait: topOffsetFraction = 0.22f, standardHeightDp = 200 -> 525 px at 2.625f
+        val defaultEval = EdgeTriggerGeometryCalculator.evaluate(EdgeTriggerConfig(), env())
+        assertEquals(ScreenOrientation.PORTRAIT, defaultEval.orientation)
+        assertTrue(defaultEval.leftStrip.isVisible)
+        assertTrue(defaultEval.rightStrip.isVisible)
+        assertEquals(StripSuppressionReason.NONE, defaultEval.leftStrip.suppressionReason)
+        assertEquals(ScreenRect(0, 533, 53, 1058), defaultEval.leftStrip.bounds)
+        assertEquals(ScreenRect(1027, 533, 1080, 1058), defaultEval.rightStrip.bounds)
+        assertEquals(525, defaultEval.leftStrip.bounds.height)
+        assertEquals(200, defaultEval.leftStrip.effectiveHeightDp)
+        assertFalse(defaultEval.leftStrip.isShiftedByIme)
+        assertEquals(533f / 2424f, defaultEval.leftStrip.effectiveTopRatio, 0.001f)
+        assertEquals(1058f / 2424f, defaultEval.leftStrip.effectiveBottomRatio, 0.001f)
 
-        assertEquals(ScreenOrientation.PORTRAIT, eval.orientation)
+        // Default Landscape: topOffsetFraction = 0.0f -> 0..525
+        val defaultLandscapeEval = EdgeTriggerGeometryCalculator.evaluate(
+            EdgeTriggerConfig(),
+            env(screenBounds = pixel9Landscape),
+        )
+        assertEquals(ScreenOrientation.LANDSCAPE, defaultLandscapeEval.orientation)
+        assertEquals(ScreenRect(0, 0, 53, 525), defaultLandscapeEval.leftStrip.bounds)
+
+        // Strict floor across integer and fractional densities: never exceed floor(200 * density)
+        for (density in listOf(2.625f, 2.628f, 2.75f, 3.0f)) {
+            val eval = EdgeTriggerGeometryCalculator.evaluate(
+                EdgeTriggerConfig(),
+                env(density = density),
+            )
+            val floorMaxPx = (200 * density).toInt()
+            assertEquals(floorMaxPx, eval.leftStrip.bounds.height)
+            assertTrue(eval.leftStrip.bounds.height <= floorMaxPx)
+        }
+
+        // Free vertical positioning across 0.0, 0.22, 0.50, 0.85 preserves full 525 px height
+        val expectedBoundsByOffset = listOf(
+            0.0f to ScreenRect(0, 0, 53, 525),
+            0.22f to ScreenRect(0, 533, 53, 1058),
+            0.50f to ScreenRect(0, 1212, 53, 1737),
+            0.85f to ScreenRect(0, 1899, 53, 2424), // Clamped bottom, preserves 525 px
+        )
+        for ((offset, expectedRect) in expectedBoundsByOffset) {
+            val cfg = EdgeTriggerConfig(
+                portraitProfile = OrientationTriggerProfile(topOffsetFraction = offset),
+            )
+            val eval = EdgeTriggerGeometryCalculator.evaluate(cfg, env())
+            assertEquals("offset=$offset", expectedRect, eval.leftStrip.bounds)
+            assertEquals("height preserved at offset=$offset", 525, eval.leftStrip.bounds.height)
+        }
+
+        // Switching from topOffsetFraction = 0.85f to EXTENDED_ABOVE_200DP (2/3 height) never throws
+        val bottomExtendedCfg = EdgeTriggerConfig(
+            coexistenceMode = BackCoexistenceMode.EXTENDED_ABOVE_200DP,
+            portraitProfile = OrientationTriggerProfile(
+                topOffsetFraction = 0.85f,
+                extendedHeightFraction = OrientationTriggerProfile.TWO_THIRDS_FRACTION,
+            ),
+        )
+        val bottomExtendedEval = EdgeTriggerGeometryCalculator.evaluate(bottomExtendedCfg, env())
+        assertTrue(bottomExtendedEval.leftStrip.isVisible)
+        assertEquals(ScreenRect(0, 808, 53, 2424), bottomExtendedEval.leftStrip.bounds)
+        assertEquals(1616, bottomExtendedEval.leftStrip.bounds.height)
+    }
+
+    @Test
+    fun extendedAbove200DpModeAllowsFractionalHeightsAbove200Dp() {
+        val extendedConfig = EdgeTriggerConfig(
+            coexistenceMode = BackCoexistenceMode.EXTENDED_ABOVE_200DP,
+            portraitProfile = OrientationTriggerProfile(
+                topOffsetFraction = 0f,
+                extendedHeightFraction = OrientationTriggerProfile.TWO_THIRDS_FRACTION,
+            ),
+        )
+        val eval = EdgeTriggerGeometryCalculator.evaluate(extendedConfig, env())
         assertTrue(eval.leftStrip.isVisible)
-        assertTrue(eval.rightStrip.isVisible)
-        assertEquals(StripSuppressionReason.NONE, eval.leftStrip.suppressionReason)
-        assertEquals(StripSuppressionReason.NONE, eval.rightStrip.suppressionReason)
-        // 20 dp * 2.625 = 52.5 -> 53 px; 2/3 * 2424 = 1616 px
         assertEquals(ScreenRect(0, 0, 53, 1616), eval.leftStrip.bounds)
-        assertEquals(ScreenRect(1027, 0, 1080, 1616), eval.rightStrip.bounds)
+        assertEquals(616, eval.leftStrip.effectiveHeightDp)
 
         val bottomThird = ScreenRect(0, 1616, 1080, 2424)
         assertNull(eval.leftStrip.bounds.intersect(bottomThird))
         assertNull(eval.rightStrip.bounds.intersect(bottomThird))
+
+        val fullHeightCfg = extendedConfig.copy(
+            portraitProfile = OrientationTriggerProfile(
+                topOffsetFraction = 0f,
+                extendedHeightFraction = 1.0f,
+            ),
+        )
+        val fullEval = EdgeTriggerGeometryCalculator.evaluate(fullHeightCfg, env())
+        assertEquals(ScreenRect(0, 0, 53, 2424), fullEval.leftStrip.bounds)
     }
 
     @Test
@@ -98,41 +142,34 @@ class EdgeTriggerEngineTest {
             env(density = 0f),
             env(density = Float.NaN),
         )
-        val planBConfig = EdgeTriggerConfig(coexistenceMode = BackCoexistenceMode.PLAN_B_PASSTHROUGH_CALIBRATED)
+        for (mode in BackCoexistenceMode.entries) {
+            val cfg = EdgeTriggerConfig(coexistenceMode = mode)
+            for (badEnv in degenerates) {
+                val eval = EdgeTriggerGeometryCalculator.evaluate(cfg, badEnv)
+                assertFalse(eval.leftStrip.isVisible)
+                assertFalse(eval.rightStrip.isVisible)
+                assertEquals(StripSuppressionReason.INVALID_SCREEN_BOUNDS, eval.leftStrip.suppressionReason)
+                assertEquals(StripSuppressionReason.INVALID_SCREEN_BOUNDS, eval.rightStrip.suppressionReason)
+            }
 
-        for (badEnv in degenerates) {
-            val eval = EdgeTriggerGeometryCalculator.evaluate(planBConfig, badEnv)
-            assertFalse(eval.leftStrip.isVisible)
-            assertFalse(eval.rightStrip.isVisible)
-            assertEquals(StripSuppressionReason.INVALID_SCREEN_BOUNDS, eval.leftStrip.suppressionReason)
-            assertEquals(StripSuppressionReason.INVALID_SCREEN_BOUNDS, eval.rightStrip.suppressionReason)
-            assertFalse(eval.shouldApplyPassthroughRegion)
-            assertTrue(eval.passthroughRects.isEmpty())
+            // Liveness: valid bounds restore visible strips immediately
+            val recovered = EdgeTriggerGeometryCalculator.evaluate(cfg, env())
+            assertTrue(recovered.leftStrip.isVisible)
+            assertTrue(recovered.rightStrip.isVisible)
         }
-
-        // Liveness: valid bounds restore visible strips immediately
-        val recovered = EdgeTriggerGeometryCalculator.evaluate(planBConfig, env())
-        assertTrue(recovered.leftStrip.isVisible)
-        assertTrue(recovered.rightStrip.isVisible)
-        assertTrue(recovered.shouldApplyPassthroughRegion)
     }
 
     @Test
-    fun nonZeroOriginScreenBoundsAnchorStripsAndPassthroughPartitions() {
+    fun nonZeroOriginScreenBoundsAnchorStripsAndEffectiveRatios() {
         val offsetScreen = ScreenRect(10, 20, 1090, 2444)
-        val config = EdgeTriggerConfig(coexistenceMode = BackCoexistenceMode.PLAN_B_PASSTHROUGH_CALIBRATED)
-        val eval = EdgeTriggerGeometryCalculator.evaluate(config, env(screenBounds = offsetScreen))
+        val eval = EdgeTriggerGeometryCalculator.evaluate(EdgeTriggerConfig(), env(screenBounds = offsetScreen))
 
         assertTrue(eval.leftStrip.isVisible)
         assertTrue(eval.rightStrip.isVisible)
-        assertEquals(ScreenRect(10, 20, 63, 1636), eval.leftStrip.bounds)
-        assertEquals(ScreenRect(1037, 20, 1090, 1636), eval.rightStrip.bounds)
-        assertExactPartition(
-            screenBounds = offsetScreen,
-            leftVisible = eval.leftStrip.bounds,
-            rightVisible = eval.rightStrip.bounds,
-            passthroughRects = eval.passthroughRects,
-        )
+        assertEquals(ScreenRect(10, 553, 63, 1078), eval.leftStrip.bounds)
+        assertEquals(ScreenRect(1037, 553, 1090, 1078), eval.rightStrip.bounds)
+        assertEquals(533f / 2424f, eval.leftStrip.effectiveTopRatio, 0.001f)
+        assertEquals(1058f / 2424f, eval.leftStrip.effectiveBottomRatio, 0.001f)
     }
 
     @Test
@@ -140,7 +177,7 @@ class EdgeTriggerEngineTest {
         val customLandscape = OrientationTriggerProfile(
             enabled = true,
             topOffsetFraction = 0.1f,
-            heightFraction = 0.5f,
+            standardHeightDp = 150,
             thicknessDp = 24,
         )
         val config = EdgeTriggerConfig(
@@ -151,8 +188,9 @@ class EdgeTriggerEngineTest {
         val landscapeEval = EdgeTriggerGeometryCalculator.evaluate(config, env(screenBounds = pixel9Landscape))
         assertEquals(ScreenOrientation.LANDSCAPE, landscapeEval.orientation)
         assertTrue(landscapeEval.leftStrip.isVisible)
-        assertEquals(ScreenRect(0, 108, 63, 648), landscapeEval.leftStrip.bounds)
-        assertEquals(ScreenRect(2361, 108, 2424, 648), landscapeEval.rightStrip.bounds)
+        // 150 dp * 2.625 = 393.75 -> floor 393 px; 0.1 * 1080 = 108 -> 108..501
+        assertEquals(ScreenRect(0, 108, 63, 501), landscapeEval.leftStrip.bounds)
+        assertEquals(ScreenRect(2361, 108, 2424, 501), landscapeEval.rightStrip.bounds)
 
         val autoPausedConfig = config.copy(autoPauseInLandscape = true)
         val pausedEval = EdgeTriggerGeometryCalculator.evaluate(autoPausedConfig, env(screenBounds = pixel9Landscape))
@@ -166,34 +204,45 @@ class EdgeTriggerEngineTest {
         assertTrue(restoredPortrait.rightStrip.isVisible)
 
         // Profile disabled suppression
-        val disabledPortrait = autoPausedConfig.copy(portraitProfile = OrientationTriggerProfile(enabled = false))
+        val disabledPortrait = autoPausedConfig.copy(
+            portraitProfile = OrientationTriggerProfile(enabled = false),
+        )
         val profileDisabledEval = EdgeTriggerGeometryCalculator.evaluate(disabledPortrait, env(screenBounds = pixel9Portrait))
         assertEquals(StripSuppressionReason.PROFILE_DISABLED, profileDisabledEval.leftStrip.suppressionReason)
     }
 
     @Test
-    fun imePoliciesAndGhostOrTallImeCounterexamplesBehaveCorrectly() {
-        // 1. Valid IME trimmed above top (1400 < 1616)
-        val imeEnv = WindowSnapshotAnalyzer.analyze(
+    fun imeBackGapAndShiftUpPreserveHeightTrimOnlyAgainstTopAndRestoreOnClose() {
+        // 1. Strip positioned lower (0.45 -> 1090..1615, 525 px) shifts up above Gboard (imeTop=1500, gap=100dp=263px)
+        val lowStripConfig = EdgeTriggerConfig(
+            portraitProfile = OrientationTriggerProfile(topOffsetFraction = 0.45f),
+            imeBehavior = ImeBehavior.TRIM_ABOVE_IME,
+            imeBackGapDp = 100,
+        )
+        val imeAt1500Env = WindowSnapshotAnalyzer.analyze(
             screenBounds = pixel9Portrait,
             density = pixel9Density,
             foregroundAppPackage = "org.telegram.messenger",
             windows = listOf(
                 ObservedWindow(id = 1, kind = WindowKind.APPLICATION, bounds = pixel9Portrait),
                 ObservedWindow(id = 2, kind = WindowKind.SYSTEM, bounds = ScreenRect(0, 0, 1080, 132)),
-                ObservedWindow(id = 3, kind = WindowKind.INPUT_METHOD, bounds = ScreenRect(0, 1400, 1080, 2424)),
+                ObservedWindow(id = 3, kind = WindowKind.INPUT_METHOD, bounds = ScreenRect(0, 1500, 1080, 2424)),
             ),
             statusBarInsetVisible = true,
         )
-        assertTrue(imeEnv.isImeVisible)
-        assertEquals(ScreenRect(0, 1400, 1080, 2424), imeEnv.imeBounds)
+        assertTrue(imeAt1500Env.isImeVisible)
+        assertEquals(ScreenRect(0, 1500, 1080, 2424), imeAt1500Env.imeBounds)
 
-        val trimmed = EdgeTriggerGeometryCalculator.evaluate(EdgeTriggerConfig(imeBehavior = ImeBehavior.TRIM_ABOVE_IME), imeEnv)
-        assertTrue(trimmed.leftStrip.isVisible)
-        assertEquals(ScreenRect(0, 0, 53, 1400), trimmed.leftStrip.bounds)
-        assertEquals(ScreenRect(1027, 0, 1080, 1400), trimmed.rightStrip.bounds)
+        val shiftedEval = EdgeTriggerGeometryCalculator.evaluate(lowStripConfig, imeAt1500Env)
+        assertTrue(shiftedEval.leftStrip.isVisible)
+        assertTrue(shiftedEval.leftStrip.isShiftedByIme)
+        // availableBottom = 1500 - 263 = 1237; full height 525 preserved -> 712..1237
+        assertEquals(ScreenRect(0, 712, 53, 1237), shiftedEval.leftStrip.bounds)
+        assertEquals(ScreenRect(1027, 712, 1080, 1237), shiftedEval.rightStrip.bounds)
+        assertEquals(525, shiftedEval.leftStrip.bounds.height)
+        assertEquals(263, 1500 - shiftedEval.leftStrip.bounds.bottom)
 
-        // Closing IME restores full 2/3
+        // Liveness: closing IME restores original 1090..1615 and clears isShiftedByIme
         val afterCloseEnv = WindowSnapshotAnalyzer.analyze(
             screenBounds = pixel9Portrait,
             density = pixel9Density,
@@ -204,19 +253,44 @@ class EdgeTriggerEngineTest {
             ),
             statusBarInsetVisible = true,
         )
-        val restored = EdgeTriggerGeometryCalculator.evaluate(EdgeTriggerConfig(imeBehavior = ImeBehavior.TRIM_ABOVE_IME), afterCloseEnv)
-        assertEquals(ScreenRect(0, 0, 53, 1616), restored.leftStrip.bounds)
+        val restored = EdgeTriggerGeometryCalculator.evaluate(lowStripConfig, afterCloseEnv)
+        assertEquals(ScreenRect(0, 1090, 53, 1615), restored.leftStrip.bounds)
+        assertFalse(restored.leftStrip.isShiftedByIme)
 
-        // 2. HIDE and DISABLED policies
-        val hiddenEval = EdgeTriggerGeometryCalculator.evaluate(EdgeTriggerConfig(imeBehavior = ImeBehavior.HIDE), imeEnv)
+        // 2. Default strip (0.22 -> 533..1058) already above availableBottom (1237) stays unshifted
+        val unshiftedEval = EdgeTriggerGeometryCalculator.evaluate(EdgeTriggerConfig(), imeAt1500Env)
+        assertTrue(unshiftedEval.leftStrip.isVisible)
+        assertFalse(unshiftedEval.leftStrip.isShiftedByIme)
+        assertEquals(ScreenRect(0, 533, 53, 1058), unshiftedEval.leftStrip.bounds)
+
+        // 3. Landscape short screen: shift-up hits top=0 and trims against top edge (imeTop=580 -> available=317 >= 126)
+        val landscapeImeEnv = env(
+            screenBounds = pixel9Landscape,
+            isImeVisible = true,
+            imeBounds = ScreenRect(0, 580, 2424, 1080),
+        )
+        val landscapeShifted = EdgeTriggerGeometryCalculator.evaluate(EdgeTriggerConfig(), landscapeImeEnv)
+        assertTrue(landscapeShifted.leftStrip.isVisible)
+        assertTrue(landscapeShifted.leftStrip.isShiftedByIme)
+        assertEquals(ScreenRect(0, 0, 53, 317), landscapeShifted.leftStrip.bounds)
+
+        // 4. Tall IME leaving < 48 dp (126 px) above corridor suppresses with IME_TRIMMED_BELOW_MIN_HEIGHT
+        val tallImeEnv = env(isImeVisible = true, imeBounds = ScreenRect(0, 363, 1080, 2424)) // 363 - 263 = 100 < 126
+        val tallImeEval = EdgeTriggerGeometryCalculator.evaluate(lowStripConfig, tallImeEnv)
+        assertFalse(tallImeEval.leftStrip.isVisible)
+        assertEquals(StripSuppressionReason.IME_TRIMMED_BELOW_MIN_HEIGHT, tallImeEval.leftStrip.suppressionReason)
+
+        // 5. HIDE and DISABLED IME policies
+        val hiddenEval = EdgeTriggerGeometryCalculator.evaluate(EdgeTriggerConfig(imeBehavior = ImeBehavior.HIDE), imeAt1500Env)
         assertFalse(hiddenEval.leftStrip.isVisible)
         assertEquals(StripSuppressionReason.IME_HIDDEN, hiddenEval.leftStrip.suppressionReason)
 
-        val disabledPolicyEval = EdgeTriggerGeometryCalculator.evaluate(EdgeTriggerConfig(imeBehavior = ImeBehavior.DISABLED), imeEnv)
+        val disabledPolicyEval = EdgeTriggerGeometryCalculator.evaluate(lowStripConfig.copy(imeBehavior = ImeBehavior.DISABLED), imeAt1500Env)
         assertTrue(disabledPolicyEval.leftStrip.isVisible)
-        assertEquals(1616, disabledPolicyEval.leftStrip.bounds.bottom)
+        assertFalse(disabledPolicyEval.leftStrip.isShiftedByIme)
+        assertEquals(ScreenRect(0, 1090, 53, 1615), disabledPolicyEval.leftStrip.bounds)
 
-        // 3. Ghost IME counterexamples (0 px or < 64 dp = 168 px)
+        // 6. Ghost IME counterexamples (0 px or < 64 dp = 168 px) and multi-subwindow enclosing top
         val ghostEnv = WindowSnapshotAnalyzer.analyze(
             screenBounds = pixel9Portrait,
             density = pixel9Density,
@@ -224,14 +298,13 @@ class EdgeTriggerEngineTest {
             windows = listOf(
                 ObservedWindow(id = 1, kind = WindowKind.APPLICATION, bounds = pixel9Portrait),
                 ObservedWindow(id = 2, kind = WindowKind.INPUT_METHOD, bounds = ScreenRect(0, 2424, 1080, 2424)),
-                ObservedWindow(id = 3, kind = WindowKind.INPUT_METHOD, bounds = ScreenRect(0, 2324, 1080, 2424)), // 100px < 168px
+                ObservedWindow(id = 3, kind = WindowKind.INPUT_METHOD, bounds = ScreenRect(0, 2324, 1080, 2424)),
             ),
             statusBarInsetVisible = true,
         )
         assertFalse(ghostEnv.isImeVisible)
         assertNull(ghostEnv.imeBounds)
 
-        // 4. Multiple valid IME sub-windows combine into enclosing top
         val multiImeEnv = WindowSnapshotAnalyzer.analyze(
             screenBounds = pixel9Portrait,
             density = pixel9Density,
@@ -245,20 +318,10 @@ class EdgeTriggerEngineTest {
         )
         assertTrue(multiImeEnv.isImeVisible)
         assertEquals(ScreenRect(0, 1250, 1080, 2424), multiImeEnv.imeBounds)
-
-        // 5. Tall IME leaving < 48 dp (126 px) suppresses with IME_TRIMMED_BELOW_MIN_HEIGHT
-        val tallImeEnv = env(isImeVisible = true, imeBounds = ScreenRect(0, 100, 1080, 2424))
-        val tallImeEval = EdgeTriggerGeometryCalculator.evaluate(
-            EdgeTriggerConfig(imeBehavior = ImeBehavior.TRIM_ABOVE_IME),
-            tallImeEnv,
-        )
-        assertFalse(tallImeEval.leftStrip.isVisible)
-        assertEquals(StripSuppressionReason.IME_TRIMMED_BELOW_MIN_HEIGHT, tallImeEval.leftStrip.suppressionReason)
     }
 
     @Test
     fun android17EdgeToEdgeAppNotMistakenForFullscreen() {
-        // Edge-to-edge normal app with full screen APPLICATION window AND statusBarInsetVisible = true
         val edgeToEdgeInsetTrue = WindowSnapshotAnalyzer.analyze(
             screenBounds = pixel9Portrait,
             density = pixel9Density,
@@ -269,7 +332,6 @@ class EdgeTriggerEngineTest {
         assertFalse(edgeToEdgeInsetTrue.isFullscreen)
         assertTrue(EdgeTriggerGeometryCalculator.evaluate(EdgeTriggerConfig(), edgeToEdgeInsetTrue).leftStrip.isVisible)
 
-        // Fallback when statusBarInsetVisible is null but SYSTEM status bar window is present
         val edgeToEdgeSystemWindow = WindowSnapshotAnalyzer.analyze(
             screenBounds = pixel9Portrait,
             density = pixel9Density,
@@ -282,7 +344,6 @@ class EdgeTriggerEngineTest {
         )
         assertFalse(edgeToEdgeSystemWindow.isFullscreen)
 
-        // True immersive fullscreen (status bar hidden)
         val immersiveEnv = WindowSnapshotAnalyzer.analyze(
             screenBounds = pixel9Portrait,
             density = pixel9Density,
@@ -295,7 +356,6 @@ class EdgeTriggerEngineTest {
         assertFalse(suppressed.leftStrip.isVisible)
         assertEquals(StripSuppressionReason.FULLSCREEN, suppressed.leftStrip.suppressionReason)
 
-        // Opt-out autoHideInFullscreen = false keeps strips visible
         val overrideEval = EdgeTriggerGeometryCalculator.evaluate(EdgeTriggerConfig(autoHideInFullscreen = false), immersiveEnv)
         assertTrue(overrideEval.leftStrip.isVisible)
     }
@@ -314,7 +374,6 @@ class EdgeTriggerEngineTest {
             appExclusions = mapOf(telegramPkg to EdgeExclusionMode.LEFT_ONLY),
         )
 
-        // 1C slots + 5A LEFT_ONLY exclusion on Telegram
         val telegramEval = EdgeTriggerGeometryCalculator.evaluate(config, env(foregroundAppPackage = telegramPkg))
         assertEquals(EdgeRole.SLIDEBAR, telegramEval.leftStrip.role)
         assertEquals(PinnedSetSlot.LEFT, telegramEval.leftStrip.pinnedSetSlot)
@@ -324,7 +383,7 @@ class EdgeTriggerEngineTest {
         assertEquals(EdgeRole.SLIDE, telegramEval.rightStrip.role)
         assertEquals(PinnedSetSlot.RIGHT, telegramEval.rightStrip.pinnedSetSlot)
 
-        // Counterexample: Opening Gboard IME (matchingWindow = INPUT_METHOD) must NOT clobber Telegram
+        // Opening Gboard IME (matchingWindow = INPUT_METHOD) must NOT clobber Telegram
         val imeOpenPkg = WindowSnapshotAnalyzer.resolveForegroundAppPackage(
             currentForegroundPackage = telegramPkg,
             eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
@@ -338,29 +397,32 @@ class EdgeTriggerEngineTest {
         )
         assertEquals(telegramPkg, imeOpenPkg)
 
-        // Counterexample: Closing Gboard or popup where matchingWindow == null (eventWindowId = -1 or window already gone)
-        val imeClosingNoWindow = WindowSnapshotAnalyzer.resolveForegroundAppPackage(
-            currentForegroundPackage = telegramPkg,
-            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
-            eventWindowId = -1,
-            eventPackageName = gboardPkg,
-            windows = listOf(ObservedWindow(id = 10, kind = WindowKind.APPLICATION, bounds = pixel9Portrait)),
-            knownNonAppPackages = knownNonApps,
+        // Closing Gboard or popup where matchingWindow == null must NOT clobber Telegram
+        assertEquals(
+            telegramPkg,
+            WindowSnapshotAnalyzer.resolveForegroundAppPackage(
+                currentForegroundPackage = telegramPkg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                eventWindowId = -1,
+                eventPackageName = gboardPkg,
+                windows = listOf(ObservedWindow(id = 10, kind = WindowKind.APPLICATION, bounds = pixel9Portrait)),
+                knownNonAppPackages = knownNonApps,
+            ),
         )
-        assertEquals(telegramPkg, imeClosingNoWindow)
-
-        val imeRemovedWindow = WindowSnapshotAnalyzer.resolveForegroundAppPackage(
-            currentForegroundPackage = telegramPkg,
-            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
-            eventWindowId = 20,
-            eventPackageName = gboardPkg,
-            windows = emptyList(),
-            knownNonAppPackages = knownNonApps,
+        assertEquals(
+            telegramPkg,
+            WindowSnapshotAnalyzer.resolveForegroundAppPackage(
+                currentForegroundPackage = telegramPkg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                eventWindowId = 20,
+                eventPackageName = gboardPkg,
+                windows = emptyList(),
+                knownNonAppPackages = knownNonApps,
+            ),
         )
-        assertEquals(telegramPkg, imeRemovedWindow)
 
-        // CRITICAL COUNTEREXAMPLE (Ronda 3): When Gboard opens a real APPLICATION window (e.g. Gboard Settings),
-        // matchingWindow.kind == APPLICATION takes precedence over knownNonAppPackages and wakes up LEFT strip!
+        // When Gboard opens a real APPLICATION window (e.g. Gboard Settings), matchingWindow.kind == APPLICATION
+        // takes precedence over knownNonAppPackages and wakes up LEFT strip
         val gboardSettingsPkg = WindowSnapshotAnalyzer.resolveForegroundAppPackage(
             currentForegroundPackage = telegramPkg,
             eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
@@ -374,38 +436,40 @@ class EdgeTriggerEngineTest {
         assertTrue(gboardSettingsEval.leftStrip.isVisible)
         assertEquals(StripSuppressionReason.NONE, gboardSettingsEval.leftStrip.suppressionReason)
 
-        // Meanwhile, WindowKind.SYSTEM with gboardPkg still does not clobber
-        val gboardSystemIgnored = WindowSnapshotAnalyzer.resolveForegroundAppPackage(
-            currentForegroundPackage = telegramPkg,
-            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
-            eventWindowId = 31,
-            eventPackageName = gboardPkg,
-            windows = listOf(ObservedWindow(id = 31, kind = WindowKind.SYSTEM, bounds = ScreenRect(0, 1800, 1080, 2424))),
-            knownNonAppPackages = knownNonApps,
+        // WindowKind.SYSTEM with gboardPkg or user overlay does not clobber nor poison knownNonAppPackages
+        assertEquals(
+            telegramPkg,
+            WindowSnapshotAnalyzer.resolveForegroundAppPackage(
+                currentForegroundPackage = telegramPkg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                eventWindowId = 31,
+                eventPackageName = gboardPkg,
+                windows = listOf(ObservedWindow(id = 31, kind = WindowKind.SYSTEM, bounds = ScreenRect(0, 1800, 1080, 2424))),
+                knownNonAppPackages = knownNonApps,
+            ),
         )
-        assertEquals(telegramPkg, gboardSystemIgnored)
-
-        // WindowKind.SYSTEM overlay from a user app (chat head) does not clobber Telegram,
-        // and because it is not added to knownNonAppPackages, its real Activity later works even if matchingWindow == null
-        val afterSystemOverlay = WindowSnapshotAnalyzer.resolveForegroundAppPackage(
-            currentForegroundPackage = telegramPkg,
-            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
-            eventWindowId = 40,
-            eventPackageName = fbOverlayPkg,
-            windows = listOf(ObservedWindow(id = 40, kind = WindowKind.SYSTEM, bounds = ScreenRect(0, 200, 200, 400))),
-            knownNonAppPackages = knownNonApps,
+        assertEquals(
+            telegramPkg,
+            WindowSnapshotAnalyzer.resolveForegroundAppPackage(
+                currentForegroundPackage = telegramPkg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                eventWindowId = 40,
+                eventPackageName = fbOverlayPkg,
+                windows = listOf(ObservedWindow(id = 40, kind = WindowKind.SYSTEM, bounds = ScreenRect(0, 200, 200, 400))),
+                knownNonAppPackages = knownNonApps,
+            ),
         )
-        assertEquals(telegramPkg, afterSystemOverlay)
-
-        val fbRealActivityWithNullWindow = WindowSnapshotAnalyzer.resolveForegroundAppPackage(
-            currentForegroundPackage = telegramPkg,
-            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
-            eventWindowId = -1,
-            eventPackageName = fbOverlayPkg,
-            windows = emptyList(),
-            knownNonAppPackages = knownNonApps,
+        assertEquals(
+            fbOverlayPkg,
+            WindowSnapshotAnalyzer.resolveForegroundAppPackage(
+                currentForegroundPackage = telegramPkg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                eventWindowId = -1,
+                eventPackageName = fbOverlayPkg,
+                windows = emptyList(),
+                knownNonAppPackages = knownNonApps,
+            ),
         )
-        assertEquals(fbOverlayPkg, fbRealActivityWithNullWindow)
 
         // SystemUI and non-WINDOW_STATE_CHANGED events never clobber
         assertEquals(
@@ -433,7 +497,7 @@ class EdgeTriggerEngineTest {
 
         // RuntimeHub preserves lastExternalForegroundPackage across MainActivity visit
         val hub = EdgeTriggerRuntimeHub(ownPackageName = "com.switchr.app")
-        hub.onSessionConnected(sessionId = 1L, passthroughApiSupported = true)
+        hub.onSessionConnected(sessionId = 1L)
         val coordinator = EdgeTriggerOverlayCoordinator(
             sessionId = 1L,
             ownPackageName = "com.switchr.app",
@@ -445,7 +509,6 @@ class EdgeTriggerEngineTest {
                     evaluation: EdgeTriggerEvaluation,
                 ): OverlayApplyOutcome = OverlayApplyOutcome()
 
-                override fun clearPassthroughRegions() = Unit
                 override fun detachViews() = Unit
             },
         )
@@ -460,61 +523,11 @@ class EdgeTriggerEngineTest {
     }
 
     @Test
-    fun planAAndPlanBPartitionConservesExactAreaAcrossAllStripCombinations() {
-        val planAConfig = EdgeTriggerConfig(coexistenceMode = BackCoexistenceMode.PLAN_A_OVERLAY_EXCLUSION)
-        val planAEval = EdgeTriggerGeometryCalculator.evaluate(planAConfig, env())
-        assertFalse(planAEval.shouldApplyPassthroughRegion)
-        assertTrue(planAEval.passthroughRects.isEmpty())
-
-        val configs = listOf(
-            // Both visible, 0 dp buffer
-            EdgeTriggerConfig(
-                coexistenceMode = BackCoexistenceMode.PLAN_B_PASSTHROUGH_CALIBRATED,
-                planBBottomExtraBufferDp = 0,
-            ),
-            // Both visible, 48 dp buffer
-            EdgeTriggerConfig(
-                coexistenceMode = BackCoexistenceMode.PLAN_B_PASSTHROUGH_CALIBRATED,
-                planBBottomExtraBufferDp = 48,
-            ),
-            // Left only (Right disabled)
-            EdgeTriggerConfig(
-                rightEdge = EdgeBehaviorConfig(role = EdgeRole.DISABLED),
-                coexistenceMode = BackCoexistenceMode.PLAN_B_PASSTHROUGH_CALIBRATED,
-            ),
-            // Right only (Left excluded via 5A)
-            EdgeTriggerConfig(
-                coexistenceMode = BackCoexistenceMode.PLAN_B_PASSTHROUGH_CALIBRATED,
-                appExclusions = mapOf("org.telegram.messenger" to EdgeExclusionMode.LEFT_ONLY),
-            ),
-            // Neither visible (BOTH excluded)
-            EdgeTriggerConfig(
-                coexistenceMode = BackCoexistenceMode.PLAN_B_PASSTHROUGH_CALIBRATED,
-                appExclusions = mapOf("org.telegram.messenger" to EdgeExclusionMode.BOTH),
-            ),
-        )
-
-        val bottomThird = ScreenRect(0, 1616, 1080, 2424)
-        for (cfg in configs) {
-            val eval = EdgeTriggerGeometryCalculator.evaluate(cfg, env())
-            assertTrue(eval.shouldApplyPassthroughRegion)
-            val leftVisible = eval.leftStrip.bounds.takeIf { eval.leftStrip.isVisible }
-            val rightVisible = eval.rightStrip.bounds.takeIf { eval.rightStrip.isVisible }
-            assertExactPartition(pixel9Portrait, leftVisible, rightVisible, eval.passthroughRects)
-
-            // Confirm bottom 1/3 area is 100% covered by passthrough rects
-            val bottomCoveredArea = eval.passthroughRects.mapNotNull { it.intersect(bottomThird) }.sumOf { it.area }
-            assertEquals(bottomThird.area, bottomCoveredArea)
-        }
-    }
-
-    @Test
     fun swipeDetectorZonesMultipleMovesDriftAndNonFiniteCounterexamples() {
         val leftDetector = EdgeSwipeGestureDetector(EdgeSide.LEFT)
         val leftStrip = ScreenRect(0, 0, 53, 1616)
         val threshold = 36f
 
-        // TOP zone (< 1/3 = 808) with 20 MOVE events -> strictly 1 capture
         assertNull(leftDetector.onTouchEvent(TouchAction.DOWN, 10f, 300f, 100L, leftStrip, 2424, threshold))
         var captures = 0
         for (i in 1..20) {
@@ -537,7 +550,6 @@ class EdgeTriggerEngineTest {
         assertEquals(1, captures)
         assertNull(leftDetector.onTouchEvent(TouchAction.UP, 210f, 300f, 300L, leftStrip, 2424, threshold))
 
-        // UPPER_CENTER zone on RIGHT edge
         val rightDetector = EdgeSwipeGestureDetector(EdgeSide.RIGHT)
         val rightStrip = ScreenRect(1027, 0, 1080, 1616)
         assertNull(rightDetector.onTouchEvent(TouchAction.DOWN, 1070f, 1200f, 400L, rightStrip, 2424, threshold))
@@ -545,22 +557,18 @@ class EdgeTriggerEngineTest {
         assertEquals(VerticalHitZone.UPPER_CENTER, upperCenter?.verticalZone)
         assertNull(rightDetector.onTouchEvent(TouchAction.CANCEL, 1020f, 1205f, 450L, rightStrip, 2424, threshold))
 
-        // CENTER zone (>= 2/3)
         assertNull(rightDetector.onTouchEvent(TouchAction.DOWN, 1070f, 1616f, 500L, rightStrip, 2424, threshold))
         val center = rightDetector.onTouchEvent(TouchAction.MOVE, 1020f, 1616f, 532L, rightStrip, 2424, threshold)
         assertEquals(VerticalHitZone.CENTER, center?.verticalZone)
         rightDetector.onTouchEvent(TouchAction.UP, 1020f, 1616f, 550L, rightStrip, 2424, threshold)
 
-        // Vertical scroll drift cancels gesture even if later moving inward
         assertNull(leftDetector.onTouchEvent(TouchAction.DOWN, 20f, 500f, 600L, leftStrip, 2424, threshold))
         assertNull(leftDetector.onTouchEvent(TouchAction.MOVE, 22f, 580f, 616L, leftStrip, 2424, threshold))
         assertNull(leftDetector.onTouchEvent(TouchAction.MOVE, 120f, 580f, 632L, leftStrip, 2424, threshold))
         leftDetector.onTouchEvent(TouchAction.UP, 120f, 580f, 640L, leftStrip, 2424, threshold)
 
-        // Non-finite counterexamples: NaN / Infinity / non-positive threshold must return null and reset safely
         assertNull(leftDetector.onTouchEvent(TouchAction.DOWN, 10f, 400f, 700L, leftStrip, 2424, threshold))
         assertNull(leftDetector.onTouchEvent(TouchAction.MOVE, Float.NaN, 400f, 710L, leftStrip, 2424, threshold))
-        // Tracking was reset by NaN, so subsequent MOVE without DOWN does not fire
         assertNull(leftDetector.onTouchEvent(TouchAction.MOVE, 90f, 400f, 720L, leftStrip, 2424, threshold))
         assertNull(leftDetector.onTouchEvent(TouchAction.DOWN, Float.POSITIVE_INFINITY, 400f, 730L, leftStrip, 2424, threshold))
         assertNull(leftDetector.onTouchEvent(TouchAction.DOWN, 10f, Float.NEGATIVE_INFINITY, 740L, leftStrip, 2424, threshold))
@@ -570,7 +578,6 @@ class EdgeTriggerEngineTest {
 
     @Test
     fun modelsCanonicalEqualityValidationDefensiveCopiesAndBridgeFaultIsolation() {
-        // Canonical normalization of EdgeExclusionMode.NONE
         val defaultCfg = EdgeTriggerConfig()
         val withNoneCfg = EdgeTriggerConfig(appExclusions = mapOf("org.telegram.messenger" to EdgeExclusionMode.NONE))
         val copiedNoneCfg = defaultCfg.copy(appExclusions = mapOf("com.android.chrome" to EdgeExclusionMode.NONE))
@@ -579,7 +586,6 @@ class EdgeTriggerEngineTest {
         assertEquals(defaultCfg, copiedNoneCfg)
         assertTrue(withNoneCfg.appExclusions.isEmpty())
 
-        // Defensive copy immunity against external collection mutations
         val externalExclusions = mutableMapOf("org.telegram.messenger" to EdgeExclusionMode.LEFT_ONLY)
         val cfg = EdgeTriggerConfig(appExclusions = externalExclusions)
         externalExclusions["com.android.chrome"] = EdgeExclusionMode.BOTH
@@ -587,17 +593,25 @@ class EdgeTriggerEngineTest {
         assertEquals(EdgeExclusionMode.LEFT_ONLY, cfg.exclusionForPackage("org.telegram.messenger"))
         assertEquals(EdgeExclusionMode.NONE, cfg.exclusionForPackage("com.android.chrome"))
 
-        val externalRects = mutableListOf(ScreenRect(0, 1616, 1080, 2424))
-        val diag = EdgeTriggerDiagnosticsState(passthroughRects = externalRects)
-        externalRects.clear()
-        assertEquals(1, diag.passthroughRects.size)
+        val externalSwipes = mutableListOf(
+            EdgeSwipeRecord(1L, EdgeSide.LEFT, EdgeRole.SLIDE, 0.3f, 0.2f, VerticalHitZone.TOP, 40f, 12L),
+        )
+        val diag = EdgeTriggerDiagnosticsState(recentSwipes = externalSwipes)
+        externalSwipes.clear()
+        assertEquals(1, diag.recentSwipes.size)
 
-        // Validation failures
+        // Validation failures across profile, config, record, and diagnostics
         assertThrowsIllegalArgument("inverted ScreenRect") { ScreenRect(10, 0, 5, 10) }
         assertThrowsIllegalArgument("NaN topOffsetFraction") { OrientationTriggerProfile(topOffsetFraction = Float.NaN) }
-        assertThrowsIllegalArgument("sum > 1.0") { OrientationTriggerProfile(topOffsetFraction = 0.6f, heightFraction = 0.6f) }
+        assertThrowsIllegalArgument("topOffsetFraction > 0.90f") { OrientationTriggerProfile(topOffsetFraction = 0.91f) }
+        assertThrowsIllegalArgument("standardHeightDp < 48") { OrientationTriggerProfile(standardHeightDp = 47) }
+        assertThrowsIllegalArgument("standardHeightDp > 200") { OrientationTriggerProfile(standardHeightDp = 201) }
+        assertThrowsIllegalArgument("extendedHeightFraction < 0.10f") { OrientationTriggerProfile(extendedHeightFraction = 0.09f) }
+        assertThrowsIllegalArgument("extendedHeightFraction > 1.0f") { OrientationTriggerProfile(extendedHeightFraction = 1.01f) }
+        assertThrowsIllegalArgument("thicknessDp < 8") { OrientationTriggerProfile(thicknessDp = 7) }
         assertThrowsIllegalArgument("thicknessDp > 64") { OrientationTriggerProfile(thicknessDp = 65) }
-        assertThrowsIllegalArgument("buffer > 120") { EdgeTriggerConfig(planBBottomExtraBufferDp = 121) }
+        assertThrowsIllegalArgument("imeBackGapDp < 0") { EdgeTriggerConfig(imeBackGapDp = -1) }
+        assertThrowsIllegalArgument("imeBackGapDp > 200") { EdgeTriggerConfig(imeBackGapDp = 201) }
         assertThrowsIllegalArgument("blank exclusion key") {
             EdgeTriggerConfig(appExclusions = mapOf("   " to EdgeExclusionMode.NONE))
         }
@@ -610,12 +624,15 @@ class EdgeTriggerEngineTest {
         assertThrowsIllegalArgument("DiagnosticsState NaN density") {
             EdgeTriggerDiagnosticsState(density = Float.NaN)
         }
+        assertThrowsIllegalArgument("DiagnosticsState negative imeBackGapDp") {
+            EdgeTriggerDiagnosticsState(imeBackGapDp = -1)
+        }
 
-        // Failed updateConfig must leave existing config intact
+        // Failed updateConfig leaves existing config intact
         val hub = EdgeTriggerRuntimeHub()
         val initial = hub.configFlow.value
         assertThrowsIllegalArgument("invalid updateConfig") {
-            hub.updateConfig { it.copy(planBBottomExtraBufferDp = 200) }
+            hub.updateConfig { it.copy(imeBackGapDp = 250) }
         }
         assertEquals(initial, hub.configFlow.value)
 
@@ -630,15 +647,11 @@ class EdgeTriggerEngineTest {
                 throw IllegalStateException("WindowManager died")
             }
 
-            override fun clearPassthroughRegions() {
-                throw IllegalStateException("Binder dead on clear")
-            }
-
             override fun detachViews() {
                 throw IllegalStateException("View already detached")
             }
         }
-        hub.onSessionConnected(sessionId = 1L, passthroughApiSupported = true)
+        hub.onSessionConnected(sessionId = 1L)
         val coordinator = EdgeTriggerOverlayCoordinator(
             sessionId = 1L,
             runtimeHub = hub,
@@ -651,8 +664,8 @@ class EdgeTriggerEngineTest {
         assertEquals(StripSuppressionReason.ATTACHMENT_FAILED, hub.diagnosticsFlow.value.leftStrip.suppressionReason)
         assertEquals(StripSuppressionReason.ATTACHMENT_FAILED, hub.diagnosticsFlow.value.rightStrip.suppressionReason)
 
-        coordinator.teardown(clearPassthrough = true)
-        assertEquals(3, loggedErrors.size)
+        coordinator.teardown()
+        assertEquals(2, loggedErrors.size)
     }
 
     private class FakeStripView {
@@ -705,7 +718,7 @@ class EdgeTriggerEngineTest {
         )
 
         val hub = EdgeTriggerRuntimeHub()
-        hub.onSessionConnected(sessionId = 1L, passthroughApiSupported = true)
+        hub.onSessionConnected(sessionId = 1L)
 
         val bridge = object : OverlayStripPlatformBridge {
             override fun applyOverlayState(
@@ -738,12 +751,8 @@ class EdgeTriggerEngineTest {
                 return OverlayApplyOutcome(
                     leftAttachmentFailed = failed,
                     rightAttachmentFailed = false,
-                    passthroughApiSupported = true,
-                    passthroughApplied = false,
                 )
             }
-
-            override fun clearPassthroughRegions() = Unit
 
             override fun detachViews() {
                 synchronizer.detach(EdgeSide.LEFT.name)
@@ -773,28 +782,32 @@ class EdgeTriggerEngineTest {
     @Test
     fun stripOverlaySynchronizerUpdateLayoutFailureRollsBackAndRecoversOnIdenticalBounds() {
         val harness = createSynchronizerHarness()
-        val config = EdgeTriggerConfig(imeBehavior = ImeBehavior.TRIM_ABOVE_IME)
+        val config = EdgeTriggerConfig(
+            portraitProfile = OrientationTriggerProfile(topOffsetFraction = 0.45f),
+            imeBehavior = ImeBehavior.TRIM_ABOVE_IME,
+            imeBackGapDp = 100,
+        )
 
-        // 1. Initial attach succeeds with full 2/3 height (1616 px)
+        // 1. Initial attach succeeds with 200 dp height (1090..1615)
         harness.coordinator.evaluateAndApply(env(), config)
         val initialLp = harness.synchronizer.committedParams!!
         assertEquals(1, harness.getAddCalls())
         assertEquals(0, harness.getUpdateCalls())
-        assertEquals(StripWindowLayout(0, 0, 53, 1616), initialLp.layout)
+        assertEquals(StripWindowLayout(0, 1090, 53, 525), initialLp.layout)
         assertTrue(harness.fakeView.visible)
         assertEquals(1, harness.fakeView.applyStateCallCount)
         assertFalse(harness.synchronizer.needsLayoutSync)
         assertEquals(StripSuppressionReason.NONE, harness.hub.diagnosticsFlow.value.leftStrip.suppressionReason)
 
-        // 2. Geometry changes (IME trims to 1400 px) and updateViewLayout throws
+        // 2. Geometry shifts up on IME (imeTop=1500 -> 712..1237) and updateViewLayout throws
         harness.setThrowOnUpdate(true)
-        val imeEnv = env(isImeVisible = true, imeBounds = ScreenRect(0, 1400, 1080, 2424))
+        val imeEnv = env(isImeVisible = true, imeBounds = ScreenRect(0, 1500, 1080, 2424))
         harness.coordinator.evaluateAndApply(imeEnv, config)
 
         assertEquals(1, harness.getUpdateCalls())
         assertEquals(1, harness.errors.size)
         assertSame(initialLp, harness.synchronizer.committedParams)
-        assertEquals(StripWindowLayout(0, 0, 53, 1616), harness.synchronizer.committedParams?.layout)
+        assertEquals(StripWindowLayout(0, 1090, 53, 525), harness.synchronizer.committedParams?.layout)
         assertFalse(harness.fakeView.visible)
         assertEquals(1, harness.fakeView.exclusionClearedCount)
         assertEquals(1, harness.fakeView.applyStateCallCount)
@@ -811,7 +824,7 @@ class EdgeTriggerEngineTest {
         assertEquals(2, harness.getUpdateCalls())
         val updatedLp = harness.synchronizer.committedParams!!
         assertNotSame(initialLp, updatedLp)
-        assertEquals(StripWindowLayout(0, 0, 53, 1400), updatedLp.layout)
+        assertEquals(StripWindowLayout(0, 712, 53, 525), updatedLp.layout)
         assertTrue(harness.fakeView.visible)
         assertEquals(2, harness.fakeView.applyStateCallCount)
         assertEquals(2, harness.fakeView.applyStateWhileVisibleCount)
@@ -819,7 +832,7 @@ class EdgeTriggerEngineTest {
         assertEquals(StripSuppressionReason.NONE, harness.hub.diagnosticsFlow.value.leftStrip.suppressionReason)
 
         // 4. Detach cleans up attached state cleanly
-        harness.coordinator.teardown(clearPassthrough = true)
+        harness.coordinator.teardown()
         assertEquals(1, harness.getDetachCalls())
         assertNull(harness.synchronizer.view)
         assertNull(harness.synchronizer.committedParams)
@@ -832,7 +845,7 @@ class EdgeTriggerEngineTest {
         val harness = createSynchronizerHarness()
         val config = EdgeTriggerConfig(imeBehavior = ImeBehavior.HIDE)
 
-        // 1. Initial attach succeeds
+        // 1. Initial attach succeeds (533..1058)
         harness.coordinator.evaluateAndApply(env(), config)
         val initialLp = harness.synchronizer.committedParams!!
         assertTrue(harness.fakeView.visible)
@@ -847,7 +860,7 @@ class EdgeTriggerEngineTest {
         assertEquals(1, harness.fakeView.exclusionClearedCount)
         assertSame(initialLp, harness.synchronizer.committedParams)
 
-        // 3. IME closes (identical bounds 0,0,53,1616), transient updateViewLayout failure during GONE -> VISIBLE
+        // 3. IME closes (identical bounds 0,533,53,525), transient updateViewLayout failure during GONE -> VISIBLE
         harness.setThrowOnUpdate(true)
         harness.coordinator.evaluateAndApply(env(), config)
 
@@ -872,68 +885,5 @@ class EdgeTriggerEngineTest {
         assertEquals(2, harness.fakeView.applyStateWhileVisibleCount)
         assertFalse(harness.synchronizer.needsLayoutSync)
         assertEquals(StripSuppressionReason.NONE, harness.hub.diagnosticsFlow.value.leftStrip.suppressionReason)
-    }
-
-    @Test
-    fun passthroughRegionTransactionRollbackAndIndependentClearCounterexamples() {
-        // Case A: apply rolls back gesture detection when touch exploration throws
-        var rollbackCalls = 0
-        try {
-            PassthroughRegionTransaction.apply(
-                applyGestureDetection = { },
-                applyTouchExploration = { throw IllegalStateException("touch failed") },
-                rollbackGestureDetection = { rollbackCalls++ },
-            )
-            fail("Expected IllegalStateException from apply")
-        } catch (e: IllegalStateException) {
-            assertEquals("touch failed", e.message)
-        }
-        assertEquals(1, rollbackCalls)
-
-        // Case B: rollback exception is added as suppressed and never masks primary exception
-        try {
-            PassthroughRegionTransaction.apply(
-                applyGestureDetection = { },
-                applyTouchExploration = { throw IllegalStateException("primary touch") },
-                rollbackGestureDetection = { throw IllegalArgumentException("rollback failed") },
-            )
-            fail("Expected primary IllegalStateException")
-        } catch (e: IllegalStateException) {
-            assertEquals("primary touch", e.message)
-            assertEquals(1, e.suppressed.size)
-            assertTrue(e.suppressed[0] is IllegalArgumentException)
-            assertEquals("rollback failed", e.suppressed[0].message)
-        }
-
-        // Case C: clear invokes touch exploration clear even when gesture detection clear throws
-        var touchClearCalls = 0
-        try {
-            PassthroughRegionTransaction.clear(
-                clearGestureDetection = { throw IllegalStateException("gesture clear failed") },
-                clearTouchExploration = { touchClearCalls++ },
-            )
-            fail("Expected IllegalStateException from clear")
-        } catch (e: IllegalStateException) {
-            assertEquals("gesture clear failed", e.message)
-        }
-        assertEquals(1, touchClearCalls)
-
-        // Case D: clear invokes both and suppresses secondary failure if both throw
-        var secondTouchClearCalls = 0
-        try {
-            PassthroughRegionTransaction.clear(
-                clearGestureDetection = { throw IllegalStateException("gesture clear failed") },
-                clearTouchExploration = {
-                    secondTouchClearCalls++
-                    throw IllegalArgumentException("touch clear failed")
-                },
-            )
-            fail("Expected first IllegalStateException from clear")
-        } catch (e: IllegalStateException) {
-            assertEquals("gesture clear failed", e.message)
-            assertEquals(1, secondTouchClearCalls)
-            assertEquals(1, e.suppressed.size)
-            assertTrue(e.suppressed[0] is IllegalArgumentException)
-        }
     }
 }
