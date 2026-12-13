@@ -98,6 +98,7 @@ internal object IconPackMruPrewarmCoordinator {
                         themedMonochromeFallback = iconSnap.themedMonochromeFallback,
                         overrides = iconSnap.overrides,
                         calendarTag = iconPackRepo.currentCalendarTag(),
+                        activeMonochromePalette = iconSnap.activeMonochromePalette,
                     )
                 }
             }
@@ -179,6 +180,9 @@ class IconPackRepository<TBitmap>(
     private var isHydrated: Boolean = false
     private var isPersistenceDegraded: Boolean = false
     private var committedConfig: IconPackPersistedConfig = IconPackPersistedConfig()
+    @Volatile
+    private var volatileThemedMonochromeFallback: Boolean = false
+    private var activeMonochromePalette: MonochromePalette? = null
     private var installedPacks: List<IconPackInfo> = emptyList()
     private var activeFilter: AppFilterDefinition = AppFilterDefinition.EMPTY
     private var searchableDrawables: Set<String> = emptySet()
@@ -215,6 +219,18 @@ class IconPackRepository<TBitmap>(
             return null
         }
 
+        val keyMonoToken = IconCacheKey.extractMonochromeToken(candidateKey.packIdentity)
+        if (volatileThemedMonochromeFallback) {
+            val currentToken = safeResolveMonochromePalette().cacheToken
+            if (keyMonoToken != currentToken) {
+                memoryCache.remove(candidateKey)
+                return null
+            }
+        } else if (keyMonoToken != null) {
+            memoryCache.remove(candidateKey)
+            return null
+        }
+
         val hit = memoryCache.get(candidateKey) ?: return null
         return hit.copy(cacheTier = CacheHitTier.RAM_HIT)
     }
@@ -223,6 +239,28 @@ class IconPackRepository<TBitmap>(
         recordIoThreadCheck()
         stateMutex.withLock {
             ensureHydratedLocked()
+            mutableState.value
+        }
+    }
+
+    suspend fun refreshSystemThemePalette(): IconPackRuntimeSnapshot = withContext(ioDispatcher) {
+        recordIoThreadCheck()
+        stateMutex.withLock {
+            if (!isHydrated) {
+                ensureHydratedLocked()
+                return@withLock mutableState.value
+            }
+
+            val nextPalette = if (committedConfig.themedMonochromeFallback) {
+                safeResolveMonochromePalette()
+            } else {
+                null
+            }
+            if (nextPalette != activeMonochromePalette) {
+                activeMonochromePalette = nextPalette
+                invalidateGlobalLocked()
+                publishSnapshotLocked()
+            }
             mutableState.value
         }
     }
@@ -291,9 +329,21 @@ class IconPackRepository<TBitmap>(
                 }
             }
 
-            if (globalInvalidated) {
+            val nextPalette = if (nextConfig.themedMonochromeFallback) {
+                safeResolveMonochromePalette()
+            } else {
+                null
+            }
+            val paletteChanged = nextPalette != activeMonochromePalette
+            if (paletteChanged) {
+                activeMonochromePalette = nextPalette
+            }
+
+            if (globalInvalidated || paletteChanged) {
                 invalidateGlobalLocked()
-                diskCache.invalidateAll()
+                if (globalInvalidated) {
+                    diskCache.invalidateAll()
+                }
             }
 
             publishSnapshotLocked()
@@ -371,8 +421,13 @@ class IconPackRepository<TBitmap>(
                     return@withLock IconPackMutationResult.PersistenceFailed("hydration_read_failed")
                 }
 
+                val nextPalette = if (enabled) safeResolveMonochromePalette() else null
                 val candidate = committedConfig.copy(themedMonochromeFallback = enabled)
                 if (candidate == committedConfig && !isPersistenceDegraded) {
+                    if (nextPalette != activeMonochromePalette) {
+                        activeMonochromePalette = nextPalette
+                        invalidateGlobalLocked()
+                    }
                     publishSnapshotLocked()
                     return@withLock IconPackMutationResult.Committed
                 }
@@ -389,9 +444,10 @@ class IconPackRepository<TBitmap>(
                 }
 
                 committedConfig = candidate
+                volatileThemedMonochromeFallback = enabled
+                activeMonochromePalette = nextPalette
                 isPersistenceDegraded = false
                 invalidateGlobalLocked()
-                diskCache.invalidateAll()
                 publishSnapshotLocked()
                 IconPackMutationResult.Committed
             }
@@ -662,11 +718,20 @@ class IconPackRepository<TBitmap>(
 
                 val calendarTag = if (calendarRule != null) todayTag else IconCacheKey.STATIC_CALENDAR_TAG
                 val mono = committedConfig.themedMonochromeFallback
-                val packIdentity = if (activePack == null || effectiveOverride is AppIconOverride.ForceSystemDefault) {
-                    if (mono) "SYS_MONO" else "SYS_STD"
-                } else {
-                    "PACK:$activePack@$activePackVer:s=${activeFilter.scaleFactor.toRawBits()}:m=${if (mono) 1 else 0}"
+                val capturedPalette = if (mono) safeResolveMonochromePalette() else null
+                if (capturedPalette != activeMonochromePalette) {
+                    activeMonochromePalette = capturedPalette
+                    invalidateGlobalLocked()
+                    publishSnapshotLocked()
                 }
+                val packIdentity = IconCacheKey.buildPackIdentity(
+                    activePackPackageName = activePack,
+                    activePackVersionCode = activePackVer,
+                    scaleFactorRawBits = activeFilter.scaleFactor.toRawBits(),
+                    forceSystemOverride = effectiveOverride is AppIconOverride.ForceSystemDefault,
+                    themedMonochromeFallback = mono,
+                    monochromePalette = capturedPalette,
+                )
                 val overrideIdentity = IconCacheKey.overrideIdentityFor(effectiveOverride, activePack)
 
                 val cacheKey = IconCacheKey(
@@ -713,6 +778,7 @@ class IconPackRepository<TBitmap>(
                                 capturedFilter = capturedFilter,
                                 effectiveOverride = effectiveOverride,
                                 themedMonochrome = mono,
+                                capturedMonochromePalette = capturedPalette,
                                 calendarRule = calendarRule,
                             )
                         } finally {
@@ -921,6 +987,7 @@ class IconPackRepository<TBitmap>(
         capturedFilter: AppFilterDefinition,
         effectiveOverride: AppIconOverride?,
         themedMonochrome: Boolean,
+        capturedMonochromePalette: MonochromePalette?,
         calendarRule: CalendarIconRule?,
     ): CachedAppIcon<TBitmap>? {
         val capturedKey = token.cacheKey
@@ -956,6 +1023,7 @@ class IconPackRepository<TBitmap>(
             capturedFilter = capturedFilter,
             effectiveOverride = effectiveOverride,
             themedMonochrome = themedMonochrome,
+            capturedMonochromePalette = capturedMonochromePalette,
             calendarRule = calendarRule,
         ) ?: return null
 
@@ -1027,13 +1095,19 @@ class IconPackRepository<TBitmap>(
         capturedFilter: AppFilterDefinition,
         effectiveOverride: AppIconOverride?,
         themedMonochrome: Boolean,
+        capturedMonochromePalette: MonochromePalette?,
         calendarRule: CalendarIconRule?,
     ): ColdRawResolution<TBitmap>? {
         var overrideFallbackActive = false
 
         when (effectiveOverride) {
             AppIconOverride.ForceSystemDefault -> {
-                val sysRaw = safeLoadSystemIcon(pkg, normActivity, themedMonochrome) ?: return null
+                val sysRaw = safeLoadSystemIcon(
+                    packageName = pkg,
+                    activityName = normActivity,
+                    preferMonochrome = themedMonochrome,
+                    monochromePalette = capturedMonochromePalette,
+                ) ?: return null
                 return ColdRawResolution(
                     raw = sysRaw,
                     origin = IconResolutionOrigin.OVERRIDE_SYSTEM,
@@ -1089,7 +1163,12 @@ class IconPackRepository<TBitmap>(
                 }
             }
 
-            val baseIcon = safeLoadSystemIcon(pkg, normActivity, themedMonochrome) ?: return null
+            val baseIcon = safeLoadSystemIcon(
+                packageName = pkg,
+                activityName = normActivity,
+                preferMonochrome = themedMonochrome,
+                monochromePalette = capturedMonochromePalette,
+            ) ?: return null
             if (capturedFilter.hasCompositionLayers) {
                 val backName = IconCompositionPlanner.selectDeterministic(capturedFilter.iconBacks, pkg)
                 val maskName = IconCompositionPlanner.selectDeterministic(capturedFilter.iconMasks, pkg)
@@ -1148,7 +1227,12 @@ class IconPackRepository<TBitmap>(
             )
         }
 
-        val fallbackRaw = safeLoadSystemIcon(pkg, normActivity, themedMonochrome) ?: return null
+        val fallbackRaw = safeLoadSystemIcon(
+            packageName = pkg,
+            activityName = normActivity,
+            preferMonochrome = themedMonochrome,
+            monochromePalette = capturedMonochromePalette,
+        ) ?: return null
         return ColdRawResolution(
             raw = fallbackRaw,
             origin = IconResolutionOrigin.SYSTEM_FALLBACK,
@@ -1203,6 +1287,12 @@ class IconPackRepository<TBitmap>(
         }
 
         committedConfig = reconciled
+        volatileThemedMonochromeFallback = reconciled.themedMonochromeFallback
+        activeMonochromePalette = if (reconciled.themedMonochromeFallback) {
+            safeResolveMonochromePalette()
+        } else {
+            null
+        }
         val survivingActive = reconciled.activePackPackageName
         if (survivingActive != null) {
             activeFilter = safeLoadAppFilter(survivingActive)
@@ -1322,6 +1412,11 @@ class IconPackRepository<TBitmap>(
                 uiThreadIoViolations = uiThreadIoViolationCount.get(),
             ),
             generation = snapshotGeneration,
+            activeMonochromePalette = if (isHydrated && committedConfig.themedMonochromeFallback) {
+                activeMonochromePalette
+            } else {
+                null
+            },
         )
         mutableState.value = snapshot
         onSnapshotPublished(snapshot)
@@ -1398,12 +1493,28 @@ class IconPackRepository<TBitmap>(
         null
     }
 
+    private fun safeResolveMonochromePalette(): MonochromePalette = try {
+        systemGateway.resolveMonochromePalette()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        onErrorLogger("Failed resolving monochrome palette", e)
+        MonochromePalette.DEFAULT_LIGHT
+    }
+
     private fun safeLoadSystemIcon(
         packageName: String,
         activityName: String?,
         preferMonochrome: Boolean,
+        monochromePalette: MonochromePalette?,
     ): RawBitmapData<TBitmap>? = try {
-        systemGateway.loadSystemAppIcon(packageName, activityName, targetIconSizePx, preferMonochrome)
+        systemGateway.loadSystemAppIcon(
+            packageName = packageName,
+            activityName = activityName,
+            targetSizePx = targetIconSizePx,
+            preferMonochrome = preferMonochrome,
+            monochromePalette = monochromePalette,
+        )
     } catch (e: Exception) {
         onErrorLogger("Failed loading system icon for $packageName", e)
         null

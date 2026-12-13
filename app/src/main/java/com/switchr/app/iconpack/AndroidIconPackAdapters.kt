@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ResolveInfo
+import android.content.res.Configuration
 import android.content.res.Resources
 import android.content.res.XmlResourceParser
 import android.graphics.Bitmap
@@ -525,11 +526,33 @@ internal class AndroidSystemAppIconGateway(
         info.longVersionCode
     }.getOrNull()
 
+    override fun resolveMonochromePalette(): MonochromePalette {
+        val isNight = isSystemInNightMode()
+        return if (isNight) {
+            val bg = runCatching {
+                appContext.getColor(android.R.color.system_accent1_800)
+            }.getOrDefault(MonochromePalette.DEFAULT_DARK_BG_ARGB) or OPAQUE_ALPHA_MASK
+            val fg = runCatching {
+                appContext.getColor(android.R.color.system_accent1_200)
+            }.getOrDefault(MonochromePalette.DEFAULT_DARK_FG_ARGB) or OPAQUE_ALPHA_MASK
+            MonochromePalette(backgroundArgb = bg, foregroundArgb = fg)
+        } else {
+            val bg = runCatching {
+                appContext.getColor(android.R.color.system_accent1_100)
+            }.getOrDefault(MonochromePalette.DEFAULT_LIGHT_BG_ARGB) or OPAQUE_ALPHA_MASK
+            val fg = runCatching {
+                appContext.getColor(android.R.color.system_accent1_700)
+            }.getOrDefault(MonochromePalette.DEFAULT_LIGHT_FG_ARGB) or OPAQUE_ALPHA_MASK
+            MonochromePalette(backgroundArgb = bg, foregroundArgb = fg)
+        }
+    }
+
     override fun loadSystemAppIcon(
         packageName: String,
         activityName: String?,
         targetSizePx: Int,
         preferMonochrome: Boolean,
+        monochromePalette: MonochromePalette?,
     ): RawBitmapData<Bitmap>? {
         val pm = runCatching { appContext.packageManager }.getOrNull() ?: return null
         val normComp = ComponentInfoParser.normalizeComponentOrNull(packageName, activityName)
@@ -549,15 +572,10 @@ internal class AndroidSystemAppIconGateway(
         ) {
             val mono = rawDrawable.monochrome
             if (mono != null) {
-                val bgColor = runCatching {
-                    appContext.getColor(android.R.color.system_accent1_100)
-                }.getOrDefault(0xFFDDE3EA.toInt())
-                val fgColor = runCatching {
-                    appContext.getColor(android.R.color.system_accent1_700)
-                }.getOrDefault(0xFF1E3A5F.toInt())
+                val palette = monochromePalette ?: resolveMonochromePalette()
                 val tintedFg = mono.constantState?.newDrawable()?.mutate() ?: mono.mutate()
-                tintedFg.setTint(fgColor)
-                AdaptiveIconDrawable(ColorDrawable(bgColor), tintedFg)
+                tintedFg.setTint(palette.foregroundArgb)
+                AdaptiveIconDrawable(ColorDrawable(palette.backgroundArgb), tintedFg)
             } else {
                 rawDrawable
             }
@@ -566,5 +584,22 @@ internal class AndroidSystemAppIconGateway(
         }
 
         return AndroidDrawableRasterizer.rasterize(themedOrBaseDrawable, targetSizePx)
+    }
+
+    private fun isSystemInNightMode(): Boolean {
+        val appNight = runCatching {
+            appContext.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        }.getOrNull()
+        if (appNight == Configuration.UI_MODE_NIGHT_YES) return true
+        if (appNight == Configuration.UI_MODE_NIGHT_NO) return false
+
+        val sysNight = runCatching {
+            Resources.getSystem().configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        }.getOrNull()
+        return sysNight == Configuration.UI_MODE_NIGHT_YES
+    }
+
+    private companion object {
+        const val OPAQUE_ALPHA_MASK: Int = 0xFF000000.toInt()
     }
 }

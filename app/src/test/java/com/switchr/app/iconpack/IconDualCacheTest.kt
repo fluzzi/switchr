@@ -248,4 +248,90 @@ class IconDualCacheTest {
         val header = ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(0xFF336699.toInt())
         assertEquals(4, header.capacity())
     }
+
+    @Test
+    fun monochromePaletteTokenAndPackIdentityDifferentiateLightDarkAndWallpapers() {
+        assertEquals("ffdde3ea_ff1e3a5f", MonochromePalette.DEFAULT_LIGHT.cacheToken)
+        assertEquals("ff233041_ffc4dcff", MonochromePalette.DEFAULT_DARK.cacheToken)
+
+        val highBitPalette = MonochromePalette(
+            backgroundArgb = 0x80000001.toInt(),
+            foregroundArgb = 0x0000000F,
+        )
+        assertEquals("80000001_0000000f", highBitPalette.cacheToken)
+        assertTrue(Regex("^[0-9a-f]{8}_[0-9a-f]{8}$").matches(highBitPalette.cacheToken))
+
+        val lightA = MonochromePalette(0xFFCCE5FF.toInt(), 0xFF0055CC.toInt())
+        val darkA = MonochromePalette(0xFF3E1F0D.toInt(), 0xFFFFB480.toInt())
+        val lightB = MonochromePalette(0xFFC8F7DC.toInt(), 0xFF0D7A43.toInt())
+        val darkB = MonochromePalette(0xFF28193D.toInt(), 0xFFD9C2FF.toInt())
+        val scaleBits = 1.0f.toRawBits()
+
+        // When themedMonochromeFallback == false, packIdentity stays invariant across palettes
+        assertEquals(
+            "SYS_STD",
+            IconCacheKey.buildPackIdentity(null, null, scaleBits, false, false, lightA),
+        )
+        assertEquals(
+            "SYS_STD",
+            IconCacheKey.buildPackIdentity(null, null, scaleBits, false, false, darkA),
+        )
+        assertEquals(
+            "SYS_STD",
+            IconCacheKey.buildPackIdentity("com.pack.a", 7L, scaleBits, true, false, darkB),
+        )
+        assertEquals(
+            "PACK:com.pack.a@7:s=$scaleBits:m=0",
+            IconCacheKey.buildPackIdentity("com.pack.a", 7L, scaleBits, false, false, lightA),
+        )
+        assertEquals(
+            "PACK:com.pack.a@7:s=$scaleBits:m=0",
+            IconCacheKey.buildPackIdentity("com.pack.a", 7L, scaleBits, false, false, darkB),
+        )
+        assertNull(IconCacheKey.extractMonochromeToken("SYS_STD"))
+        assertNull(IconCacheKey.extractMonochromeToken("PACK:com.pack.a@7:s=$scaleBits:m=0"))
+        assertNull(IconCacheKey.extractMonochromeToken("SYS_MONO:"))
+        assertNull(IconCacheKey.extractMonochromeToken("PACK:com.pack.a@7:s=$scaleBits:m=1:"))
+
+        // When themedMonochromeFallback == true, all 4 palettes diverge deterministically
+        val sysIdentities = listOf(lightA, darkA, lightB, darkB).map { pal ->
+            IconCacheKey.buildPackIdentity(null, null, scaleBits, false, true, pal)
+        }
+        assertEquals(4, sysIdentities.toSet().size)
+        assertEquals("SYS_MONO:${lightA.cacheToken}", sysIdentities[0])
+        assertEquals(lightA.cacheToken, IconCacheKey.extractMonochromeToken(sysIdentities[0]))
+        assertEquals(darkA.cacheToken, IconCacheKey.extractMonochromeToken(sysIdentities[1]))
+
+        val packIdentities = listOf(lightA, darkA, lightB, darkB).map { pal ->
+            IconCacheKey.buildPackIdentity("com.pack.a", 7L, scaleBits, false, true, pal)
+        }
+        assertEquals(4, packIdentities.toSet().size)
+        assertEquals("PACK:com.pack.a@7:s=$scaleBits:m=1:${lightB.cacheToken}", packIdentities[2])
+        assertEquals(lightB.cacheToken, IconCacheKey.extractMonochromeToken(packIdentities[2]))
+        assertEquals(darkB.cacheToken, IconCacheKey.extractMonochromeToken(packIdentities[3]))
+
+        // Light and Dark .icache entries coexist on disk without overwriting each other
+        val cacheDir = File(tempFolder.root, "light_dark_disk")
+        val diskCache = FileIconDiskCache(cacheDir, StubCodec())
+        val lightKey = sampleKey(packId = sysIdentities[0])
+        val darkKey = sampleKey(packId = sysIdentities[1])
+        assertNotEquals(
+            IconCacheFilenameEncoder.encodeFilename(lightKey),
+            IconCacheFilenameEncoder.encodeFilename(darkKey),
+        )
+        assertTrue(
+            diskCache.write(
+                lightKey,
+                CachedAppIcon(StubBitmap("light"), 0xFF0055CC.toInt(), IconResolutionOrigin.SYSTEM_FALLBACK, CacheHitTier.COLD_COMPUTED, false, 192, 192),
+            ),
+        )
+        assertTrue(
+            diskCache.write(
+                darkKey,
+                CachedAppIcon(StubBitmap("dark"), 0xFFFFB480.toInt(), IconResolutionOrigin.SYSTEM_FALLBACK, CacheHitTier.COLD_COMPUTED, false, 192, 192),
+            ),
+        )
+        assertEquals("light", diskCache.read(lightKey)?.bitmap?.id)
+        assertEquals("dark", diskCache.read(darkKey)?.bitmap?.id)
+    }
 }

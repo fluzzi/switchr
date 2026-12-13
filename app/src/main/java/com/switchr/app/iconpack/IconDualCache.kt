@@ -66,6 +66,45 @@ data class IconCacheKey(
                 }
             }
         }
+
+        fun buildPackIdentity(
+            activePackPackageName: String?,
+            activePackVersionCode: Long?,
+            scaleFactorRawBits: Int,
+            forceSystemOverride: Boolean,
+            themedMonochromeFallback: Boolean,
+            monochromePalette: MonochromePalette?,
+        ): String {
+            return if (activePackPackageName == null || forceSystemOverride) {
+                if (themedMonochromeFallback) {
+                    val token = (monochromePalette ?: MonochromePalette.DEFAULT_LIGHT).cacheToken
+                    "SYS_MONO:$token"
+                } else {
+                    "SYS_STD"
+                }
+            } else {
+                if (themedMonochromeFallback) {
+                    val token = (monochromePalette ?: MonochromePalette.DEFAULT_LIGHT).cacheToken
+                    "PACK:$activePackPackageName@${activePackVersionCode ?: 0L}:s=$scaleFactorRawBits:m=1:$token"
+                } else {
+                    "PACK:$activePackPackageName@${activePackVersionCode ?: 0L}:s=$scaleFactorRawBits:m=0"
+                }
+            }
+        }
+
+        fun extractMonochromeToken(packIdentity: String): String? {
+            if (packIdentity.startsWith("SYS_MONO:")) {
+                return packIdentity.substring("SYS_MONO:".length).takeIf { it.isNotEmpty() }
+            }
+            if (packIdentity.startsWith("PACK:")) {
+                val marker = ":m=1:"
+                val idx = packIdentity.indexOf(marker)
+                if (idx >= 0) {
+                    return packIdentity.substring(idx + marker.length).takeIf { it.isNotEmpty() }
+                }
+            }
+            return null
+        }
     }
 }
 

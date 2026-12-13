@@ -36,6 +36,7 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -136,22 +137,50 @@ class IconPackRepositoryTest {
         val versionCodes = LinkedHashMap<String, Long>()
         val icons = LinkedHashMap<String, RawBitmapData<FakeBitmap>>()
         val monochromeIcons = LinkedHashMap<String, RawBitmapData<FakeBitmap>>()
+        var currentPalette: MonochromePalette = MonochromePalette.DEFAULT_LIGHT
+        var renderByPalette: Boolean = false
+        val observedPalettes = mutableListOf<MonochromePalette?>()
+        var onBeforeLoadIconHook: ((String) -> Unit)? = null
         val loadCalls = AtomicInteger(0)
 
         override fun getInstalledAppVersionCode(packageName: String): Long? = versionCodes[packageName]
+
+        override fun resolveMonochromePalette(): MonochromePalette = currentPalette
 
         override fun loadSystemAppIcon(
             packageName: String,
             activityName: String?,
             targetSizePx: Int,
             preferMonochrome: Boolean,
+            monochromePalette: MonochromePalette?,
         ): RawBitmapData<FakeBitmap>? {
             loadCalls.incrementAndGet()
-            return if (preferMonochrome) {
-                monochromeIcons[packageName] ?: icons[packageName]
-            } else {
-                icons[packageName]
+            synchronized(observedPalettes) {
+                observedPalettes += monochromePalette
             }
+            onBeforeLoadIconHook?.invoke(packageName)
+            if (!preferMonochrome) {
+                return icons[packageName]
+            }
+            if (renderByPalette) {
+                val palette = monochromePalette ?: currentPalette
+                val size = 16
+                val px = IntArray(size * size) { idx ->
+                    if (idx % 2 == 0) palette.backgroundArgb else palette.foregroundArgb
+                }
+                return RawBitmapData(
+                    bitmap = FakeBitmap(
+                        label = "mono_${packageName}_${palette.cacheToken}",
+                        widthPx = size,
+                        heightPx = size,
+                        pixels = px,
+                    ),
+                    widthPx = size,
+                    heightPx = size,
+                    argbPixels = px,
+                )
+            }
+            return monochromeIcons[packageName] ?: icons[packageName]
         }
     }
 
@@ -764,5 +793,363 @@ class IconPackRepositoryTest {
         val recovered = DataStoreIconPackPersistence(ds3).readConfig()
         assertEquals(IconPackPersistedConfig(), recovered)
         job3.cancelAndJoin()
+    }
+
+    @Test
+    fun lightToDarkToLightTransitionInvalidatesPeekWithoutIoUpdates2AAccentsAndHitsDiskOnReturn() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val pkg = "com.android.chrome"
+        val act = "$pkg.Main"
+        val codec = FakeBitmapCodec()
+        val diskDir = File(tempFolder.root, "mono_light_dark_light")
+        var mainThreadIoTriggered = false
+
+        val lightA = MonochromePalette(0xFFCCE5FF.toInt(), 0xFF0055CC.toInt())
+        val darkA = MonochromePalette(0xFF3E1F0D.toInt(), 0xFFFFB480.toInt())
+        val darkB = MonochromePalette(0xFF28193D.toInt(), 0xFFD9C2FF.toInt())
+
+        val sysGateway = FakeSystemGateway().apply {
+            versionCodes[pkg] = 5L
+            icons[pkg] = solidBitmapData("std_$pkg", 0xFFE53935.toInt())
+            currentPalette = lightA
+            renderByPalette = true
+        }
+        val persistence = FakePersistence(IconPackPersistedConfig(themedMonochromeFallback = true))
+        val repo = IconPackRepository(
+            packGateway = FakePackGateway(),
+            systemGateway = sysGateway,
+            bitmapCodec = codec,
+            iconCompositor = PureJvmArgbIconCompositor { w, h, px -> FakeBitmap("c", w, h, px) },
+            persistence = persistence,
+            diskCache = FileIconDiskCache(diskDir, codec),
+            mainThreadCheck = { mainThreadIoTriggered },
+            repositoryScope = backgroundScope,
+            ioDispatcher = dispatcher,
+            computeDispatcher = dispatcher,
+        )
+
+        val mruEngine = MruEngine(
+            catalog = object : LaunchableAppCatalog {
+                override fun queryLaunchableApps(): CatalogSnapshot = CatalogSnapshot(
+                    mapOf(pkg to LaunchableAppInfo(pkg, act, "Chrome")),
+                )
+            },
+            imeResolver = object : ImePackageResolver {
+                override fun queryImePackages(): Set<String> = emptySet()
+            },
+            usageStatsGateway = object : UsageStatsGateway {
+                override fun checkPermission(): UsageStatsPermissionState = UsageStatsPermissionState.DENIED
+                override fun queryResumeEvents(beginEpochMs: Long, endEpochMs: Long): List<UsageResumeEvent> = emptyList()
+            },
+            persistence = object : MruPersistenceStore {
+                override suspend fun readState(): MruPersistedState =
+                    MruPersistedState(mruEntries = listOf(MruEntry(pkg, act, 1000L)))
+                override suspend fun writeState(state: MruPersistedState) = Unit
+                override suspend fun writeMruEntries(entries: List<MruEntry>) = Unit
+            },
+            engineScope = backgroundScope,
+        )
+        mruEngine.hydrate()
+
+        // 1. Cold resolve in Light A
+        val coldLight = repo.resolveAppIcon(pkg, act)!!
+        assertEquals(CacheHitTier.COLD_COMPUTED, coldLight.cacheTier)
+        assertEquals(1, sysGateway.loadCalls.get())
+        assertEquals(lightA, sysGateway.observedPalettes.last())
+        assertEquals("mono_${pkg}_${lightA.cacheToken}", coldLight.bitmap.label)
+        assertEquals(lightA, repo.state.value.activeMonochromePalette)
+        val accentLightA = coldLight.accentColorArgb
+        assertEquals(accentLightA, repo.state.value.resolvedAccentsByPackage[pkg])
+        mruEngine.updateAccentColors(repo.state.value.resolvedAccentsByPackage)
+        assertEquals(accentLightA, mruEngine.state.value.leftSwitcherItems.single().accentColorArgb)
+
+        // O(1) UI-thread RAM peek hits in Light A
+        mainThreadIoTriggered = true
+        val peekLight = repo.peekMemoryIcon(pkg, act)!!
+        assertEquals(CacheHitTier.RAM_HIT, peekLight.cacheTier)
+        assertEquals("mono_${pkg}_${lightA.cacheToken}", peekLight.bitmap.label)
+        assertEquals(0L, repo.state.value.cacheMetrics.uiThreadIoViolations)
+
+        // 2. System switches to Dark A -> peekMemoryIcon evicts stale Light A immediately with 0 I/O
+        sysGateway.currentPalette = darkA
+        assertNull(repo.peekMemoryIcon(pkg, act))
+        assertEquals(0L, repo.state.value.cacheMetrics.uiThreadIoViolations)
+
+        // 3. refreshSystemThemePalette clears RAM + 2A accents (preserving disk), recomputes Dark A
+        mainThreadIoTriggered = false
+        val darkRefreshed = repo.refreshSystemThemePalette()
+        assertEquals(darkA, darkRefreshed.activeMonochromePalette)
+        assertTrue(darkRefreshed.resolvedAccentsByPackage.isEmpty())
+        assertEquals(0, darkRefreshed.cacheMetrics.ramEntries)
+
+        val coldDark = repo.resolveAppIcon(pkg, act)!!
+        assertEquals(CacheHitTier.COLD_COMPUTED, coldDark.cacheTier)
+        assertEquals(2, sysGateway.loadCalls.get())
+        assertEquals(darkA, sysGateway.observedPalettes.last())
+        assertEquals("mono_${pkg}_${darkA.cacheToken}", coldDark.bitmap.label)
+        val accentDarkA = coldDark.accentColorArgb
+        assertNotEquals(accentLightA, accentDarkA)
+        assertEquals(accentDarkA, repo.state.value.resolvedAccentsByPackage[pkg])
+        mruEngine.updateAccentColors(repo.state.value.resolvedAccentsByPackage)
+        assertEquals(accentDarkA, mruEngine.state.value.leftSwitcherItems.single().accentColorArgb)
+
+        // 4. Return Dark A -> Light A achieves DISK_HIT with 0 cold loads and restores Light A 2A accent
+        sysGateway.currentPalette = lightA
+        val backLightSnap = repo.refreshSystemThemePalette()
+        assertEquals(lightA, backLightSnap.activeMonochromePalette)
+        assertTrue(backLightSnap.resolvedAccentsByPackage.isEmpty())
+
+        val diskLight = repo.resolveAppIcon(pkg, act)!!
+        assertEquals(CacheHitTier.DISK_HIT, diskLight.cacheTier)
+        assertEquals(2, sysGateway.loadCalls.get())
+        assertEquals("mono_${pkg}_${lightA.cacheToken}", diskLight.bitmap.label)
+        assertEquals(accentLightA, diskLight.accentColorArgb)
+        assertEquals(accentLightA, repo.state.value.resolvedAccentsByPackage[pkg])
+        mruEngine.updateAccentColors(repo.state.value.resolvedAccentsByPackage)
+        assertEquals(accentLightA, mruEngine.state.value.leftSwitcherItems.single().accentColorArgb)
+
+        // 5. Same palette refresh (e.g. orientation change) is a strict no-op
+        val genBeforeNoop = repo.state.value.generation
+        val noopSnap = repo.refreshSystemThemePalette()
+        assertEquals(genBeforeNoop, noopSnap.generation)
+        assertNotNull(repo.peekMemoryIcon(pkg, act))
+        assertEquals(2, sysGateway.loadCalls.get())
+
+        // 6. Disabling monochrome clears activeMonochromePalette; subsequent palette change is no-op
+        assertEquals(IconPackMutationResult.Committed, repo.setThemedMonochromeFallback(false))
+        assertNull(repo.state.value.activeMonochromePalette)
+        val stdIcon = repo.resolveAppIcon(pkg, act)!!
+        assertEquals("std_$pkg", stdIcon.bitmap.label)
+        val genStd = repo.state.value.generation
+        val loadsStd = sysGateway.loadCalls.get()
+
+        sysGateway.currentPalette = darkB
+        val noopDisabled = repo.refreshSystemThemePalette()
+        assertEquals(genStd, noopDisabled.generation)
+        assertNull(noopDisabled.activeMonochromePalette)
+        assertNotNull(repo.peekMemoryIcon(pkg, act))
+        assertEquals(loadsStd, sysGateway.loadCalls.get())
+
+        mruEngine.close()
+    }
+
+    @Test
+    fun prewarmCoordinatorReactsToWallpaperPaletteChangeWithoutLoops() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val appA = "com.app.a"
+        val actA = "$appA.Main"
+        val codec = FakeBitmapCodec()
+
+        val wallpaperA = MonochromePalette(0xFFCCE5FF.toInt(), 0xFF0055CC.toInt())
+        val wallpaperB = MonochromePalette(0xFFC8F7DC.toInt(), 0xFF0D7A43.toInt())
+
+        val sysGateway = FakeSystemGateway().apply {
+            versionCodes[appA] = 1L
+            icons[appA] = solidBitmapData("std_$appA", 0xFF444444.toInt())
+            currentPalette = wallpaperA
+            renderByPalette = true
+        }
+
+        val syncSupervisor = SupervisorJob(coroutineContext[Job])
+        val syncScope = CoroutineScope(coroutineContext + syncSupervisor)
+        val mruEngine = MruEngine(
+            catalog = object : LaunchableAppCatalog {
+                override fun queryLaunchableApps(): CatalogSnapshot = CatalogSnapshot(
+                    mapOf(appA to LaunchableAppInfo(appA, actA, "App A")),
+                )
+            },
+            imeResolver = object : ImePackageResolver { override fun queryImePackages(): Set<String> = emptySet() },
+            usageStatsGateway = object : UsageStatsGateway {
+                override fun checkPermission(): UsageStatsPermissionState = UsageStatsPermissionState.DENIED
+                override fun queryResumeEvents(beginEpochMs: Long, endEpochMs: Long): List<UsageResumeEvent> = emptyList()
+            },
+            persistence = object : MruPersistenceStore {
+                override suspend fun readState(): MruPersistedState =
+                    MruPersistedState(mruEntries = listOf(MruEntry(appA, actA, 1000L)))
+                override suspend fun writeState(state: MruPersistedState) = Unit
+                override suspend fun writeMruEntries(entries: List<MruEntry>) = Unit
+            },
+            engineScope = syncScope,
+        )
+        val repo = IconPackRepository(
+            packGateway = FakePackGateway(),
+            systemGateway = sysGateway,
+            bitmapCodec = codec,
+            iconCompositor = PureJvmArgbIconCompositor { w, h, px -> FakeBitmap("c", w, h, px) },
+            persistence = FakePersistence(IconPackPersistedConfig(themedMonochromeFallback = true)),
+            diskCache = FileIconDiskCache(File(tempFolder.root, "prewarm_palette"), codec),
+            repositoryScope = syncScope,
+            ioDispatcher = dispatcher,
+            computeDispatcher = dispatcher,
+        )
+
+        val coordJob = IconPackMruPrewarmCoordinator.start(syncScope, mruEngine, repo)
+        try {
+            mruEngine.hydrate()
+            repo.hydrate()
+            advanceUntilIdle()
+
+            assertEquals(1, sysGateway.loadCalls.get())
+            assertEquals("mono_${appA}_${wallpaperA.cacheToken}", repo.peekMemoryIcon(appA, actA)?.bitmap?.label)
+            val accentA = mruEngine.state.value.leftSwitcherItems.single().accentColorArgb
+            assertNotNull(accentA)
+
+            // Idling confirms zero feedback loops
+            advanceUntilIdle()
+            assertEquals(1, sysGateway.loadCalls.get())
+
+            // Rotation (same palette) triggers zero reloads
+            repo.refreshSystemThemePalette()
+            advanceUntilIdle()
+            assertEquals(1, sysGateway.loadCalls.get())
+
+            // Wallpaper B changes PrewarmStructuralKey.activeMonochromePalette -> prewarms once & updates MRU accent
+            sysGateway.currentPalette = wallpaperB
+            repo.refreshSystemThemePalette()
+            advanceUntilIdle()
+
+            assertEquals(2, sysGateway.loadCalls.get())
+            assertEquals("mono_${appA}_${wallpaperB.cacheToken}", repo.peekMemoryIcon(appA, actA)?.bitmap?.label)
+            val accentB = mruEngine.state.value.leftSwitcherItems.single().accentColorArgb
+            assertNotNull(accentB)
+            assertNotEquals(accentA, accentB)
+
+            // No further loops after convergence
+            advanceUntilIdle()
+            assertEquals(2, sysGateway.loadCalls.get())
+        } finally {
+            coordJob.cancel()
+            mruEngine.close()
+            syncSupervisor.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun midFlightThemeChangeUsesCapturedPaletteConsistentlyAndNeverPoisonsRamOrDisk() {
+        val executor = Executors.newFixedThreadPool(4)
+        val dispatcher = executor.asCoroutineDispatcher()
+        val supervisor = SupervisorJob()
+        val scope = CoroutineScope(supervisor + dispatcher)
+        try {
+            runBlocking {
+                val appA = "com.app.a"
+                val actA = "$appA.Main"
+                val codec = FakeBitmapCodec()
+                val diskDir = File(tempFolder.root, "midflight_palette")
+                val diskCache = FileIconDiskCache(diskDir, codec)
+
+                val lightA = MonochromePalette(0xFFCCE5FF.toInt(), 0xFF0055CC.toInt())
+                val darkA = MonochromePalette(0xFF3E1F0D.toInt(), 0xFFFFB480.toInt())
+
+                val enteredLightLatch = CountDownLatch(1)
+                val releaseLightLatch = CountDownLatch(1)
+                val blockFirstLoad = AtomicInteger(1)
+
+                val sysGateway = FakeSystemGateway().apply {
+                    versionCodes[appA] = 1L
+                    currentPalette = lightA
+                    renderByPalette = true
+                    onBeforeLoadIconHook = {
+                        if (blockFirstLoad.getAndDecrement() == 1) {
+                            enteredLightLatch.countDown()
+                            assertTrue(releaseLightLatch.await(5, TimeUnit.SECONDS))
+                        }
+                    }
+                }
+                val repo = IconPackRepository(
+                    packGateway = FakePackGateway(),
+                    systemGateway = sysGateway,
+                    bitmapCodec = codec,
+                    iconCompositor = PureJvmArgbIconCompositor { w, h, px -> FakeBitmap("c", w, h, px) },
+                    persistence = FakePersistence(IconPackPersistedConfig(themedMonochromeFallback = true)),
+                    diskCache = diskCache,
+                    repositoryScope = scope,
+                    ioDispatcher = dispatcher,
+                    computeDispatcher = dispatcher,
+                )
+
+                val job1 = async(dispatcher) { repo.resolveAppIcon(appA, actA) }
+                assertTrue(enteredLightLatch.await(5, TimeUnit.SECONDS))
+
+                // Theme flips to Dark A mid-flight
+                sysGateway.currentPalette = darkA
+                val refreshed = repo.refreshSystemThemePalette()
+                assertEquals(darkA, refreshed.activeMonochromePalette)
+
+                // Release slow Light A load -> must render with captured Light A (no mismatch) and not poison RAM/disk/accents
+                releaseLightLatch.countDown()
+                val res1 = job1.await()!!
+                assertEquals("mono_${appA}_${lightA.cacheToken}", res1.bitmap.label)
+                assertEquals(lightA, sysGateway.observedPalettes.first())
+                assertNull(repo.peekMemoryIcon(appA, actA))
+                assertTrue(repo.state.value.resolvedAccentsByPackage.isEmpty())
+
+                val staleLightKey = IconCacheKey(
+                    packageName = appA,
+                    activityName = actA,
+                    targetAppVersionCode = 1L,
+                    packIdentity = IconCacheKey.buildPackIdentity(
+                        activePackPackageName = null,
+                        activePackVersionCode = null,
+                        scaleFactorRawBits = AppFilterDefinition.DEFAULT_SCALE_FACTOR.toRawBits(),
+                        forceSystemOverride = false,
+                        themedMonochromeFallback = true,
+                        monochromePalette = lightA,
+                    ),
+                    overrideIdentity = IconCacheKey.OVERRIDE_AUTO,
+                    calendarTag = IconCacheKey.STATIC_CALENDAR_TAG,
+                    targetSizePx = IconPackRepository.DEFAULT_TARGET_ICON_SIZE_PX,
+                )
+                assertNull(diskCache.read(staleLightKey))
+
+                // Next resolve computes Dark A cleanly
+                val res2 = repo.resolveAppIcon(appA, actA)!!
+                assertEquals("mono_${appA}_${darkA.cacheToken}", res2.bitmap.label)
+                assertEquals(res2.accentColorArgb, repo.state.value.resolvedAccentsByPackage[appA])
+            }
+        } finally {
+            supervisor.cancel()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun setThemedMonochromeFallbackPersistenceFailureRollsBackPaletteAndRam() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val pkg = "com.app.a"
+        val act = "$pkg.Main"
+        val codec = FakeBitmapCodec()
+        val lightA = MonochromePalette(0xFFCCE5FF.toInt(), 0xFF0055CC.toInt())
+
+        val sysGateway = FakeSystemGateway().apply {
+            versionCodes[pkg] = 1L
+            icons[pkg] = solidBitmapData("std_$pkg", 0xFFFF0000.toInt())
+            currentPalette = lightA
+            renderByPalette = true
+        }
+        val persistence = FakePersistence(IconPackPersistedConfig(themedMonochromeFallback = true))
+        val repo = IconPackRepository(
+            packGateway = FakePackGateway(),
+            systemGateway = sysGateway,
+            bitmapCodec = codec,
+            iconCompositor = PureJvmArgbIconCompositor { w, h, px -> FakeBitmap("c", w, h, px) },
+            persistence = persistence,
+            diskCache = FileIconDiskCache(File(tempFolder.root, "mono_rollback"), codec),
+            repositoryScope = backgroundScope,
+            ioDispatcher = dispatcher,
+            computeDispatcher = dispatcher,
+        )
+
+        val resolved = repo.resolveAppIcon(pkg, act)!!
+        assertEquals("mono_${pkg}_${lightA.cacheToken}", resolved.bitmap.label)
+
+        persistence.writeError = IOException("disk_full")
+        val failRes = repo.setThemedMonochromeFallback(false)
+        assertTrue(failRes is IconPackMutationResult.PersistenceFailed)
+        assertTrue(repo.state.value.themedMonochromeFallback)
+        assertEquals(lightA, repo.state.value.activeMonochromePalette)
+        assertTrue(persistence.config.themedMonochromeFallback)
+        assertEquals("mono_${pkg}_${lightA.cacheToken}", repo.peekMemoryIcon(pkg, act)?.bitmap?.label)
+        assertEquals(resolved.accentColorArgb, repo.state.value.resolvedAccentsByPackage[pkg])
     }
 }

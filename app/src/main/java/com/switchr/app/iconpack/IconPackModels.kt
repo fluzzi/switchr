@@ -427,6 +427,42 @@ data class CachedAppIcon<TBitmap>(
     }
 }
 
+data class MonochromePalette(
+    val backgroundArgb: Int,
+    val foregroundArgb: Int,
+) {
+    val cacheToken: String = formatPaletteHexToken(backgroundArgb, foregroundArgb)
+
+    companion object {
+        const val DEFAULT_LIGHT_BG_ARGB: Int = 0xFFDDE3EA.toInt()
+        const val DEFAULT_LIGHT_FG_ARGB: Int = 0xFF1E3A5F.toInt()
+        const val DEFAULT_DARK_BG_ARGB: Int = 0xFF233041.toInt()
+        const val DEFAULT_DARK_FG_ARGB: Int = 0xFFC4DCFF.toInt()
+
+        val DEFAULT_LIGHT: MonochromePalette = MonochromePalette(
+            backgroundArgb = DEFAULT_LIGHT_BG_ARGB,
+            foregroundArgb = DEFAULT_LIGHT_FG_ARGB,
+        )
+
+        val DEFAULT_DARK: MonochromePalette = MonochromePalette(
+            backgroundArgb = DEFAULT_DARK_BG_ARGB,
+            foregroundArgb = DEFAULT_DARK_FG_ARGB,
+        )
+
+        private fun formatPaletteHexToken(bg: Int, fg: Int): String {
+            val digits = "0123456789abcdef"
+            val out = CharArray(17)
+            for (i in 0 until 8) {
+                val shift = (7 - i) * 4
+                out[i] = digits[(bg ushr shift) and 0x0F]
+                out[9 + i] = digits[(fg ushr shift) and 0x0F]
+            }
+            out[8] = '_'
+            return String(out)
+        }
+    }
+}
+
 data class IconResolveRequest(
     val packageName: String,
     val activityName: String? = null,
@@ -439,6 +475,7 @@ class PrewarmStructuralKey private constructor(
     val themedMonochromeFallback: Boolean,
     val overrides: Map<NormalizedComponent, AppIconOverride>,
     val calendarTag: String,
+    val activeMonochromePalette: MonochromePalette?,
 ) {
     fun copy(
         targets: Set<IconResolveRequest> = this.targets,
@@ -447,6 +484,7 @@ class PrewarmStructuralKey private constructor(
         themedMonochromeFallback: Boolean = this.themedMonochromeFallback,
         overrides: Map<NormalizedComponent, AppIconOverride> = this.overrides,
         calendarTag: String = this.calendarTag,
+        activeMonochromePalette: MonochromePalette? = this.activeMonochromePalette,
     ): PrewarmStructuralKey = invoke(
         targets = targets,
         activePackPackageName = activePackPackageName,
@@ -454,6 +492,7 @@ class PrewarmStructuralKey private constructor(
         themedMonochromeFallback = themedMonochromeFallback,
         overrides = overrides,
         calendarTag = calendarTag,
+        activeMonochromePalette = activeMonochromePalette,
     )
 
     override fun equals(other: Any?): Boolean {
@@ -464,7 +503,8 @@ class PrewarmStructuralKey private constructor(
             activePackVersionCode == other.activePackVersionCode &&
             themedMonochromeFallback == other.themedMonochromeFallback &&
             overrides == other.overrides &&
-            calendarTag == other.calendarTag
+            calendarTag == other.calendarTag &&
+            activeMonochromePalette == other.activeMonochromePalette
     }
 
     override fun hashCode(): Int {
@@ -474,13 +514,14 @@ class PrewarmStructuralKey private constructor(
         result = 31 * result + themedMonochromeFallback.hashCode()
         result = 31 * result + overrides.hashCode()
         result = 31 * result + calendarTag.hashCode()
+        result = 31 * result + (activeMonochromePalette?.hashCode() ?: 0)
         return result
     }
 
     override fun toString(): String =
         "PrewarmStructuralKey(targets=${targets.size}, activePack=$activePackPackageName, " +
             "ver=$activePackVersionCode, mono=$themedMonochromeFallback, overrides=${overrides.size}, " +
-            "calendarTag=$calendarTag)"
+            "calendarTag=$calendarTag, palette=${activeMonochromePalette?.cacheToken})"
 
     companion object {
         operator fun invoke(
@@ -490,6 +531,7 @@ class PrewarmStructuralKey private constructor(
             themedMonochromeFallback: Boolean,
             overrides: Map<NormalizedComponent, AppIconOverride>,
             calendarTag: String,
+            activeMonochromePalette: MonochromePalette? = null,
         ): PrewarmStructuralKey = PrewarmStructuralKey(
             targets = java.util.Set.copyOf(targets),
             activePackPackageName = activePackPackageName,
@@ -497,6 +539,7 @@ class PrewarmStructuralKey private constructor(
             themedMonochromeFallback = themedMonochromeFallback,
             overrides = java.util.Map.copyOf(overrides),
             calendarTag = calendarTag,
+            activeMonochromePalette = activeMonochromePalette,
         )
     }
 }
@@ -533,6 +576,7 @@ class IconPackRuntimeSnapshot private constructor(
     val resolvedAccentsByPackage: Map<String, Int>,
     val cacheMetrics: IconCacheMetrics,
     val generation: Long,
+    val activeMonochromePalette: MonochromePalette?,
 ) {
     fun copy(
         isHydrated: Boolean = this.isHydrated,
@@ -553,6 +597,7 @@ class IconPackRuntimeSnapshot private constructor(
         resolvedAccentsByPackage: Map<String, Int> = this.resolvedAccentsByPackage,
         cacheMetrics: IconCacheMetrics = this.cacheMetrics,
         generation: Long = this.generation,
+        activeMonochromePalette: MonochromePalette? = this.activeMonochromePalette,
     ): IconPackRuntimeSnapshot = invoke(
         isHydrated = isHydrated,
         isPersistenceDegraded = isPersistenceDegraded,
@@ -572,6 +617,7 @@ class IconPackRuntimeSnapshot private constructor(
         resolvedAccentsByPackage = resolvedAccentsByPackage,
         cacheMetrics = cacheMetrics,
         generation = generation,
+        activeMonochromePalette = activeMonochromePalette,
     )
 
     override fun equals(other: Any?): Boolean {
@@ -594,7 +640,8 @@ class IconPackRuntimeSnapshot private constructor(
             overrides == other.overrides &&
             resolvedAccentsByPackage == other.resolvedAccentsByPackage &&
             cacheMetrics == other.cacheMetrics &&
-            generation == other.generation
+            generation == other.generation &&
+            activeMonochromePalette == other.activeMonochromePalette
     }
 
     override fun hashCode(): Int {
@@ -616,13 +663,15 @@ class IconPackRuntimeSnapshot private constructor(
         result = 31 * result + resolvedAccentsByPackage.hashCode()
         result = 31 * result + cacheMetrics.hashCode()
         result = 31 * result + generation.hashCode()
+        result = 31 * result + (activeMonochromePalette?.hashCode() ?: 0)
         return result
     }
 
     override fun toString(): String =
         "IconPackRuntimeSnapshot(isHydrated=$isHydrated, activePack=$activePackPackageName, " +
             "installedPacks=${installedPacks.size}, overrides=${overrides.size}, " +
-            "accents=${resolvedAccentsByPackage.size}, generation=$generation)"
+            "accents=${resolvedAccentsByPackage.size}, palette=${activeMonochromePalette?.cacheToken}, " +
+            "generation=$generation)"
 
     companion object {
         operator fun invoke(
@@ -644,6 +693,7 @@ class IconPackRuntimeSnapshot private constructor(
             resolvedAccentsByPackage: Map<String, Int> = emptyMap(),
             cacheMetrics: IconCacheMetrics = IconCacheMetrics(),
             generation: Long = 0L,
+            activeMonochromePalette: MonochromePalette? = null,
         ): IconPackRuntimeSnapshot = IconPackRuntimeSnapshot(
             isHydrated = isHydrated,
             isPersistenceDegraded = isPersistenceDegraded,
@@ -663,6 +713,7 @@ class IconPackRuntimeSnapshot private constructor(
             resolvedAccentsByPackage = java.util.Map.copyOf(resolvedAccentsByPackage),
             cacheMetrics = cacheMetrics,
             generation = generation,
+            activeMonochromePalette = activeMonochromePalette,
         )
     }
 }

@@ -357,6 +357,15 @@ class SwitchrAccessibilityService : AccessibilityService() {
         super.onConfigurationChanged(newConfig)
         refreshKnownNonAppPackages()
         refreshOverlayEnvironment()
+        val activeSession = instanceSessionId
+        val repo = iconPackRepository
+        if (activeSession != 0L && repo != null) {
+            serviceScope?.launch {
+                if (instanceSessionId == activeSession) {
+                    repo.refreshSystemThemePalette()
+                }
+            }
+        }
     }
 
     override fun onInterrupt() {

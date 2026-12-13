@@ -94,11 +94,14 @@ interface ExternalIconPackGateway<TBitmap> {
 interface SystemAppIconGateway<TBitmap> {
     fun getInstalledAppVersionCode(packageName: String): Long?
 
+    fun resolveMonochromePalette(): MonochromePalette = MonochromePalette.DEFAULT_LIGHT
+
     fun loadSystemAppIcon(
         packageName: String,
         activityName: String?,
         targetSizePx: Int,
         preferMonochrome: Boolean,
+        monochromePalette: MonochromePalette? = null,
     ): RawBitmapData<TBitmap>?
 }
 

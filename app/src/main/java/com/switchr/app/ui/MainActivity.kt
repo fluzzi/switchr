@@ -815,6 +815,7 @@ private fun IconPacksDiagnosticCard(
         iconPackState.activePackPackageName,
         iconPackState.activePackInfo?.versionCode,
         iconPackState.themedMonochromeFallback,
+        iconPackState.activeMonochromePalette,
         iconPackState.overrides,
         previewRefreshNonce,
     ) {
