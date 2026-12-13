@@ -66,33 +66,67 @@ class ManifestSecurityTest {
         val mainJavaDir = File(root, "app/src/main/java")
         assertTrue("app/src/main/java missing", mainJavaDir.isDirectory)
 
-        val forbiddenNodeApis = listOf(
-            Regex("""\brootInActiveWindow\b"""),
-            Regex("""\bgetRootInActiveWindow\b"""),
-            Regex("""\.\bsource\b"""),
-            Regex("""\bgetSource\s*\("""),
-            Regex("""\bfindAccessibilityNodeInfos"""),
-        )
-
         val ktFiles = mainJavaDir.walkTopDown().filter { it.isFile && it.extension == "kt" }.toList()
         assertTrue("Expected Kotlin source files under app/src/main/java", ktFiles.isNotEmpty())
 
         for (file in ktFiles) {
             val content = file.readText()
             val relative = file.relativeTo(mainJavaDir).invariantSeparatorsPath
-            if (!relative.startsWith("com/switchr/app/ui/")) {
-                assertFalse(
-                    "ComposeView is strictly forbidden outside ui/: $relative",
-                    Regex("""\bComposeView\b""").containsMatchIn(content),
-                )
-            }
-            for (pattern in forbiddenNodeApis) {
-                assertFalse(
-                    "Forbidden AccessibilityNode inspection pattern '${pattern.pattern}' found in $relative",
-                    pattern.containsMatchIn(content),
-                )
+            val violation = findForbiddenMainSourceViolation(relative, content)
+            assertTrue(violation ?: "", violation == null)
+        }
+    }
+
+    @Test
+    fun sourceValidatorRejectsNodeInspectionAndUiLeakCounterexamples() {
+        val counterexamples = listOf(
+            "com/switchr/app/service/Leak.kt" to "val r = windowInfo.root",
+            "com/switchr/app/service/Leak.kt" to "val r = windowInfo.getRoot()",
+            "com/switchr/app/service/Leak.kt" to "val s = event.source",
+            "com/switchr/app/service/Leak.kt" to "val s = event.getSource()",
+            "com/switchr/app/service/Leak.kt" to "val r = rootInActiveWindow",
+            "com/switchr/app/service/Leak.kt" to "val r = getRootInActiveWindow()",
+            "com/switchr/app/service/Leak.kt" to "root.findAccessibilityNodeInfosByText(\"secret\")",
+            "com/switchr/app/trigger/BadOverlay.kt" to "val v = ComposeView(context)",
+        )
+        for ((relativePath, snippet) in counterexamples) {
+            val violation = findForbiddenMainSourceViolation(relativePath, snippet)
+            assertTrue(
+                "Expected source validator to reject counterexample '$snippet' in $relativePath",
+                violation != null,
+            )
+        }
+
+        assertTrue(
+            "ComposeView inside ui/ should be permitted",
+            findForbiddenMainSourceViolation(
+                "com/switchr/app/ui/Host.kt",
+                "val v = ComposeView(context)",
+            ) == null,
+        )
+    }
+
+    private fun findForbiddenMainSourceViolation(relativePath: String, content: String): String? {
+        if (!relativePath.startsWith("com/switchr/app/ui/") &&
+            Regex("""\bComposeView\b""").containsMatchIn(content)
+        ) {
+            return "ComposeView is strictly forbidden outside ui/: $relativePath"
+        }
+        val forbiddenNodeApis = listOf(
+            Regex("""\brootInActiveWindow\b"""),
+            Regex("""\bgetRootInActiveWindow\b"""),
+            Regex("""\.\bsource\b"""),
+            Regex("""\bgetSource\s*\("""),
+            Regex("""\.\broot\b"""),
+            Regex("""\bgetRoot\s*\("""),
+            Regex("""\bfindAccessibilityNodeInfos"""),
+        )
+        for (pattern in forbiddenNodeApis) {
+            if (pattern.containsMatchIn(content)) {
+                return "Forbidden AccessibilityNode inspection pattern '${pattern.pattern}' found in $relativePath"
             }
         }
+        return null
     }
 
     @Test

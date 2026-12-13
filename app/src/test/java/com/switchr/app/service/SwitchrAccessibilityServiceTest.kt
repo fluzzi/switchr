@@ -1,14 +1,26 @@
 package com.switchr.app.service
 
+import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.view.View
+import android.view.WindowManager
 import com.switchr.app.model.EdgeSide
 import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.model.SwitcherRenderState
 import com.switchr.app.render.SwitcherRenderer
+import com.switchr.app.trigger.BackCoexistenceMode
+import com.switchr.app.trigger.EdgeTriggerConfig
+import com.switchr.app.trigger.EdgeTriggerOverlayCoordinator
+import com.switchr.app.trigger.EdgeTriggerRuntimeHub
+import com.switchr.app.trigger.OverlayApplyOutcome
+import com.switchr.app.trigger.OverlayStripPlatformBridge
+import com.switchr.app.trigger.ScreenRect
+import com.switchr.app.trigger.WindowEnvironmentSnapshot
 import java.lang.reflect.Modifier
+import java.util.IdentityHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -226,9 +238,14 @@ class SwitchrAccessibilityServiceTest {
             .filter { Modifier.isStatic(it.modifiers) }
         val forbiddenTypes = listOf(
             Context::class.java,
+            AccessibilityService::class.java,
             SwitchrAccessibilityService::class.java,
             View::class.java,
+            WindowManager::class.java,
         )
+
+        val visited = IdentityHashMap<Any, Boolean>()
+        val queue = ArrayDeque<Pair<String, Any>>()
 
         for (field in staticFields) {
             for (forbidden in forbiddenTypes) {
@@ -237,6 +254,181 @@ class SwitchrAccessibilityServiceTest {
                     forbidden.isAssignableFrom(field.type),
                 )
             }
+            if (runCatching { field.isAccessible = true }.isSuccess) {
+                val value = field.get(null)
+                if (value != null && visited.put(value, true) == null) {
+                    queue.addLast(field.name to value)
+                }
+            }
         }
+
+        while (queue.isNotEmpty()) {
+            val (path, instance) = queue.removeFirst()
+            val runtimeClass = instance.javaClass
+            for (forbidden in forbiddenTypes) {
+                assertFalse(
+                    "Reachable static graph at '$path' (${runtimeClass.name}) must not retain ${forbidden.simpleName}",
+                    forbidden.isAssignableFrom(runtimeClass),
+                )
+            }
+            if (instance is String || instance is Number || instance is Boolean || instance is Enum<*> || instance is Class<*>) {
+                continue
+            }
+            if (instance is StateFlow<*>) {
+                val flowValue = instance.value
+                if (flowValue != null && visited.put(flowValue, true) == null) {
+                    queue.addLast("$path.value" to flowValue)
+                }
+            }
+            if (runtimeClass.name.startsWith("com.switchr.app.")) {
+                var cls: Class<*>? = runtimeClass
+                while (cls != null && cls.name.startsWith("com.switchr.app.")) {
+                    for (nestedField in cls.declaredFields) {
+                        if (Modifier.isStatic(nestedField.modifiers)) continue
+                        for (forbidden in forbiddenTypes) {
+                            assertFalse(
+                                "Nested field $path.${nestedField.name} must not declare ${forbidden.simpleName}",
+                                forbidden.isAssignableFrom(nestedField.type),
+                            )
+                        }
+                        if (runCatching { nestedField.isAccessible = true }.isSuccess) {
+                            val nestedVal = nestedField.get(instance)
+                            if (nestedVal != null && visited.put(nestedVal, true) == null) {
+                                queue.addLast("$path.${nestedField.name}" to nestedVal)
+                            }
+                        }
+                    }
+                    cls = cls.superclass
+                }
+            }
+        }
+    }
+
+    @Test
+    fun overlappingSessionTeardownDoesNotClobberTriggerDiagnosticsOrLastExternalPackage() {
+        val hub = EdgeTriggerRuntimeHub(ownPackageName = "com.switchr.app")
+        hub.updateConfig { it.copy(coexistenceMode = BackCoexistenceMode.PLAN_B_PASSTHROUGH_CALIBRATED) }
+
+        var bridge1ClearCalls = 0
+        var bridge1DetachCalls = 0
+        val bridge1 = object : OverlayStripPlatformBridge {
+            override fun applyOverlayState(
+                config: EdgeTriggerConfig,
+                env: WindowEnvironmentSnapshot,
+                evaluation: com.switchr.app.trigger.EdgeTriggerEvaluation,
+            ): OverlayApplyOutcome = OverlayApplyOutcome(
+                passthroughApiSupported = true,
+                passthroughApplied = evaluation.shouldApplyPassthroughRegion,
+            )
+
+            override fun clearPassthroughRegions() {
+                bridge1ClearCalls++
+            }
+
+            override fun detachViews() {
+                bridge1DetachCalls++
+            }
+        }
+
+        var bridge2ClearCalls = 0
+        var bridge2DetachCalls = 0
+        val bridge2 = object : OverlayStripPlatformBridge {
+            override fun applyOverlayState(
+                config: EdgeTriggerConfig,
+                env: WindowEnvironmentSnapshot,
+                evaluation: com.switchr.app.trigger.EdgeTriggerEvaluation,
+            ): OverlayApplyOutcome = OverlayApplyOutcome(
+                passthroughApiSupported = true,
+                passthroughApplied = evaluation.shouldApplyPassthroughRegion,
+            )
+
+            override fun clearPassthroughRegions() {
+                bridge2ClearCalls++
+            }
+
+            override fun detachViews() {
+                bridge2DetachCalls++
+            }
+        }
+
+        val screen = ScreenRect(0, 0, 1080, 2424)
+        hub.onSessionConnected(sessionId = 1L, passthroughApiSupported = true)
+        val coord1 = EdgeTriggerOverlayCoordinator(
+            sessionId = 1L,
+            ownPackageName = "com.switchr.app",
+            runtimeHub = hub,
+            bridge = bridge1,
+        )
+        coord1.evaluateAndApply(
+            env = WindowEnvironmentSnapshot(
+                screenBounds = screen,
+                density = 2.625f,
+                foregroundAppPackage = "org.telegram.messenger",
+                isImeVisible = false,
+                imeBounds = null,
+                isFullscreen = false,
+            ),
+            config = hub.configFlow.value,
+        )
+        assertEquals("org.telegram.messenger", hub.diagnosticsFlow.value.lastExternalForegroundPackage)
+
+        // Switching to Switchr's MainActivity keeps lastExternalForegroundPackage intact
+        coord1.evaluateAndApply(
+            env = WindowEnvironmentSnapshot(
+                screenBounds = screen,
+                density = 2.625f,
+                foregroundAppPackage = "com.switchr.app",
+                isImeVisible = false,
+                imeBounds = null,
+                isFullscreen = false,
+            ),
+            config = hub.configFlow.value,
+        )
+        assertEquals("com.switchr.app", hub.diagnosticsFlow.value.foregroundAppPackage)
+        assertEquals("org.telegram.messenger", hub.diagnosticsFlow.value.lastExternalForegroundPackage)
+
+        // New service instance connects before old instance tears down
+        hub.onSessionConnected(sessionId = 2L, passthroughApiSupported = true)
+        val coord2 = EdgeTriggerOverlayCoordinator(
+            sessionId = 2L,
+            ownPackageName = "com.switchr.app",
+            runtimeHub = hub,
+            bridge = bridge2,
+        )
+        coord2.evaluateAndApply(
+            env = WindowEnvironmentSnapshot(
+                screenBounds = screen,
+                density = 2.625f,
+                foregroundAppPackage = "com.android.chrome",
+                isImeVisible = false,
+                imeBounds = null,
+                isFullscreen = false,
+            ),
+            config = hub.configFlow.value,
+        )
+
+        // Late teardown of session 1 must NOT clear passthrough or clobber session 2 diagnostics
+        assertFalse(hub.isCurrentActiveSession(1L))
+        assertTrue(hub.isCurrentActiveSession(2L))
+        coord1.teardown(clearPassthrough = hub.isCurrentActiveSession(1L))
+        hub.onSessionDisconnected(1L)
+
+        assertEquals(0, bridge1ClearCalls)
+        assertEquals(1, bridge1DetachCalls)
+        assertEquals(0, bridge2ClearCalls)
+        assertEquals(0, bridge2DetachCalls)
+        assertTrue(hub.diagnosticsFlow.value.isServiceConnected)
+        assertEquals(2L, hub.diagnosticsFlow.value.sessionId)
+        assertEquals("com.android.chrome", hub.diagnosticsFlow.value.foregroundAppPackage)
+        assertEquals("com.android.chrome", hub.diagnosticsFlow.value.lastExternalForegroundPackage)
+        assertTrue(hub.diagnosticsFlow.value.isPassthroughRegionActive)
+
+        // Active session 2 teardown cleans up passthrough and resets lastExternalForegroundPackage
+        coord2.teardown(clearPassthrough = hub.isCurrentActiveSession(2L))
+        hub.onSessionDisconnected(2L)
+        assertEquals(1, bridge2ClearCalls)
+        assertEquals(1, bridge2DetachCalls)
+        assertFalse(hub.diagnosticsFlow.value.isServiceConnected)
+        assertNull(hub.diagnosticsFlow.value.lastExternalForegroundPackage)
     }
 }
