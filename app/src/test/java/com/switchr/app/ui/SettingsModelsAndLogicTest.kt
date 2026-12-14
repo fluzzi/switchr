@@ -13,9 +13,11 @@ import com.switchr.app.render.SwitcherConfig
 import com.switchr.app.trigger.BackCoexistenceMode
 import com.switchr.app.trigger.EdgeExclusionMode
 import com.switchr.app.trigger.EdgeTriggerConfig
+import com.switchr.app.trigger.EdgeTriggerPersistedState
 import com.switchr.app.trigger.EdgeTriggerPersistenceSnapshot
 import com.switchr.app.trigger.ImeBehavior
 import com.switchr.app.trigger.OrientationTriggerProfile
+import com.switchr.app.trigger.PinnedSetBinding
 import com.switchr.app.trigger.PinnedSetSlot
 import com.switchr.app.trigger.ScreenOrientation
 import com.switchr.app.trigger.StripSuppressionReason
@@ -342,5 +344,202 @@ class SettingsModelsAndLogicTest {
             listOf("com.mru3", "com.mru2", "com.mru1", "com.mru0"),
             degradedLinearBottomUp.orderedSlidebarMruItems.map { it.packageName },
         )
+    }
+
+    @Test
+    fun draftCommitControllerHandlesSameFrameTapCommitFailureRollbackAndNewerGenerationInterleaving() {
+        val controller = DraftCommitController(initialAuthoritative = 1.0f)
+        assertNull(controller.beginCommit())
+
+        // Counterexample A: same-frame Slider tap + onValueChangeFinished without recomposition
+        val staleCaptured = controller.effectiveValue
+        assertEquals(1.0f, staleCaptured, 0.0001f)
+        controller.beginOrUpdateDraft { 0.55f }
+        val token = controller.beginCommit()
+        assertNotNull(token)
+        assertEquals(0.55f, token!!.value, 0.0001f)
+        assertTrue(controller.hasInFlightCommit)
+        assertTrue(controller.hasActiveDraft)
+        assertEquals(0.55f, controller.effectiveValue, 0.0001f)
+
+        assertEquals(0.55f, controller.finishCommit(token, committed = true), 0.0001f)
+        assertEquals(0.55f, controller.authoritativeValue, 0.0001f)
+        assertFalse(controller.hasActiveDraft)
+        assertFalse(controller.hasInFlightCommit)
+
+        // Counterexample B: persistence write failure rolls back to last committed value
+        controller.beginOrUpdateDraft { 0.42f }
+        val failToken = controller.beginCommit()!!
+        assertEquals(0.55f, controller.finishCommit(failToken, committed = false), 0.0001f)
+        assertEquals(0.55f, controller.authoritativeValue, 0.0001f)
+        assertFalse(controller.hasActiveDraft)
+        assertFalse(controller.hasInFlightCommit)
+
+        // Counterexample C: older in-flight commit completes while user already started a newer draft
+        controller.beginOrUpdateDraft { 0.70f }
+        val olderToken = controller.beginCommit()!!
+        controller.beginOrUpdateDraft { 0.88f }
+        assertEquals(0.88f, controller.finishCommit(olderToken, committed = true), 0.0001f)
+        assertEquals(0.88f, controller.effectiveValue, 0.0001f)
+        assertTrue(controller.hasActiveDraft)
+        assertFalse(controller.hasInFlightCommit)
+
+        // Cancelling the newer draft falls back to 0.70f (real persisted state), not stale 0.55f
+        assertEquals(0.70f, controller.cancelDraft(), 0.0001f)
+        assertEquals(0.70f, controller.authoritativeValue, 0.0001f)
+        assertFalse(controller.hasActiveDraft)
+
+        // Failing a newer commit after an older out-of-order commit also falls back to 0.70f
+        controller.beginOrUpdateDraft { 0.75f }
+        val token75 = controller.beginCommit()!!
+        controller.beginOrUpdateDraft { 0.91f }
+        assertEquals(0.91f, controller.finishCommit(token75, committed = true), 0.0001f)
+        val failToken91 = controller.beginCommit()!!
+        assertEquals(0.75f, controller.finishCommit(failToken91, committed = false), 0.0001f)
+        assertFalse(controller.hasActiveDraft)
+
+        // Authoritative emission matching in-flight draft clears draft with zero snap-back
+        controller.beginOrUpdateDraft { 0.65f }
+        val token65 = controller.beginCommit()!!
+        assertEquals(0.65f, controller.onAuthoritativeUpdated(0.65f), 0.0001f)
+        assertFalse(controller.hasActiveDraft)
+        assertFalse(controller.hasInFlightCommit)
+        assertEquals(0.65f, controller.finishCommit(token65, committed = true), 0.0001f)
+    }
+
+    @Test
+    fun draftCommitControllerPreservesConcurrentMruExclusionsAndPinnedBindingAcrossFinishCommit() {
+        val initialConfig = EdgeTriggerConfig()
+        assertEquals(0.22f, initialConfig.portraitProfile.topOffsetFraction, 0.0001f)
+        assertTrue(initialConfig.appExclusions.isEmpty())
+        assertEquals(PinnedSetBinding.SHARED, initialConfig.leftEdge.pinnedSetBinding)
+
+        val controller = DraftCommitController(
+            initialAuthoritative = initialConfig,
+            mergeCommittedOntoAuthoritative = { committedDraft, currentAuth ->
+                EdgeTriggerPersistedState.fromConfig(
+                    config = committedDraft,
+                    onboardingCompleted = false,
+                ).applyToConfig(currentAuth)
+            },
+        )
+
+        controller.beginOrUpdateDraft { cfg ->
+            cfg.copy(portraitProfile = cfg.portraitProfile.copy(topOffsetFraction = 0.62f))
+        }
+        val token = controller.beginCommit()!!
+        assertEquals(0L, token.baseAuthoritativeEpoch)
+
+        // Concurrent MRU update arrives while trigger drag commit is still in flight
+        val mruUpdatedAuth = initialConfig.copy(
+            leftEdge = initialConfig.leftEdge.copy(pinnedSetBinding = PinnedSetBinding.PER_EDGE),
+            rightEdge = initialConfig.rightEdge.copy(pinnedSetBinding = PinnedSetBinding.PER_EDGE),
+            appExclusions = mapOf("com.google.android.gm" to EdgeExclusionMode.RIGHT_ONLY),
+        )
+        val rebased = controller.onAuthoritativeUpdated(mruUpdatedAuth)
+        assertEquals(0.62f, rebased.portraitProfile.topOffsetFraction, 0.0001f)
+        assertEquals(PinnedSetBinding.PER_EDGE, rebased.leftEdge.pinnedSetBinding)
+        assertEquals(PinnedSetBinding.PER_EDGE, rebased.rightEdge.pinnedSetBinding)
+        assertEquals(mapOf("com.google.android.gm" to EdgeExclusionMode.RIGHT_ONLY), rebased.appExclusions)
+
+        // Finish commit without another onAuthoritativeUpdated: both trigger and MRU fields survive
+        val finished = controller.finishCommit(token, committed = true)
+        assertEquals(0.62f, finished.portraitProfile.topOffsetFraction, 0.0001f)
+        assertEquals(PinnedSetBinding.PER_EDGE, finished.leftEdge.pinnedSetBinding)
+        assertEquals(PinnedSetBinding.PER_EDGE, finished.rightEdge.pinnedSetBinding)
+        assertEquals(mapOf("com.google.android.gm" to EdgeExclusionMode.RIGHT_ONLY), finished.appExclusions)
+        assertEquals(finished, controller.authoritativeValue)
+
+        // Interleaving: commit 0.48f in flight + concurrent MRU exclusion + second drag 0.80f cancelled
+        controller.beginOrUpdateDraft { cfg ->
+            cfg.copy(portraitProfile = cfg.portraitProfile.copy(topOffsetFraction = 0.48f))
+        }
+        val token48 = controller.beginCommit()!!
+        val secondMruExclusions = mapOf(
+            "com.google.android.gm" to EdgeExclusionMode.RIGHT_ONLY,
+            "com.slack" to EdgeExclusionMode.LEFT_ONLY,
+        )
+        controller.onAuthoritativeUpdated(
+            finished.copy(appExclusions = secondMruExclusions),
+        )
+        controller.beginOrUpdateDraft { cfg ->
+            cfg.copy(portraitProfile = cfg.portraitProfile.copy(topOffsetFraction = 0.80f))
+        }
+        val afterFirstCommit = controller.finishCommit(token48, committed = true)
+        assertEquals(0.80f, afterFirstCommit.portraitProfile.topOffsetFraction, 0.0001f)
+        assertEquals(secondMruExclusions, afterFirstCommit.appExclusions)
+
+        val afterSecondCancel = controller.cancelDraft()
+        assertEquals(0.48f, afterSecondCancel.portraitProfile.topOffsetFraction, 0.0001f)
+        assertEquals(secondMruExclusions, afterSecondCancel.appExclusions)
+        assertEquals(PinnedSetBinding.PER_EDGE, afterSecondCancel.leftEdge.pinnedSetBinding)
+        assertEquals(PinnedSetBinding.PER_EDGE, afterSecondCancel.rightEdge.pinnedSetBinding)
+    }
+
+    @Test
+    fun switcherLivePreviewModelPreservesPrimaryMruTargetAcross20ItemsInAllOrderingModes() {
+        val items = buildList {
+            add(SwitcherItemModel(packageName = "com.pin0", label = "Pin 0", isPinned = true))
+            add(SwitcherItemModel(packageName = "com.pin1", label = "Pin 1", isPinned = true))
+            for (i in 0 until 20) {
+                add(SwitcherItemModel(packageName = "com.mru$i", label = "MRU $i", isPinned = false))
+            }
+        }
+        val snapshot20 = MruRuntimeSnapshot(
+            pinnedApps = PinnedAppsConfig(
+                sharedPinned = listOf(PinnedItemSpec("com.pin0"), PinnedItemSpec("com.pin1")),
+            ),
+            leftSwitcherItems = items,
+        )
+
+        val cases = listOf(
+            Triple(true, false, listOf("com.mru18", "com.mru19", "com.mru0", "com.mru1", "com.mru2") to 2),
+            Triple(true, true, listOf("com.mru2", "com.mru1", "com.mru0", "com.mru19", "com.mru18") to 2),
+            Triple(false, true, listOf("com.mru4", "com.mru3", "com.mru2", "com.mru1", "com.mru0") to 4),
+            Triple(false, false, listOf("com.mru0", "com.mru1", "com.mru2", "com.mru3", "com.mru4") to 0),
+        )
+
+        for ((thumbAnchored, bottomUp, expected) in cases) {
+            val (expectedWindow, expectedHighlightIdx) = expected
+            val preview = SwitcherLivePreviewModel.build(
+                config = SwitcherConfig(
+                    thumbAnchorEnabled = thumbAnchored,
+                    bottomUpOrder = bottomUp,
+                ),
+                capability = PrivilegedCapabilityState.StandardOnly,
+                mruSnapshot = snapshot20,
+            )
+            assertEquals("com.mru0", preview.activeSlidePreviewItem?.packageName)
+            assertEquals(
+                SwitcherLivePreviewModel.MAX_PREVIEW_MRU_WINDOW,
+                preview.visibleSlidebarMruWindow.size,
+            )
+            assertTrue(preview.highlightedVisibleMruIndex in preview.visibleSlidebarMruWindow.indices)
+            assertEquals(expectedHighlightIdx, preview.highlightedVisibleMruIndex)
+            assertEquals(
+                "com.mru0",
+                preview.visibleSlidebarMruWindow[preview.highlightedVisibleMruIndex].packageName,
+            )
+            assertEquals(
+                expectedWindow,
+                preview.visibleSlidebarMruWindow.map { it.packageName },
+            )
+        }
+
+        // Edge case: 0 MRU items, only 1 pinned item
+        val pinnedOnlySnapshot = MruRuntimeSnapshot(
+            pinnedApps = PinnedAppsConfig(sharedPinned = listOf(PinnedItemSpec("com.pin0"))),
+            leftSwitcherItems = listOf(
+                SwitcherItemModel(packageName = "com.pin0", label = "Pin 0", isPinned = true),
+            ),
+        )
+        val pinnedOnlyPreview = SwitcherLivePreviewModel.build(
+            config = SwitcherConfig(),
+            capability = PrivilegedCapabilityState.StandardOnly,
+            mruSnapshot = pinnedOnlySnapshot,
+        )
+        assertEquals("com.pin0", pinnedOnlyPreview.activeSlidePreviewItem?.packageName)
+        assertTrue(pinnedOnlyPreview.visibleSlidebarMruWindow.isEmpty())
+        assertEquals(-1, pinnedOnlyPreview.highlightedVisibleMruIndex)
     }
 }

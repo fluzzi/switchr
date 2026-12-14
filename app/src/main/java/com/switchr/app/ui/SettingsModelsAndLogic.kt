@@ -29,6 +29,111 @@ enum class SettingsTab {
     ICONS_AND_DIAG,
 }
 
+data class PendingDraftCommit<T>(
+    val generation: Long,
+    val baseAuthoritativeEpoch: Long,
+    val value: T,
+)
+
+class DraftCommitController<T>(
+    initialAuthoritative: T,
+    private val mergeCommittedOntoAuthoritative: (committedDraft: T, currentAuthoritative: T) -> T = { draft, _ -> draft },
+) {
+    var authoritativeValue: T = initialAuthoritative
+        private set
+
+    var draftValue: T? = null
+        private set
+
+    var generation: Long = 0L
+        private set
+
+    var inFlightCommitGeneration: Long = 0L
+        private set
+
+    private var authoritativeEpoch: Long = 0L
+    private var lastCommittedGeneration: Long = 0L
+
+    val effectiveValue: T
+        get() = draftValue ?: authoritativeValue
+
+    val hasActiveDraft: Boolean
+        get() = draftValue != null
+
+    val hasInFlightCommit: Boolean
+        get() = inFlightCommitGeneration != 0L && inFlightCommitGeneration == generation
+
+    fun onAuthoritativeUpdated(newAuthoritative: T): T {
+        authoritativeValue = newAuthoritative
+        authoritativeEpoch++
+        val currentDraft = draftValue
+        if (currentDraft != null) {
+            val rebasedDraft = mergeCommittedOntoAuthoritative(currentDraft, newAuthoritative)
+            if (inFlightCommitGeneration == generation && rebasedDraft == newAuthoritative) {
+                draftValue = null
+                inFlightCommitGeneration = 0L
+            } else {
+                draftValue = rebasedDraft
+            }
+        }
+        return effectiveValue
+    }
+
+    fun beginOrUpdateDraft(transform: (T) -> T): T {
+        val next = transform(effectiveValue)
+        generation++
+        inFlightCommitGeneration = 0L
+        draftValue = next
+        return next
+    }
+
+    fun beginCommit(): PendingDraftCommit<T>? {
+        val currentDraft = draftValue ?: return null
+        val commitGen = generation
+        inFlightCommitGeneration = commitGen
+        return PendingDraftCommit(
+            generation = commitGen,
+            baseAuthoritativeEpoch = authoritativeEpoch,
+            value = currentDraft,
+        )
+    }
+
+    fun finishCommit(
+        token: PendingDraftCommit<T>,
+        committed: Boolean,
+    ): T {
+        if (token.generation != generation) {
+            if (committed && token.generation > lastCommittedGeneration) {
+                lastCommittedGeneration = token.generation
+                authoritativeValue = if (authoritativeEpoch == token.baseAuthoritativeEpoch) {
+                    token.value
+                } else {
+                    mergeCommittedOntoAuthoritative(token.value, authoritativeValue)
+                }
+            }
+            return effectiveValue
+        }
+        inFlightCommitGeneration = 0L
+        if (committed) {
+            lastCommittedGeneration = maxOf(lastCommittedGeneration, token.generation)
+            authoritativeValue = if (authoritativeEpoch == token.baseAuthoritativeEpoch) {
+                token.value
+            } else {
+                mergeCommittedOntoAuthoritative(token.value, authoritativeValue)
+            }
+        }
+        draftValue = null
+        return effectiveValue
+    }
+
+    fun cancelDraft(): T {
+        generation++
+        inFlightCommitGeneration = 0L
+        draftValue = null
+        return effectiveValue
+    }
+}
+
 enum class OnboardingStep {
     RESTRICTED_SETTINGS,
     ACCESSIBILITY_SERVICE,
@@ -379,6 +484,8 @@ enum class SlidePreviewZone {
 }
 
 object SwitcherLivePreviewModel {
+    const val MAX_PREVIEW_MRU_WINDOW: Int = 5
+
     data class LivePreviewState(
         val preset: SlideVisualPreset,
         val overlayOpacity: Float,
@@ -392,6 +499,9 @@ object SwitcherLivePreviewModel {
         val slidebarHomeVisible: Boolean,
         val pinnedPreviewItems: List<SwitcherItemModel>,
         val orderedSlidebarMruItems: List<SwitcherItemModel>,
+        val activeSlidePreviewItem: SwitcherItemModel? = null,
+        val visibleSlidebarMruWindow: List<SwitcherItemModel> = emptyList(),
+        val highlightedVisibleMruIndex: Int = -1,
     )
 
     private val fallbackItems: List<SwitcherItemModel> = java.util.List.of(
@@ -458,6 +568,28 @@ object SwitcherLivePreviewModel {
             if (!config.bottomUpOrder) mru else mru.asReversed()
         }
 
+        val activeSlideItem = mru.firstOrNull() ?: pinned.firstOrNull()
+        val (visibleWindow, highlightedIdx) = if (orderedMru.isEmpty()) {
+            emptyList<SwitcherItemModel>() to -1
+        } else if (config.thumbAnchorEnabled) {
+            val fullMidPos = (mru.size - 1) / 2
+            val windowSize = minOf(MAX_PREVIEW_MRU_WINDOW, orderedMru.size)
+            val targetWindowMid = (windowSize - 1) / 2
+            val windowStart = (fullMidPos - targetWindowMid).coerceIn(0, orderedMru.size - windowSize)
+            val window = java.util.List.copyOf(orderedMru.subList(windowStart, windowStart + windowSize))
+            val highlighted = fullMidPos - windowStart
+            window to highlighted
+        } else if (config.bottomUpOrder) {
+            val windowStart = (orderedMru.size - MAX_PREVIEW_MRU_WINDOW).coerceAtLeast(0)
+            val window = java.util.List.copyOf(orderedMru.subList(windowStart, orderedMru.size))
+            val highlighted = window.lastIndex
+            window to highlighted
+        } else {
+            val windowEnd = minOf(MAX_PREVIEW_MRU_WINDOW, orderedMru.size)
+            val window = java.util.List.copyOf(orderedMru.subList(0, windowEnd))
+            window to 0
+        }
+
         return LivePreviewState(
             preset = config.slidePreset,
             overlayOpacity = config.overlayOpacity,
@@ -471,6 +603,9 @@ object SwitcherLivePreviewModel {
             slidebarHomeVisible = config.slidebarHomeButtonEnabled,
             pinnedPreviewItems = java.util.List.copyOf(pinned),
             orderedSlidebarMruItems = java.util.List.copyOf(orderedMru),
+            activeSlidePreviewItem = activeSlideItem,
+            visibleSlidebarMruWindow = visibleWindow,
+            highlightedVisibleMruIndex = highlightedIdx,
         )
     }
 }

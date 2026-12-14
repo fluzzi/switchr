@@ -31,10 +31,13 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -54,6 +57,7 @@ import com.switchr.app.trigger.EdgeRole
 import com.switchr.app.trigger.EdgeStripEvaluation
 import com.switchr.app.trigger.EdgeTriggerConfig
 import com.switchr.app.trigger.EdgeTriggerGeometryCalculator
+import com.switchr.app.trigger.EdgeTriggerPersistedState
 import com.switchr.app.trigger.ExtendedBackDelegationMode
 import com.switchr.app.trigger.ImeBehavior
 import com.switchr.app.trigger.OrientationTriggerProfile
@@ -61,6 +65,9 @@ import com.switchr.app.trigger.PinnedSetBinding
 import com.switchr.app.trigger.ScreenOrientation
 import com.switchr.app.trigger.ScreenRect
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -68,22 +75,87 @@ fun TriggerEditorScreen(
     triggerConfig: EdgeTriggerConfig,
     pinnedSetBinding: PinnedSetBinding,
     onApplyLivePreviewConfig: (EdgeTriggerConfig) -> Unit,
-    onCommitTriggerConfig: ((EdgeTriggerConfig) -> EdgeTriggerConfig) -> Unit,
+    onCommitTriggerConfig: suspend ((EdgeTriggerConfig) -> EdgeTriggerConfig) -> Boolean,
     onSetPinnedSetBinding: (PinnedSetBinding) -> Unit,
     onResetTriggers: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var selectedOrientation by remember { mutableStateOf(ScreenOrientation.PORTRAIT) }
     var simulateIme by remember { mutableStateOf(false) }
-    var draftConfig by remember { mutableStateOf<EdgeTriggerConfig?>(null) }
 
-    val effectiveConfig = draftConfig ?: triggerConfig
+    val draftController = remember {
+        DraftCommitController(
+            initialAuthoritative = triggerConfig,
+            mergeCommittedOntoAuthoritative = { committedDraft, currentAuth ->
+                EdgeTriggerPersistedState.fromConfig(
+                    config = committedDraft,
+                    onboardingCompleted = false,
+                ).applyToConfig(currentAuth)
+            },
+        )
+    }
+    var effectiveConfig by remember { mutableStateOf(draftController.effectiveValue) }
     val activeProfile = effectiveConfig.profileFor(selectedOrientation)
-    val latestConfig by rememberUpdatedState(effectiveConfig)
+
+    val coroutineScope = rememberCoroutineScope()
     val latestOrientation by rememberUpdatedState(selectedOrientation)
-    val latestBaseConfig by rememberUpdatedState(triggerConfig)
     val latestApplyPreview by rememberUpdatedState(onApplyLivePreviewConfig)
     val latestCommitConfig by rememberUpdatedState(onCommitTriggerConfig)
+
+    LaunchedEffect(triggerConfig) {
+        effectiveConfig = draftController.onAuthoritativeUpdated(triggerConfig)
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (draftController.hasActiveDraft && !draftController.hasInFlightCommit) {
+                val restored = draftController.cancelDraft()
+                latestApplyPreview(restored)
+            }
+        }
+    }
+
+    fun updateDraft(transform: (EdgeTriggerConfig) -> EdgeTriggerConfig) {
+        val next = draftController.beginOrUpdateDraft(transform)
+        effectiveConfig = next
+        latestApplyPreview(next)
+    }
+
+    fun cancelDraftAndRestorePreview() {
+        val hadDraft = draftController.hasActiveDraft
+        val restored = draftController.cancelDraft()
+        effectiveConfig = restored
+        if (hadDraft) {
+            latestApplyPreview(restored)
+        }
+    }
+
+    fun commitActiveDraft() {
+        val pending = draftController.beginCommit() ?: return
+        if (!coroutineScope.isActive) {
+            val restored = draftController.cancelDraft()
+            effectiveConfig = restored
+            latestApplyPreview(restored)
+            return
+        }
+        val committedValue = pending.value
+        coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val ok = latestCommitConfig { committedValue }
+            val resolved = draftController.finishCommit(pending, committed = ok)
+            effectiveConfig = resolved
+            if (!ok) {
+                latestApplyPreview(resolved)
+            }
+        }
+    }
+
+    fun commitDiscrete(transform: (EdgeTriggerConfig) -> EdgeTriggerConfig) {
+        cancelDraftAndRestorePreview()
+        if (!coroutineScope.isActive) return
+        coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            latestCommitConfig(transform)
+        }
+    }
 
     val (previewEnv, previewEval) = remember(effectiveConfig, selectedOrientation, simulateIme) {
         TriggerEditorDragMath.evaluatePreview(
@@ -113,7 +185,7 @@ fun TriggerEditorScreen(
                         SegmentedButton(
                             selected = selectedOrientation == ScreenOrientation.PORTRAIT,
                             onClick = {
-                                draftConfig = null
+                                cancelDraftAndRestorePreview()
                                 selectedOrientation = ScreenOrientation.PORTRAIT
                             },
                             shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
@@ -123,7 +195,7 @@ fun TriggerEditorScreen(
                         SegmentedButton(
                             selected = selectedOrientation == ScreenOrientation.LANDSCAPE,
                             onClick = {
-                                draftConfig = null
+                                cancelDraftAndRestorePreview()
                                 selectedOrientation = ScreenOrientation.LANDSCAPE
                             },
                             shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
@@ -141,9 +213,9 @@ fun TriggerEditorScreen(
                         label = stringResource(R.string.trigger_profile_enabled, orientationLabel),
                         checked = activeProfile.enabled,
                         onCheckedChange = { enabled ->
-                            draftConfig = null
-                            onCommitTriggerConfig { current ->
-                                updateProfile(current, selectedOrientation) { it.copy(enabled = enabled) }
+                            val targetOrientation = latestOrientation
+                            commitDiscrete { current ->
+                                updateProfile(current, targetOrientation) { it.copy(enabled = enabled) }
                             }
                         },
                     )
@@ -151,8 +223,7 @@ fun TriggerEditorScreen(
                         label = stringResource(R.string.trigger_auto_pause_landscape),
                         checked = effectiveConfig.autoPauseInLandscape,
                         onCheckedChange = { paused ->
-                            draftConfig = null
-                            onCommitTriggerConfig { it.copy(autoPauseInLandscape = paused) }
+                            commitDiscrete { it.copy(autoPauseInLandscape = paused) }
                         },
                     )
                 }
@@ -204,6 +275,7 @@ fun TriggerEditorScreen(
 
                     var dragStartTopOffset by remember { mutableFloatStateOf(0f) }
                     var accumulatedDragY by remember { mutableFloatStateOf(0f) }
+                    var dragMoved by remember { mutableStateOf(false) }
 
                     val canvasModifier = if (selectedOrientation == ScreenOrientation.PORTRAIT) {
                         Modifier
@@ -220,42 +292,39 @@ fun TriggerEditorScreen(
                         contentAlignment = Alignment.Center,
                     ) {
                         Canvas(
-                            modifier = canvasModifier.pointerInput(Unit) {
+                            modifier = canvasModifier.pointerInput(selectedOrientation) {
                                 detectVerticalDragGestures(
                                     onDragStart = {
-                                        dragStartTopOffset = latestConfig.profileFor(latestOrientation).topOffsetFraction
+                                        dragStartTopOffset = draftController.effectiveValue
+                                            .profileFor(latestOrientation)
+                                            .topOffsetFraction
                                         accumulatedDragY = 0f
+                                        dragMoved = false
                                     },
                                     onVerticalDrag = { change, dragAmount ->
                                         change.consume()
+                                        dragMoved = true
                                         accumulatedDragY += dragAmount
                                         val nextTop = TriggerEditorDragMath.computeDraggedTopOffsetFraction(
                                             startTopOffsetFraction = dragStartTopOffset,
                                             deltaYPx = accumulatedDragY,
                                             previewScreenHeightPx = size.height.toFloat(),
                                         )
-                                        val nextConfig = updateProfile(latestConfig, latestOrientation) { profile ->
-                                            profile.copy(topOffsetFraction = nextTop)
-                                        }
-                                        draftConfig = nextConfig
-                                        latestApplyPreview(nextConfig)
-                                    },
-                                    onDragEnd = {
-                                        val committedTop = TriggerEditorDragMath.computeDraggedTopOffsetFraction(
-                                            startTopOffsetFraction = dragStartTopOffset,
-                                            deltaYPx = accumulatedDragY,
-                                            previewScreenHeightPx = size.height.toFloat(),
-                                        )
-                                        draftConfig = null
-                                        latestCommitConfig { current ->
-                                            updateProfile(current, latestOrientation) { profile ->
-                                                profile.copy(topOffsetFraction = committedTop)
+                                        updateDraft { live ->
+                                            updateProfile(live, latestOrientation) { profile ->
+                                                profile.copy(topOffsetFraction = nextTop)
                                             }
                                         }
                                     },
+                                    onDragEnd = {
+                                        if (dragMoved) {
+                                            commitActiveDraft()
+                                        }
+                                    },
                                     onDragCancel = {
-                                        draftConfig = null
-                                        latestApplyPreview(latestBaseConfig)
+                                        if (dragMoved) {
+                                            cancelDraftAndRestorePreview()
+                                        }
                                     },
                                 )
                             },
@@ -356,8 +425,7 @@ fun TriggerEditorScreen(
                         label = stringResource(R.string.trigger_preview_diag_overlay),
                         checked = effectiveConfig.diagnosticOverlayVisible,
                         onCheckedChange = { visible ->
-                            draftConfig = null
-                            onCommitTriggerConfig { it.copy(diagnosticOverlayVisible = visible) }
+                            commitDiscrete { it.copy(diagnosticOverlayVisible = visible) }
                         },
                     )
                 }
@@ -379,8 +447,7 @@ fun TriggerEditorScreen(
                         label = stringResource(R.string.trigger_left_edge_label),
                         selected = effectiveConfig.leftEdge.role,
                         onSelected = { role ->
-                            draftConfig = null
-                            onCommitTriggerConfig { current ->
+                            commitDiscrete { current ->
                                 current.copy(leftEdge = current.leftEdge.copy(role = role))
                             }
                         },
@@ -389,8 +456,7 @@ fun TriggerEditorScreen(
                         label = stringResource(R.string.trigger_right_edge_label),
                         selected = effectiveConfig.rightEdge.role,
                         onSelected = { role ->
-                            draftConfig = null
-                            onCommitTriggerConfig { current ->
+                            commitDiscrete { current ->
                                 current.copy(rightEdge = current.rightEdge.copy(role = role))
                             }
                         },
@@ -424,8 +490,7 @@ fun TriggerEditorScreen(
                         SegmentedButton(
                             selected = effectiveConfig.coexistenceMode == BackCoexistenceMode.STANDARD_200DP_CAP,
                             onClick = {
-                                draftConfig = null
-                                onCommitTriggerConfig {
+                                commitDiscrete {
                                     it.copy(coexistenceMode = BackCoexistenceMode.STANDARD_200DP_CAP)
                                 }
                             },
@@ -436,8 +501,7 @@ fun TriggerEditorScreen(
                         SegmentedButton(
                             selected = effectiveConfig.coexistenceMode == BackCoexistenceMode.EXTENDED_ABOVE_200DP,
                             onClick = {
-                                draftConfig = null
-                                onCommitTriggerConfig {
+                                commitDiscrete {
                                     it.copy(coexistenceMode = BackCoexistenceMode.EXTENDED_ABOVE_200DP)
                                 }
                             },
@@ -456,21 +520,16 @@ fun TriggerEditorScreen(
                     Slider(
                         value = activeProfile.topOffsetFraction,
                         onValueChange = { fraction ->
+                            if (!fraction.isFinite()) return@Slider
                             val clamped = fraction.coerceIn(0f, OrientationTriggerProfile.MAX_TOP_OFFSET_FRACTION)
-                            val next = updateProfile(effectiveConfig, selectedOrientation) {
-                                it.copy(topOffsetFraction = clamped)
-                            }
-                            draftConfig = next
-                            onApplyLivePreviewConfig(next)
-                        },
-                        onValueChangeFinished = {
-                            val committed = activeProfile.topOffsetFraction
-                            draftConfig = null
-                            onCommitTriggerConfig { current ->
-                                updateProfile(current, selectedOrientation) {
-                                    it.copy(topOffsetFraction = committed)
+                            updateDraft { live ->
+                                updateProfile(live, latestOrientation) {
+                                    it.copy(topOffsetFraction = clamped)
                                 }
                             }
+                        },
+                        onValueChangeFinished = {
+                            commitActiveDraft()
                         },
                         valueRange = 0f..OrientationTriggerProfile.MAX_TOP_OFFSET_FRACTION,
                     )
@@ -486,24 +545,19 @@ fun TriggerEditorScreen(
                         Slider(
                             value = activeProfile.standardHeightDp.toFloat(),
                             onValueChange = { dpVal ->
+                                if (!dpVal.isFinite()) return@Slider
                                 val rounded = dpVal.roundToInt().coerceIn(
                                     OrientationTriggerProfile.MIN_STANDARD_HEIGHT_DP,
                                     OrientationTriggerProfile.MAX_STANDARD_HEIGHT_DP,
                                 )
-                                val next = updateProfile(effectiveConfig, selectedOrientation) {
-                                    it.copy(standardHeightDp = rounded)
-                                }
-                                draftConfig = next
-                                onApplyLivePreviewConfig(next)
-                            },
-                            onValueChangeFinished = {
-                                val committed = activeProfile.standardHeightDp
-                                draftConfig = null
-                                onCommitTriggerConfig { current ->
-                                    updateProfile(current, selectedOrientation) {
-                                        it.copy(standardHeightDp = committed)
+                                updateDraft { live ->
+                                    updateProfile(live, latestOrientation) {
+                                        it.copy(standardHeightDp = rounded)
                                     }
                                 }
+                            },
+                            onValueChangeFinished = {
+                                commitActiveDraft()
                             },
                             valueRange = OrientationTriggerProfile.MIN_STANDARD_HEIGHT_DP.toFloat()..
                                 OrientationTriggerProfile.MAX_STANDARD_HEIGHT_DP.toFloat(),
@@ -541,9 +595,9 @@ fun TriggerEditorScreen(
                                 FilterChip(
                                     selected = selected,
                                     onClick = {
-                                        draftConfig = null
-                                        onCommitTriggerConfig { current ->
-                                            updateProfile(current, selectedOrientation) {
+                                        val targetOrientation = latestOrientation
+                                        commitDiscrete { current ->
+                                            updateProfile(current, targetOrientation) {
                                                 it.copy(extendedHeightFraction = presetFraction)
                                             }
                                         }
@@ -561,24 +615,19 @@ fun TriggerEditorScreen(
                         Slider(
                             value = activeProfile.extendedHeightFraction,
                             onValueChange = { fraction ->
+                                if (!fraction.isFinite()) return@Slider
                                 val clamped = fraction.coerceIn(
                                     OrientationTriggerProfile.MIN_EXTENDED_HEIGHT_FRACTION,
                                     1.0f,
                                 )
-                                val next = updateProfile(effectiveConfig, selectedOrientation) {
-                                    it.copy(extendedHeightFraction = clamped)
-                                }
-                                draftConfig = next
-                                onApplyLivePreviewConfig(next)
-                            },
-                            onValueChangeFinished = {
-                                val committed = activeProfile.extendedHeightFraction
-                                draftConfig = null
-                                onCommitTriggerConfig { current ->
-                                    updateProfile(current, selectedOrientation) {
-                                        it.copy(extendedHeightFraction = committed)
+                                updateDraft { live ->
+                                    updateProfile(live, latestOrientation) {
+                                        it.copy(extendedHeightFraction = clamped)
                                     }
                                 }
+                            },
+                            onValueChangeFinished = {
+                                commitActiveDraft()
                             },
                             valueRange = OrientationTriggerProfile.MIN_EXTENDED_HEIGHT_FRACTION..1.0f,
                         )
@@ -601,8 +650,7 @@ fun TriggerEditorScreen(
                                 FilterChip(
                                     selected = effectiveConfig.extendedBackDelegationMode == mode,
                                     onClick = {
-                                        draftConfig = null
-                                        onCommitTriggerConfig { it.copy(extendedBackDelegationMode = mode) }
+                                        commitDiscrete { it.copy(extendedBackDelegationMode = mode) }
                                     },
                                     label = { Text(label) },
                                 )
@@ -617,24 +665,19 @@ fun TriggerEditorScreen(
                     Slider(
                         value = activeProfile.thicknessDp.toFloat(),
                         onValueChange = { dpVal ->
+                            if (!dpVal.isFinite()) return@Slider
                             val rounded = dpVal.roundToInt().coerceIn(
                                 OrientationTriggerProfile.MIN_THICKNESS_DP,
                                 OrientationTriggerProfile.MAX_THICKNESS_DP,
                             )
-                            val next = updateProfile(effectiveConfig, selectedOrientation) {
-                                it.copy(thicknessDp = rounded)
-                            }
-                            draftConfig = next
-                            onApplyLivePreviewConfig(next)
-                        },
-                        onValueChangeFinished = {
-                            val committed = activeProfile.thicknessDp
-                            draftConfig = null
-                            onCommitTriggerConfig { current ->
-                                updateProfile(current, selectedOrientation) {
-                                    it.copy(thicknessDp = committed)
+                            updateDraft { live ->
+                                updateProfile(live, latestOrientation) {
+                                    it.copy(thicknessDp = rounded)
                                 }
                             }
+                        },
+                        onValueChangeFinished = {
+                            commitActiveDraft()
                         },
                         valueRange = OrientationTriggerProfile.MIN_THICKNESS_DP.toFloat()..
                             OrientationTriggerProfile.MAX_THICKNESS_DP.toFloat(),
@@ -644,16 +687,14 @@ fun TriggerEditorScreen(
                         label = stringResource(R.string.trigger_auto_hide_fullscreen),
                         checked = effectiveConfig.autoHideInFullscreen,
                         onCheckedChange = { hide ->
-                            draftConfig = null
-                            onCommitTriggerConfig { it.copy(autoHideInFullscreen = hide) }
+                            commitDiscrete { it.copy(autoHideInFullscreen = hide) }
                         },
                     )
                     SwitchRow(
                         label = stringResource(R.string.trigger_system_gesture_exclusion),
                         checked = effectiveConfig.requestSystemGestureExclusion,
                         onCheckedChange = { enabled ->
-                            draftConfig = null
-                            onCommitTriggerConfig { it.copy(requestSystemGestureExclusion = enabled) }
+                            commitDiscrete { it.copy(requestSystemGestureExclusion = enabled) }
                         },
                     )
                 }
@@ -684,8 +725,7 @@ fun TriggerEditorScreen(
                             FilterChip(
                                 selected = effectiveConfig.imeBehavior == behavior,
                                 onClick = {
-                                    draftConfig = null
-                                    onCommitTriggerConfig { it.copy(imeBehavior = behavior) }
+                                    commitDiscrete { it.copy(imeBehavior = behavior) }
                                 },
                                 label = { Text(label) },
                             )
@@ -700,15 +740,14 @@ fun TriggerEditorScreen(
                         Slider(
                             value = effectiveConfig.imeBackGapDp.toFloat(),
                             onValueChange = { gap ->
+                                if (!gap.isFinite()) return@Slider
                                 val rounded = gap.roundToInt().coerceIn(0, EdgeTriggerConfig.MAX_IME_BACK_GAP_DP)
-                                val next = effectiveConfig.copy(imeBackGapDp = rounded)
-                                draftConfig = next
-                                onApplyLivePreviewConfig(next)
+                                updateDraft { live ->
+                                    live.copy(imeBackGapDp = rounded)
+                                }
                             },
                             onValueChangeFinished = {
-                                val committed = effectiveConfig.imeBackGapDp
-                                draftConfig = null
-                                onCommitTriggerConfig { it.copy(imeBackGapDp = committed) }
+                                commitActiveDraft()
                             },
                             valueRange = 0f..EdgeTriggerConfig.MAX_IME_BACK_GAP_DP.toFloat(),
                         )
@@ -720,7 +759,7 @@ fun TriggerEditorScreen(
         item {
             OutlinedButton(
                 onClick = {
-                    draftConfig = null
+                    cancelDraftAndRestorePreview()
                     onResetTriggers()
                 },
                 modifier = Modifier.fillMaxWidth(),

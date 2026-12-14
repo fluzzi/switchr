@@ -38,6 +38,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -57,10 +58,13 @@ import com.switchr.app.mru.MruMutationResult
 import com.switchr.app.mru.MruRuntimeCommand
 import com.switchr.app.mru.SwitchrMruStoreProvider
 import com.switchr.app.privileged.StandardController
+import com.switchr.app.render.SwitcherConfigMutationResult
 import com.switchr.app.render.SwitcherConfigRepository
 import com.switchr.app.render.SwitchrSwitcherConfigStoreProvider
 import com.switchr.app.service.SwitchrAccessibilityService
 import com.switchr.app.trigger.EdgeTriggerConfigRepository
+import com.switchr.app.trigger.EdgeTriggerMutationResult
+import com.switchr.app.trigger.EdgeTriggerPersistedState
 import com.switchr.app.trigger.SwitchrEdgeTriggerStoreProvider
 import kotlinx.coroutines.launch
 
@@ -89,12 +93,16 @@ class MainActivity : ComponentActivity() {
         setContent {
             SwitchrTheme {
                 val connectionState by SwitchrAccessibilityService.connectionState.collectAsStateWithLifecycle()
-                val triggerConfig by SwitchrAccessibilityService.triggerConfig.collectAsStateWithLifecycle()
+                val runtimeTriggerConfig by SwitchrAccessibilityService.triggerConfig.collectAsStateWithLifecycle()
+                val persistedTriggerState by edgeTriggerConfigRepository.state.collectAsStateWithLifecycle()
+                val authoritativeTriggerConfig = remember(persistedTriggerState, runtimeTriggerConfig) {
+                    persistedTriggerState.applyToConfig(runtimeTriggerConfig)
+                }
                 val triggerPersistence by SwitchrAccessibilityService.triggerPersistenceState.collectAsStateWithLifecycle()
                 val triggerDiagnostics by SwitchrAccessibilityService.triggerDiagnostics.collectAsStateWithLifecycle()
                 val mruState by SwitchrAccessibilityService.mruState.collectAsStateWithLifecycle()
                 val iconPackState by SwitchrAccessibilityService.iconPackState.collectAsStateWithLifecycle()
-                val switcherConfig by SwitchrAccessibilityService.switcherConfig.collectAsStateWithLifecycle()
+                val persistedSwitcherConfig by switcherConfigRepository.state.collectAsStateWithLifecycle()
                 val switcherTelemetry by SwitchrAccessibilityService.switcherTelemetry.collectAsStateWithLifecycle()
                 val privilegedCapability by SwitchrAccessibilityService.privilegedCapabilityState.collectAsStateWithLifecycle()
 
@@ -136,12 +144,27 @@ class MainActivity : ComponentActivity() {
                 ) { contentModifier ->
                     when (selectedTab) {
                         SettingsTab.TRIGGERS -> TriggerEditorScreen(
-                            triggerConfig = triggerConfig,
+                            triggerConfig = authoritativeTriggerConfig,
                             pinnedSetBinding = mruState.pinnedSetBinding,
-                            onApplyLivePreviewConfig = {},
+                            onApplyLivePreviewConfig = { previewConfig ->
+                                SwitchrAccessibilityService.runtimeHub.applyTriggerSettings(
+                                    EdgeTriggerPersistedState.fromConfig(
+                                        config = previewConfig,
+                                        onboardingCompleted = persistedTriggerState.onboardingCompleted,
+                                    ),
+                                )
+                            },
                             onCommitTriggerConfig = { transform ->
-                                lifecycleScope.launch {
-                                    edgeTriggerConfigRepository.updateFromConfig(transform)
+                                var committedOk = false
+                                try {
+                                    committedOk = edgeTriggerConfigRepository.updateFromConfig(transform) is EdgeTriggerMutationResult.Committed
+                                    committedOk
+                                } finally {
+                                    if (!committedOk) {
+                                        SwitchrAccessibilityService.runtimeHub.applyTriggerSettings(
+                                            edgeTriggerConfigRepository.state.value,
+                                        )
+                                    }
                                 }
                             },
                             onSetPinnedSetBinding = { binding ->
@@ -158,13 +181,23 @@ class MainActivity : ComponentActivity() {
                         )
 
                         SettingsTab.SLIDE_AND_BAR -> SwitcherSettingsScreen(
-                            switcherConfig = switcherConfig,
+                            switcherConfig = persistedSwitcherConfig,
                             privilegedCapability = privilegedCapability,
                             mruSnapshot = mruState,
-                            onApplyLivePreviewConfig = {},
+                            onApplyLivePreviewConfig = { previewConfig ->
+                                SwitchrAccessibilityService.switcherRuntimeHub.publishConfig(previewConfig)
+                            },
                             onCommitSwitcherConfig = { transform ->
-                                lifecycleScope.launch {
-                                    switcherConfigRepository.updateConfig(transform)
+                                var committedOk = false
+                                try {
+                                    committedOk = switcherConfigRepository.updateConfig(transform) is SwitcherConfigMutationResult.Committed
+                                    committedOk
+                                } finally {
+                                    if (!committedOk) {
+                                        SwitchrAccessibilityService.switcherRuntimeHub.publishConfig(
+                                            switcherConfigRepository.state.value,
+                                        )
+                                    }
                                 }
                             },
                             onResetSwitcher = {
@@ -227,7 +260,7 @@ class MainActivity : ComponentActivity() {
                             iconPackState = iconPackState,
                             iconPackRepository = iconPackRepository,
                             mruSnapshot = mruState,
-                            triggerConfig = triggerConfig,
+                            triggerConfig = authoritativeTriggerConfig,
                             triggerDiagnostics = triggerDiagnostics,
                             switcherTelemetry = switcherTelemetry,
                             serviceConnected = connectionState.isConnected,

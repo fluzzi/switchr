@@ -35,9 +35,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,6 +59,9 @@ import com.switchr.app.render.SlideVerticalAction
 import com.switchr.app.render.SlideVisualPreset
 import com.switchr.app.render.SwitcherConfig
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 private enum class SwitcherPreviewSurface {
     SLIDE,
@@ -68,16 +75,75 @@ fun SwitcherSettingsScreen(
     privilegedCapability: PrivilegedCapabilityState,
     mruSnapshot: MruRuntimeSnapshot,
     onApplyLivePreviewConfig: (SwitcherConfig) -> Unit,
-    onCommitSwitcherConfig: ((SwitcherConfig) -> SwitcherConfig) -> Unit,
+    onCommitSwitcherConfig: suspend ((SwitcherConfig) -> SwitcherConfig) -> Boolean,
     onResetSwitcher: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var draftConfig by remember { mutableStateOf<SwitcherConfig?>(null) }
+    val draftController = remember { DraftCommitController(switcherConfig) }
+    var effectiveConfig by remember { mutableStateOf(draftController.effectiveValue) }
     var previewSurface by remember { mutableStateOf(SwitcherPreviewSurface.SLIDE) }
     var simulatedZone by remember { mutableStateOf(SlidePreviewZone.CENTER) }
     var slidebarExpandedPreview by remember { mutableStateOf(true) }
 
-    val effectiveConfig = draftConfig ?: switcherConfig
+    val coroutineScope = rememberCoroutineScope()
+    val latestApplyPreview by rememberUpdatedState(onApplyLivePreviewConfig)
+    val latestCommitConfig by rememberUpdatedState(onCommitSwitcherConfig)
+
+    LaunchedEffect(switcherConfig) {
+        effectiveConfig = draftController.onAuthoritativeUpdated(switcherConfig)
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (draftController.hasActiveDraft && !draftController.hasInFlightCommit) {
+                val restored = draftController.cancelDraft()
+                latestApplyPreview(restored)
+            }
+        }
+    }
+
+    fun updateDraft(transform: (SwitcherConfig) -> SwitcherConfig) {
+        val next = draftController.beginOrUpdateDraft(transform)
+        effectiveConfig = next
+        latestApplyPreview(next)
+    }
+
+    fun cancelDraftAndRestorePreview() {
+        val hadDraft = draftController.hasActiveDraft
+        val restored = draftController.cancelDraft()
+        effectiveConfig = restored
+        if (hadDraft) {
+            latestApplyPreview(restored)
+        }
+    }
+
+    fun commitActiveDraft() {
+        val pending = draftController.beginCommit() ?: return
+        if (!coroutineScope.isActive) {
+            val restored = draftController.cancelDraft()
+            effectiveConfig = restored
+            latestApplyPreview(restored)
+            return
+        }
+        val committedValue = pending.value
+        coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val ok = latestCommitConfig { committedValue }
+            val resolved = draftController.finishCommit(pending, committed = ok)
+            effectiveConfig = resolved
+            if (!ok) {
+                latestApplyPreview(resolved)
+            }
+        }
+    }
+
+    fun commitDiscrete(transform: (SwitcherConfig) -> SwitcherConfig) {
+        cancelDraftAndRestorePreview()
+        if (!coroutineScope.isActive) return
+        coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            latestCommitConfig(transform)
+        }
+    }
+
     val previewState = remember(effectiveConfig, privilegedCapability, mruSnapshot) {
         SwitcherLivePreviewModel.build(
             config = effectiveConfig,
@@ -179,8 +245,7 @@ fun SwitcherSettingsScreen(
                             SegmentedButton(
                                 selected = effectiveConfig.slidePreset == preset,
                                 onClick = {
-                                    draftConfig = null
-                                    onCommitSwitcherConfig { it.copy(slidePreset = preset) }
+                                    commitDiscrete { it.copy(slidePreset = preset) }
                                 },
                                 shape = SegmentedButtonDefaults.itemShape(index = idx, count = presets.size),
                             ) {
@@ -197,18 +262,15 @@ fun SwitcherSettingsScreen(
                     Slider(
                         value = effectiveConfig.overlayOpacity,
                         onValueChange = { alpha ->
+                            if (!alpha.isFinite()) return@Slider
                             val clamped = alpha.coerceIn(
                                 SwitcherConfig.MIN_OVERLAY_OPACITY,
                                 SwitcherConfig.MAX_OVERLAY_OPACITY,
                             )
-                            val next = effectiveConfig.copy(overlayOpacity = clamped)
-                            draftConfig = next
-                            onApplyLivePreviewConfig(next)
+                            updateDraft { live -> live.copy(overlayOpacity = clamped) }
                         },
                         onValueChangeFinished = {
-                            val committed = effectiveConfig.overlayOpacity
-                            draftConfig = null
-                            onCommitSwitcherConfig { it.copy(overlayOpacity = committed) }
+                            commitActiveDraft()
                         },
                         valueRange = SwitcherConfig.MIN_OVERLAY_OPACITY..SwitcherConfig.MAX_OVERLAY_OPACITY,
                     )
@@ -217,16 +279,14 @@ fun SwitcherSettingsScreen(
                         label = stringResource(R.string.switcher_toggle_quick_flip),
                         checked = effectiveConfig.quickFlipEnabled,
                         onCheckedChange = { enabled ->
-                            draftConfig = null
-                            onCommitSwitcherConfig { it.copy(quickFlipEnabled = enabled) }
+                            commitDiscrete { it.copy(quickFlipEnabled = enabled) }
                         },
                     )
                     SwitcherSwitchRow(
                         label = stringResource(R.string.switcher_toggle_live_switching),
                         checked = effectiveConfig.liveSwitchingEnabled,
                         onCheckedChange = { enabled ->
-                            draftConfig = null
-                            onCommitSwitcherConfig { it.copy(liveSwitchingEnabled = enabled) }
+                            commitDiscrete { it.copy(liveSwitchingEnabled = enabled) }
                         },
                     )
                 }
@@ -247,8 +307,7 @@ fun SwitcherSettingsScreen(
                     VerticalActionChips(
                         selected = effectiveConfig.swipeUpAction,
                         onSelect = { action ->
-                            draftConfig = null
-                            onCommitSwitcherConfig { it.copy(swipeUpAction = action) }
+                            commitDiscrete { it.copy(swipeUpAction = action) }
                         },
                     )
 
@@ -261,8 +320,7 @@ fun SwitcherSettingsScreen(
                     VerticalActionChips(
                         selected = effectiveConfig.swipeDownAction,
                         onSelect = { action ->
-                            draftConfig = null
-                            onCommitSwitcherConfig { it.copy(swipeDownAction = action) }
+                            commitDiscrete { it.copy(swipeDownAction = action) }
                         },
                     )
 
@@ -325,18 +383,15 @@ fun SwitcherSettingsScreen(
                     Slider(
                         value = effectiveConfig.slidebarDwellMs.toFloat(),
                         onValueChange = { msVal ->
+                            if (!msVal.isFinite()) return@Slider
                             val rounded = msVal.roundToInt().toLong().coerceIn(
                                 SwitcherConfig.MIN_SLIDEBAR_DWELL_MS,
                                 SwitcherConfig.MAX_SLIDEBAR_DWELL_MS,
                             )
-                            val next = effectiveConfig.copy(slidebarDwellMs = rounded)
-                            draftConfig = next
-                            onApplyLivePreviewConfig(next)
+                            updateDraft { live -> live.copy(slidebarDwellMs = rounded) }
                         },
                         onValueChangeFinished = {
-                            val committed = effectiveConfig.slidebarDwellMs
-                            draftConfig = null
-                            onCommitSwitcherConfig { it.copy(slidebarDwellMs = committed) }
+                            commitActiveDraft()
                         },
                         valueRange = SwitcherConfig.MIN_SLIDEBAR_DWELL_MS.toFloat()..
                             SwitcherConfig.MAX_SLIDEBAR_DWELL_MS.toFloat(),
@@ -346,32 +401,28 @@ fun SwitcherSettingsScreen(
                         label = stringResource(R.string.switcher_toggle_home_button),
                         checked = effectiveConfig.slidebarHomeButtonEnabled,
                         onCheckedChange = { enabled ->
-                            draftConfig = null
-                            onCommitSwitcherConfig { it.copy(slidebarHomeButtonEnabled = enabled) }
+                            commitDiscrete { it.copy(slidebarHomeButtonEnabled = enabled) }
                         },
                     )
                     SwitcherSwitchRow(
                         label = stringResource(R.string.switcher_toggle_thumb_anchor),
                         checked = effectiveConfig.thumbAnchorEnabled,
                         onCheckedChange = { enabled ->
-                            draftConfig = null
-                            onCommitSwitcherConfig { it.copy(thumbAnchorEnabled = enabled) }
+                            commitDiscrete { it.copy(thumbAnchorEnabled = enabled) }
                         },
                     )
                     SwitcherSwitchRow(
                         label = stringResource(R.string.switcher_toggle_bottom_up),
                         checked = effectiveConfig.bottomUpOrder,
                         onCheckedChange = { enabled ->
-                            draftConfig = null
-                            onCommitSwitcherConfig { it.copy(bottomUpOrder = enabled) }
+                            commitDiscrete { it.copy(bottomUpOrder = enabled) }
                         },
                     )
                     SwitcherSwitchRow(
                         label = stringResource(R.string.switcher_toggle_transition_anim),
                         checked = effectiveConfig.slidebarTransitionAnimationEnabled,
                         onCheckedChange = { enabled ->
-                            draftConfig = null
-                            onCommitSwitcherConfig {
+                            commitDiscrete {
                                 it.copy(slidebarTransitionAnimationEnabled = enabled)
                             }
                         },
@@ -380,8 +431,7 @@ fun SwitcherSettingsScreen(
                         label = stringResource(R.string.switcher_toggle_dynamic_accent),
                         checked = effectiveConfig.dynamicAppAccentEnabled,
                         onCheckedChange = { enabled ->
-                            draftConfig = null
-                            onCommitSwitcherConfig { it.copy(dynamicAppAccentEnabled = enabled) }
+                            commitDiscrete { it.copy(dynamicAppAccentEnabled = enabled) }
                         },
                     )
                 }
@@ -391,7 +441,7 @@ fun SwitcherSettingsScreen(
         item {
             OutlinedButton(
                 onClick = {
-                    draftConfig = null
+                    cancelDraftAndRestorePreview()
                     onResetSwitcher()
                 },
                 modifier = Modifier.fillMaxWidth(),
@@ -437,8 +487,7 @@ private fun SlideLivePreviewCanvas(
     previewState: SwitcherLivePreviewModel.LivePreviewState,
     simulatedZone: SlidePreviewZone,
 ) {
-    val previewItem = previewState.orderedSlidebarMruItems.firstOrNull()
-        ?: previewState.pinnedPreviewItems.firstOrNull()
+    val previewItem = previewState.activeSlidePreviewItem
     val rawAccentArgb = previewItem?.accentColorArgb
     val effectiveAccent = if (previewState.useDynamicAccent && rawAccentArgb != null) {
         Color(rawAccentArgb)
@@ -599,14 +648,8 @@ private fun SlidebarLivePreviewBox(
     previewState: SwitcherLivePreviewModel.LivePreviewState,
     expanded: Boolean,
 ) {
-    val mruSubset = previewState.orderedSlidebarMruItems.take(5)
-    val midIdx = if (previewState.slidebarThumbAnchored && mruSubset.isNotEmpty()) {
-        (mruSubset.size - 1) / 2
-    } else if (previewState.slidebarBottomUp && mruSubset.isNotEmpty()) {
-        mruSubset.lastIndex
-    } else {
-        0
-    }
+    val mruSubset = previewState.visibleSlidebarMruWindow
+    val highlightedIdx = previewState.highlightedVisibleMruIndex
 
     Box(
         modifier = Modifier.fillMaxWidth(),
@@ -646,7 +689,7 @@ private fun SlidebarLivePreviewBox(
                         label = item.label,
                         accentArgb = item.accentColorArgb,
                         useDynamicAccent = previewState.useDynamicAccent,
-                        highlighted = idx == midIdx,
+                        highlighted = idx == highlightedIdx,
                         expanded = expanded,
                     )
                 }
