@@ -57,20 +57,26 @@ import com.switchr.app.mru.MruEngine
 import com.switchr.app.mru.MruMutationResult
 import com.switchr.app.mru.MruRuntimeCommand
 import com.switchr.app.mru.SwitchrMruStoreProvider
+import com.switchr.app.privileged.PrivilegedCapabilityState
+import com.switchr.app.privileged.PrivilegedConfigMutationResult
 import com.switchr.app.privileged.PrivilegedConfigRepository
 import com.switchr.app.privileged.ShizukuController
 import com.switchr.app.privileged.StandardController
 import com.switchr.app.privileged.SwitchrPrivilegedStoreProvider
+import com.switchr.app.privileged.SystemBackMutationResult
+import com.switchr.app.privileged.SystemBackSuppressionTarget
 import com.switchr.app.render.SwitcherConfigMutationResult
 import com.switchr.app.render.SwitcherConfigRepository
 import com.switchr.app.render.SwitchrSwitcherConfigStoreProvider
 import com.switchr.app.service.SwitchrAccessibilityService
+import com.switchr.app.trigger.BackCoexistenceMode
 import com.switchr.app.trigger.EdgeTriggerConfigRepository
 import com.switchr.app.trigger.EdgeTriggerMutationResult
 import com.switchr.app.trigger.EdgeTriggerPersistedState
 import com.switchr.app.trigger.SwitchrEdgeTriggerStoreProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private val edgeTriggerConfigRepository: EdgeTriggerConfigRepository by lazy {
@@ -167,9 +173,21 @@ class MainActivity : ComponentActivity() {
                                 )
                             },
                             onCommitTriggerConfig = { transform ->
+                                val wasExtended = edgeTriggerConfigRepository.state.value.coexistenceMode ==
+                                    BackCoexistenceMode.EXTENDED_ABOVE_200DP
                                 var committedOk = false
                                 try {
                                     committedOk = edgeTriggerConfigRepository.updateFromConfig(transform) is EdgeTriggerMutationResult.Committed
+                                    if (committedOk &&
+                                        edgeTriggerConfigRepository.state.value.coexistenceMode == BackCoexistenceMode.STANDARD_200DP_CAP &&
+                                        shizukuController.capabilityState is PrivilegedCapabilityState.ShizukuReady &&
+                                        (shizukuController.shouldAutoRestoreSystemBack() ||
+                                            (wasExtended && !shizukuController.diagnosticsSnapshot.systemBackState.isKnown))
+                                    ) {
+                                        lifecycleScope.launch(Dispatchers.IO) {
+                                            runCatching { shizukuController.restoreSystemBackGesture() }
+                                        }
+                                    }
                                     committedOk
                                 } finally {
                                     if (!committedOk) {
@@ -186,10 +204,44 @@ class MainActivity : ComponentActivity() {
                             },
                             onResetTriggers = {
                                 lifecycleScope.launch {
-                                    edgeTriggerConfigRepository.resetTriggerSettings()
+                                    val wasExtended = edgeTriggerConfigRepository.state.value.coexistenceMode ==
+                                        BackCoexistenceMode.EXTENDED_ABOVE_200DP
+                                    val resetOk = edgeTriggerConfigRepository.resetTriggerSettings() is EdgeTriggerMutationResult.Committed
+                                    if (resetOk &&
+                                        edgeTriggerConfigRepository.state.value.coexistenceMode == BackCoexistenceMode.STANDARD_200DP_CAP &&
+                                        shizukuController.capabilityState is PrivilegedCapabilityState.ShizukuReady &&
+                                        (shizukuController.shouldAutoRestoreSystemBack() ||
+                                            (wasExtended && !shizukuController.diagnosticsSnapshot.systemBackState.isKnown))
+                                    ) {
+                                        lifecycleScope.launch(Dispatchers.IO) {
+                                            runCatching { shizukuController.restoreSystemBackGesture() }
+                                        }
+                                    }
                                 }
                             },
                             modifier = contentModifier,
+                            isServiceConnected = connectionState.isConnected,
+                            shizukuDiagnostics = shizukuDiagnostics,
+                            onRefreshSystemBackState = {
+                                withContext(Dispatchers.IO) {
+                                    runCatching { shizukuController.querySystemBackGestureState() }
+                                    Unit
+                                }
+                            },
+                            onSetSystemBackSuppression = { target ->
+                                if (target != SystemBackSuppressionTarget.NONE &&
+                                    !SwitchrAccessibilityService.connectionState.value.isConnected
+                                ) {
+                                    SystemBackMutationResult.FailedSafe(
+                                        reason = "accessibility_service_disconnected",
+                                        state = shizukuController.diagnosticsSnapshot.systemBackState,
+                                    )
+                                } else {
+                                    withContext(Dispatchers.IO) {
+                                        shizukuController.setSystemBackSuppression(target)
+                                    }
+                                }
+                            },
                         )
 
                         SettingsTab.SLIDE_AND_BAR -> SwitcherSettingsScreen(
@@ -279,7 +331,12 @@ class MainActivity : ComponentActivity() {
                             shizukuDiagnostics = shizukuDiagnostics,
                             onSetShizukuEnabled = { enabled ->
                                 lifecycleScope.launch(Dispatchers.IO) {
-                                    privilegedConfigRepository.setShizukuEnabled(enabled)
+                                    val res = privilegedConfigRepository.setShizukuEnabled(enabled)
+                                    if (res is PrivilegedConfigMutationResult.Committed &&
+                                        shizukuController.capabilityState is PrivilegedCapabilityState.ShizukuReady
+                                    ) {
+                                        runCatching { shizukuController.querySystemBackGestureState() }
+                                    }
                                 }
                             },
                             onRequestShizukuPermission = {
@@ -289,12 +346,18 @@ class MainActivity : ComponentActivity() {
                             },
                             onResetShizukuCircuitBreaker = {
                                 lifecycleScope.launch(Dispatchers.IO) {
-                                    shizukuController.resetCircuitBreakerAndProbe()
+                                    val cap = shizukuController.resetCircuitBreakerAndProbe()
+                                    if (cap is PrivilegedCapabilityState.ShizukuReady) {
+                                        runCatching { shizukuController.querySystemBackGestureState() }
+                                    }
                                 }
                             },
                             onRefreshShizukuDiagnostics = {
                                 lifecycleScope.launch(Dispatchers.IO) {
-                                    shizukuController.refreshStatus()
+                                    val cap = shizukuController.refreshStatus()
+                                    if (cap is PrivilegedCapabilityState.ShizukuReady) {
+                                        runCatching { shizukuController.querySystemBackGestureState() }
+                                    }
                                 }
                             },
                             onSelectIconPack = { packPkg ->
@@ -399,7 +462,12 @@ class MainActivity : ComponentActivity() {
                         shizukuDiagnostics = shizukuDiagnostics,
                         onSetShizukuEnabled = { enabled ->
                             lifecycleScope.launch(Dispatchers.IO) {
-                                privilegedConfigRepository.setShizukuEnabled(enabled)
+                                val res = privilegedConfigRepository.setShizukuEnabled(enabled)
+                                if (res is PrivilegedConfigMutationResult.Committed &&
+                                    shizukuController.capabilityState is PrivilegedCapabilityState.ShizukuReady
+                                ) {
+                                    runCatching { shizukuController.querySystemBackGestureState() }
+                                }
                             }
                         },
                         onRequestShizukuPermission = {
@@ -409,7 +477,10 @@ class MainActivity : ComponentActivity() {
                         },
                         onResetShizukuCircuitBreaker = {
                             lifecycleScope.launch(Dispatchers.IO) {
-                                shizukuController.resetCircuitBreakerAndProbe()
+                                val cap = shizukuController.resetCircuitBreakerAndProbe()
+                                if (cap is PrivilegedCapabilityState.ShizukuReady) {
+                                    runCatching { shizukuController.querySystemBackGestureState() }
+                                }
                             }
                         },
                         onOpenAppDetailsSettings = ::openAppDetailsSettings,

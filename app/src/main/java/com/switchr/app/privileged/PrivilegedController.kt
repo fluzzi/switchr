@@ -98,6 +98,42 @@ class RunningTasksSnapshot private constructor(
     }
 }
 
+enum class SystemBackSuppressionTarget {
+    NONE,
+    LEFT_ONLY,
+    RIGHT_ONLY,
+    BOTH_EDGES,
+}
+
+data class SystemBackGestureState(
+    val leftScaleRaw: String? = null,
+    val rightScaleRaw: String? = null,
+    val isLeftDisabled: Boolean = false,
+    val isRightDisabled: Boolean = false,
+    val isKnown: Boolean = false,
+    val lastError: String? = null,
+) {
+    val activeSuppressionTarget: SystemBackSuppressionTarget
+        get() = when {
+            isLeftDisabled && isRightDisabled -> SystemBackSuppressionTarget.BOTH_EDGES
+            isLeftDisabled -> SystemBackSuppressionTarget.LEFT_ONLY
+            isRightDisabled -> SystemBackSuppressionTarget.RIGHT_ONLY
+            else -> SystemBackSuppressionTarget.NONE
+        }
+
+    val hasAnyEdgeDisabled: Boolean
+        get() = isLeftDisabled || isRightDisabled
+}
+
+sealed interface SystemBackMutationResult {
+    data class Applied(val state: SystemBackGestureState) : SystemBackMutationResult
+    data object UnsupportedInStandardMode : SystemBackMutationResult
+    data class FailedSafe(
+        val reason: String,
+        val state: SystemBackGestureState? = null,
+    ) : SystemBackMutationResult
+}
+
 data class ShizukuDiagnosticsSnapshot(
     val isHydrated: Boolean = false,
     val isPersistenceDegraded: Boolean = false,
@@ -112,6 +148,7 @@ data class ShizukuDiagnosticsSnapshot(
     val circuitTripCount: Int = 0,
     val cachedRunningAppCount: Int = 0,
     val removeTaskSupported: Boolean = true,
+    val systemBackState: SystemBackGestureState = SystemBackGestureState(),
 ) {
     init {
         require(circuitTripCount >= 0) { "circuitTripCount ($circuitTripCount) must be >= 0" }
@@ -157,4 +194,12 @@ interface PrivilegedController {
         RunningTasksSnapshot(runningPackages = queryRunningPackages())
 
     fun closeApp(packageName: String, taskId: Int? = null): CloseAppResult
+
+    fun querySystemBackGestureState(): SystemBackGestureState = SystemBackGestureState()
+
+    fun setSystemBackSuppression(target: SystemBackSuppressionTarget): SystemBackMutationResult =
+        SystemBackMutationResult.UnsupportedInStandardMode
+
+    fun restoreSystemBackGesture(): SystemBackMutationResult =
+        setSystemBackSuppression(SystemBackSuppressionTarget.NONE)
 }

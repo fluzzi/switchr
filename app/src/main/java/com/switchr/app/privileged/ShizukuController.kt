@@ -240,13 +240,21 @@ class ShizukuController(
 ) : PrivilegedController {
 
     private val stateLock = Any()
+    private val systemBackMutationLock = Any()
     private var stateEpoch: Long = 0L
+    private var inFlightSuppressionWrites: Int = 0
 
     @Volatile
     private var publishedCapabilityState: PrivilegedCapabilityState = PrivilegedCapabilityState.StandardOnly
 
     @Volatile
     private var publishedDiagnostics: ShizukuDiagnosticsSnapshot = ShizukuDiagnosticsSnapshot()
+
+    @Volatile
+    private var lastObservedSystemBackState: SystemBackGestureState = SystemBackGestureState()
+
+    @Volatile
+    private var managedSystemBackSuppressionActive: Boolean = false
 
     @Volatile
     private var cachedRunningTasksSnapshot: RunningTasksSnapshot = RunningTasksSnapshot()
@@ -304,6 +312,9 @@ class ShizukuController(
 
     fun peekCachedRunningTasksSnapshot(): RunningTasksSnapshot = cachedRunningTasksSnapshot
 
+    fun shouldAutoRestoreSystemBack(): Boolean =
+        managedSystemBackSuppressionActive || lastObservedSystemBackState.hasAnyEdgeDisabled
+
     fun isRunningTasksCacheExpired(): Boolean {
         if (publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady) return true
         val cached = cachedRunningTasksSnapshot
@@ -325,31 +336,65 @@ class ShizukuController(
 
     fun setOptInEnabled(enabled: Boolean): PrivilegedCapabilityState {
         var shouldProbe = false
-        var currentState: PrivilegedCapabilityState
+        var currentState: PrivilegedCapabilityState = PrivilegedCapabilityState.StandardOnly
+        var shellForRestore: ShizukuShellPort? = null
         synchronized(stateLock) {
             if (!enabled) {
+                if (publishedCapabilityState is PrivilegedCapabilityState.ShizukuReady &&
+                    (managedSystemBackSuppressionActive ||
+                        lastObservedSystemBackState.hasAnyEdgeDisabled ||
+                        inFlightSuppressionWrites > 0)
+                ) {
+                    shellForRestore = shellPort
+                }
                 stateEpoch++
                 isOptInEnabled = false
                 isCircuitOpen = false
                 circuitTripReason = null
                 activeBackend = ShizukuBackendKind.NONE
                 clearRunningTasksCacheLocked()
+                managedSystemBackSuppressionActive = false
+                lastObservedSystemBackState = SystemBackGestureState()
                 lastObservedInstalled = false
                 lastObservedBinderAlive = false
                 lastObservedPermStatus = ShizukuPermissionStatus.NOT_INSTALLED
                 publishedCapabilityState = PrivilegedCapabilityState.StandardOnly
                 publishSnapshotLocked()
-                return PrivilegedCapabilityState.StandardOnly
+            } else {
+                isOptInEnabled = true
+                if (isCircuitOpen) {
+                    currentState = PrivilegedCapabilityState.Degraded(circuitTripReason ?: "circuit_breaker_open")
+                    publishedCapabilityState = currentState
+                    publishSnapshotLocked()
+                    return currentState
+                }
+                shouldProbe = true
+                currentState = publishedCapabilityState
             }
-            isOptInEnabled = true
-            if (isCircuitOpen) {
-                currentState = PrivilegedCapabilityState.Degraded(circuitTripReason ?: "circuit_breaker_open")
-                publishedCapabilityState = currentState
-                publishSnapshotLocked()
-                return currentState
+        }
+        if (!enabled) {
+            val restoreShell = shellForRestore
+            if (restoreShell != null) {
+                synchronized(systemBackMutationLock) {
+                    val keys = arrayOf(
+                        SETTING_BACK_GESTURE_INSET_LEFT,
+                        SETTING_BACK_GESTURE_INSET_RIGHT,
+                    )
+                    for (key in keys) {
+                        try {
+                            restoreShell.executeCommand(
+                                listOf("settings", "delete", "secure", key),
+                                shellTimeoutMs,
+                            )
+                        } catch (t: Throwable) {
+                            val chain = causalChain(t)
+                            rethrowVmErrors(chain)
+                            onErrorLogger("Shizuku 4D best-effort restore failed on opt-out for $key", t)
+                        }
+                    }
+                }
             }
-            shouldProbe = true
-            currentState = publishedCapabilityState
+            return PrivilegedCapabilityState.StandardOnly
         }
         return if (shouldProbe) refreshStatus() else currentState
     }
@@ -360,6 +405,7 @@ class ShizukuController(
             if (!isOptInEnabled) {
                 activeBackend = ShizukuBackendKind.NONE
                 clearRunningTasksCacheLocked()
+                lastObservedSystemBackState = SystemBackGestureState()
                 publishedCapabilityState = PrivilegedCapabilityState.StandardOnly
                 publishSnapshotLocked()
                 return PrivilegedCapabilityState.StandardOnly
@@ -368,6 +414,7 @@ class ShizukuController(
                 val degraded = PrivilegedCapabilityState.Degraded(circuitTripReason ?: "circuit_breaker_open")
                 activeBackend = ShizukuBackendKind.NONE
                 clearRunningTasksCacheLocked()
+                lastObservedSystemBackState = SystemBackGestureState()
                 publishedCapabilityState = degraded
                 publishSnapshotLocked()
                 return degraded
@@ -435,6 +482,7 @@ class ShizukuController(
             } else {
                 activeBackend = ShizukuBackendKind.NONE
                 clearRunningTasksCacheLocked()
+                lastObservedSystemBackState = SystemBackGestureState()
             }
             publishedCapabilityState = probed.capability
             publishSnapshotLocked()
@@ -461,6 +509,7 @@ class ShizukuController(
             }
             activeBackend = ShizukuBackendKind.NONE
             clearRunningTasksCacheLocked()
+            lastObservedSystemBackState = SystemBackGestureState()
             if (isOptInEnabled) {
                 isCircuitOpen = true
                 circuitTripReason = "binder_dead"
@@ -480,6 +529,7 @@ class ShizukuController(
             if (!granted) {
                 activeBackend = ShizukuBackendKind.NONE
                 clearRunningTasksCacheLocked()
+                lastObservedSystemBackState = SystemBackGestureState()
                 lastObservedPermStatus = if (lastObservedInstalled && lastObservedBinderAlive) {
                     ShizukuPermissionStatus.PERMISSION_REQUIRED
                 } else {
@@ -528,6 +578,7 @@ class ShizukuController(
             if (!isOptInEnabled) {
                 activeBackend = ShizukuBackendKind.NONE
                 clearRunningTasksCacheLocked()
+                lastObservedSystemBackState = SystemBackGestureState()
                 publishedCapabilityState = PrivilegedCapabilityState.StandardOnly
                 publishSnapshotLocked()
                 return PrivilegedCapabilityState.StandardOnly
@@ -872,6 +923,305 @@ class ShizukuController(
         return CloseAppResult.Closed(removedFromRecents = removedFromRecents)
     }
 
+    override fun querySystemBackGestureState(): SystemBackGestureState {
+        if (publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady) {
+            return SystemBackGestureState()
+        }
+        val startEpoch: Long
+        synchronized(stateLock) {
+            if (!isOptInEnabled ||
+                isCircuitOpen ||
+                publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady
+            ) {
+                return SystemBackGestureState()
+            }
+            startEpoch = stateEpoch
+        }
+
+        val shell = shellPort ?: return lastObservedSystemBackState
+
+        val leftStep = readSystemBackSetting(shell, SETTING_BACK_GESTURE_INSET_LEFT, startEpoch)
+        if (leftStep is SystemBackQueryStep.Failed) return leftStep.state
+
+        val rightStep = readSystemBackSetting(shell, SETTING_BACK_GESTURE_INSET_RIGHT, startEpoch)
+        if (rightStep is SystemBackQueryStep.Failed) return rightStep.state
+
+        val leftStdout = (leftStep as SystemBackQueryStep.Success).result.stdout
+        val rightStdout = (rightStep as SystemBackQueryStep.Success).result.stdout
+        val (leftRaw, leftDisabled) = parseBackGestureInsetValue(leftStdout)
+        val (rightRaw, rightDisabled) = parseBackGestureInsetValue(rightStdout)
+        val observed = SystemBackGestureState(
+            leftScaleRaw = leftRaw,
+            rightScaleRaw = rightRaw,
+            isLeftDisabled = leftDisabled,
+            isRightDisabled = rightDisabled,
+            isKnown = true,
+            lastError = null,
+        )
+        synchronized(stateLock) {
+            if (isOptInEnabled &&
+                !isCircuitOpen &&
+                publishedCapabilityState is PrivilegedCapabilityState.ShizukuReady &&
+                stateEpoch == startEpoch
+            ) {
+                lastObservedSystemBackState = observed
+                if (observed.hasAnyEdgeDisabled) {
+                    managedSystemBackSuppressionActive = true
+                } else if (inFlightSuppressionWrites == 0) {
+                    managedSystemBackSuppressionActive = false
+                }
+                if (activeBackend == ShizukuBackendKind.NONE) {
+                    activeBackend = ShizukuBackendKind.SHELL_FALLBACK
+                }
+                publishSnapshotLocked()
+            }
+        }
+        return observed
+    }
+
+    override fun setSystemBackSuppression(target: SystemBackSuppressionTarget): SystemBackMutationResult {
+        if (publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady) {
+            return SystemBackMutationResult.UnsupportedInStandardMode
+        }
+        val disableLeft = target == SystemBackSuppressionTarget.LEFT_ONLY ||
+            target == SystemBackSuppressionTarget.BOTH_EDGES
+        val disableRight = target == SystemBackSuppressionTarget.RIGHT_ONLY ||
+            target == SystemBackSuppressionTarget.BOTH_EDGES
+        val isSuppressingAny = disableLeft || disableRight
+
+        synchronized(systemBackMutationLock) {
+            val startEpoch: Long
+            val shell: ShizukuShellPort
+            var trackedWrite = false
+
+            synchronized(stateLock) {
+                if (!isOptInEnabled ||
+                    isCircuitOpen ||
+                    publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady
+                ) {
+                    return SystemBackMutationResult.UnsupportedInStandardMode
+                }
+                shell = shellPort ?: return SystemBackMutationResult.FailedSafe("shell_port_unavailable")
+                startEpoch = stateEpoch
+                if (isSuppressingAny) {
+                    managedSystemBackSuppressionActive = true
+                    inFlightSuppressionWrites++
+                    trackedWrite = true
+                }
+            }
+
+            fun releaseTrackedWriteIfNeeded() {
+                if (trackedWrite) {
+                    synchronized(stateLock) {
+                        if (trackedWrite) {
+                            inFlightSuppressionWrites = (inFlightSuppressionWrites - 1).coerceAtLeast(0)
+                            trackedWrite = false
+                        }
+                    }
+                }
+            }
+
+            fun checkEpochForPutOrNull(): SystemBackMutationResult? {
+                synchronized(stateLock) {
+                    if (!isOptInEnabled) {
+                        return SystemBackMutationResult.UnsupportedInStandardMode
+                    }
+                    if (stateEpoch != startEpoch ||
+                        isCircuitOpen ||
+                        publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady
+                    ) {
+                        return SystemBackMutationResult.FailedSafe("capability_changed_during_mutation")
+                    }
+                }
+                return null
+            }
+
+            try {
+                if (disableLeft) {
+                    checkEpochForPutOrNull()?.let { return it }
+                }
+                val leftOutcome = executeSystemBackEdgeMutation(
+                    shell = shell,
+                    key = SETTING_BACK_GESTURE_INSET_LEFT,
+                    disable = disableLeft,
+                )
+                if (leftOutcome is SystemBackWriteStep.Fatal) {
+                    tripCircuitBreaker(leftOutcome.reason, leftOutcome.cause)
+                    return SystemBackMutationResult.FailedSafe(leftOutcome.reason)
+                }
+
+                var rightOutcome: SystemBackWriteStep? = null
+                val shouldRunRight = leftOutcome is SystemBackWriteStep.Success || !disableRight
+                if (shouldRunRight) {
+                    if (disableRight) {
+                        checkEpochForPutOrNull()?.let { return it }
+                    }
+                    rightOutcome = executeSystemBackEdgeMutation(
+                        shell = shell,
+                        key = SETTING_BACK_GESTURE_INSET_RIGHT,
+                        disable = disableRight,
+                    )
+                    if (rightOutcome is SystemBackWriteStep.Fatal) {
+                        tripCircuitBreaker(rightOutcome.reason, rightOutcome.cause)
+                        return SystemBackMutationResult.FailedSafe(rightOutcome.reason)
+                    }
+                }
+
+                val firstNonFatal = (leftOutcome as? SystemBackWriteStep.NonFatal)
+                    ?: (rightOutcome as? SystemBackWriteStep.NonFatal)
+                if (firstNonFatal != null) {
+                    val cause = firstNonFatal.cause ?: ShizukuRemoteExecutionException(firstNonFatal.reason)
+                    onErrorLogger(
+                        "Shizuku 4D settings write failed non-fatally: ${firstNonFatal.reason}",
+                        cause,
+                    )
+                    releaseTrackedWriteIfNeeded()
+                    val readBack = querySystemBackGestureState()
+                    return SystemBackMutationResult.FailedSafe(firstNonFatal.reason, readBack)
+                }
+
+                releaseTrackedWriteIfNeeded()
+                val readBack = querySystemBackGestureState()
+                synchronized(stateLock) {
+                    if (stateEpoch != startEpoch ||
+                        !isOptInEnabled ||
+                        publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady
+                    ) {
+                        return SystemBackMutationResult.FailedSafe(
+                            reason = readBack.lastError ?: "capability_lost_during_readback",
+                            state = readBack,
+                        )
+                    }
+                    if (readBack.isKnown &&
+                        readBack.isLeftDisabled == disableLeft &&
+                        readBack.isRightDisabled == disableRight
+                    ) {
+                        managedSystemBackSuppressionActive = (target != SystemBackSuppressionTarget.NONE)
+                        return SystemBackMutationResult.Applied(readBack)
+                    }
+                    managedSystemBackSuppressionActive = if (readBack.isKnown) {
+                        readBack.hasAnyEdgeDisabled
+                    } else {
+                        managedSystemBackSuppressionActive || disableLeft || disableRight
+                    }
+                }
+                onErrorLogger(
+                    "Shizuku 4D settings write verification failed: settings_write_not_reflected",
+                    ShizukuRemoteExecutionException("settings_write_not_reflected"),
+                )
+                return SystemBackMutationResult.FailedSafe("settings_write_not_reflected", readBack)
+            } finally {
+                releaseTrackedWriteIfNeeded()
+            }
+        }
+    }
+
+    private fun readSystemBackSetting(
+        shell: ShizukuShellPort,
+        key: String,
+        startEpoch: Long,
+    ): SystemBackQueryStep {
+        val res = try {
+            shell.executeCommand(listOf("settings", "get", "secure", key), shellTimeoutMs)
+        } catch (t: Throwable) {
+            val chain = causalChain(t)
+            rethrowVmErrors(chain)
+            val reason = reasonFromChain(chain)
+            if (isFatalBinderOrPermissionFailure(chain)) {
+                tripCircuitBreaker(reason, t)
+                return SystemBackQueryStep.Failed(SystemBackGestureState(isKnown = false, lastError = reason))
+            }
+            onErrorLogger("Shizuku 4D settings get threw non-fatally for $key", t)
+            val errState = SystemBackGestureState(isKnown = false, lastError = reason)
+            publishSystemBackErrorIfCurrentEpoch(errState, startEpoch)
+            return SystemBackQueryStep.Failed(errState)
+        }
+
+        val hasSecurityErr = res.stdout.contains("SecurityException", ignoreCase = true) ||
+            res.stderr.contains("SecurityException", ignoreCase = true)
+        if (hasSecurityErr) {
+            val reason = "shell_settings_get_security_exception"
+            tripCircuitBreaker(reason, null)
+            return SystemBackQueryStep.Failed(SystemBackGestureState(isKnown = false, lastError = reason))
+        }
+
+        if (res.timedOut || res.exitCode != 0 || containsShellError(res.stdout, res.stderr)) {
+            val reason = when {
+                res.timedOut -> "shell_settings_get_timeout"
+                res.exitCode != 0 -> "shell_settings_get_exit_${res.exitCode}"
+                else -> "shell_settings_get_error"
+            }
+            onErrorLogger(
+                "Shizuku 4D settings get failed non-fatally for $key: $reason",
+                ShizukuRemoteExecutionException(reason),
+            )
+            val errState = SystemBackGestureState(isKnown = false, lastError = reason)
+            publishSystemBackErrorIfCurrentEpoch(errState, startEpoch)
+            return SystemBackQueryStep.Failed(errState)
+        }
+
+        return SystemBackQueryStep.Success(res)
+    }
+
+    private fun executeSystemBackEdgeMutation(
+        shell: ShizukuShellPort,
+        key: String,
+        disable: Boolean,
+    ): SystemBackWriteStep {
+        val argv = if (disable) {
+            listOf("settings", "put", "secure", key, SETTING_BACK_GESTURE_DISABLED_VALUE)
+        } else {
+            listOf("settings", "delete", "secure", key)
+        }
+        val res = try {
+            shell.executeCommand(argv, shellTimeoutMs)
+        } catch (t: Throwable) {
+            val chain = causalChain(t)
+            rethrowVmErrors(chain)
+            val reason = reasonFromChain(chain)
+            return if (isFatalBinderOrPermissionFailure(chain)) {
+                SystemBackWriteStep.Fatal(reason, t)
+            } else {
+                SystemBackWriteStep.NonFatal(reason, t)
+            }
+        }
+
+        val hasSecurityErr = res.stdout.contains("SecurityException", ignoreCase = true) ||
+            res.stderr.contains("SecurityException", ignoreCase = true)
+        if (hasSecurityErr) {
+            val op = if (disable) "put" else "delete"
+            return SystemBackWriteStep.Fatal("shell_settings_${op}_security_exception", null)
+        }
+
+        if (res.timedOut || res.exitCode != 0 || containsShellError(res.stdout, res.stderr)) {
+            val op = if (disable) "put" else "delete"
+            val reason = when {
+                res.timedOut -> "shell_settings_${op}_timeout"
+                res.exitCode != 0 -> "shell_settings_${op}_exit_${res.exitCode}"
+                else -> "shell_settings_${op}_error"
+            }
+            return SystemBackWriteStep.NonFatal(reason, null)
+        }
+
+        return SystemBackWriteStep.Success
+    }
+
+    private fun publishSystemBackErrorIfCurrentEpoch(
+        errState: SystemBackGestureState,
+        startEpoch: Long,
+    ) {
+        synchronized(stateLock) {
+            if (isOptInEnabled &&
+                !isCircuitOpen &&
+                publishedCapabilityState is PrivilegedCapabilityState.ShizukuReady &&
+                stateEpoch == startEpoch
+            ) {
+                lastObservedSystemBackState = errState
+                publishSnapshotLocked()
+            }
+        }
+    }
+
     private fun delegateLaunchToStandard(
         packageName: String,
         adjacent: Boolean,
@@ -952,6 +1302,7 @@ class ShizukuController(
         synchronized(stateLock) {
             stateEpoch++
             clearRunningTasksCacheLocked()
+            lastObservedSystemBackState = SystemBackGestureState()
             activeBackend = ShizukuBackendKind.NONE
             if (!isOptInEnabled) {
                 isCircuitOpen = false
@@ -994,6 +1345,7 @@ class ShizukuController(
             circuitTripCount = circuitTripCount,
             cachedRunningAppCount = cachedCount,
             removeTaskSupported = removeTaskSupportedFlag,
+            systemBackState = lastObservedSystemBackState,
         )
         publishedDiagnostics = snapshot
         onCapabilityChanged(cap)
@@ -1108,6 +1460,17 @@ class ShizukuController(
         }
     }
 
+    private sealed interface SystemBackQueryStep {
+        data class Success(val result: ShellCommandResult) : SystemBackQueryStep
+        data class Failed(val state: SystemBackGestureState) : SystemBackQueryStep
+    }
+
+    private sealed interface SystemBackWriteStep {
+        data object Success : SystemBackWriteStep
+        data class Fatal(val reason: String, val cause: Throwable?) : SystemBackWriteStep
+        data class NonFatal(val reason: String, val cause: Throwable?) : SystemBackWriteStep
+    }
+
     private data class ProbeOutcome(
         val installed: Boolean,
         val binderAlive: Boolean,
@@ -1125,6 +1488,9 @@ class ShizukuController(
         const val SYSTEM_UI_PACKAGE: String = "com.android.systemui"
         const val ANDROID_FRAMEWORK_PACKAGE: String = "android"
         const val SHIZUKU_MANAGER_PACKAGE: String = "moe.shizuku.privileged.api"
+        const val SETTING_BACK_GESTURE_INSET_LEFT: String = "back_gesture_inset_scale_left"
+        const val SETTING_BACK_GESTURE_INSET_RIGHT: String = "back_gesture_inset_scale_right"
+        const val SETTING_BACK_GESTURE_DISABLED_VALUE: String = "-1"
         private const val MAX_CAUSAL_CHAIN_DEPTH: Int = 16
 
         private val TASK_ID_LINE_REGEX = Regex("""\btaskId=(\d+):\s*([^\s/]+)/""")
@@ -1133,6 +1499,15 @@ class ShizukuController(
         private val A_TOKEN_REGEX = Regex("""\bA=(?:\d+:)?([^\s}]+)""")
         private val I_TOKEN_REGEX = Regex("""\bI=([^\s/}]+)/""")
         private val SZ_REGEX = Regex("""\bsz=(\d+)\b""")
+
+        internal fun parseBackGestureInsetValue(stdout: String): Pair<String?, Boolean> {
+            val trimmed = stdout.trim()
+            if (trimmed.isEmpty() || trimmed.equals("null", ignoreCase = true)) {
+                return null to false
+            }
+            val parsed = trimmed.toFloatOrNull()
+            return trimmed to (parsed != null && parsed.isFinite() && parsed <= 0f)
+        }
 
         internal fun containsShellError(stdout: String, stderr: String): Boolean {
             val inputs = arrayOf(stdout, stderr)

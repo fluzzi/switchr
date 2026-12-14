@@ -267,7 +267,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        teardownTriggerSession()
+        teardownTriggerSession(restoreSystemBackOnDisconnect = false)
 
         val sessionId = coordinator.onConnected()
         instanceSessionId = sessionId
@@ -309,7 +309,12 @@ class SwitchrAccessibilityService : AccessibilityService() {
             if (instanceSessionId == sessionId) {
                 localPrivilegedRepo.hydrate()
                 if (instanceSessionId == sessionId) {
-                    localPrivilegedController.refreshStatus()
+                    val cap = localPrivilegedController.refreshStatus()
+                    if (cap is PrivilegedCapabilityState.ShizukuReady &&
+                        instanceSessionId == sessionId
+                    ) {
+                        runCatching { localPrivilegedController.querySystemBackGestureState() }
+                    }
                 }
             }
         }
@@ -671,14 +676,14 @@ class SwitchrAccessibilityService : AccessibilityService() {
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
-        teardownTriggerSession()
         coordinator.onDisconnected()
+        teardownTriggerSession(restoreSystemBackOnDisconnect = true)
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
-        teardownTriggerSession()
         coordinator.onDisconnected()
+        teardownTriggerSession(restoreSystemBackOnDisconnect = true)
         super.onDestroy()
     }
 
@@ -887,7 +892,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
         )
     }
 
-    private fun teardownTriggerSession() {
+    private fun teardownTriggerSession(restoreSystemBackOnDisconnect: Boolean = false) {
         val closingId = instanceSessionId
         instanceSessionId = 0L
         currentForegroundPackage = null
@@ -906,6 +911,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
         registeredLauncherApps = null
         launcherAppsCallback = null
         actionCoordinator = null
+        val shizukuToTeardown = shizukuController
         shizukuController = null
         privilegedRefreshFlow = null
         val channelToClose = actionChannel
@@ -924,6 +930,12 @@ class SwitchrAccessibilityService : AccessibilityService() {
             coordinatorToTeardown?.teardown()
         } finally {
             runtimeHub.onSessionDisconnected(closingId)
+            if (restoreSystemBackOnDisconnect &&
+                shizukuToTeardown != null &&
+                shizukuToTeardown.shouldAutoRestoreSystemBack()
+            ) {
+                SwitchrPrivilegedStoreProvider.restoreSystemBackBestEffortAsync()
+            }
         }
     }
 

@@ -646,7 +646,11 @@ object SwitchrPrivilegedStoreProvider {
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
         repoScope.launch {
-            sharedController?.onBinderReceived()
+            val ctrl = sharedController ?: return@launch
+            val cap = ctrl.onBinderReceived()
+            if (cap is PrivilegedCapabilityState.ShizukuReady) {
+                runCatching { ctrl.querySystemBackGestureState() }
+            }
         }
     }
 
@@ -661,7 +665,11 @@ object SwitchrPrivilegedStoreProvider {
             if (requestCode == ShizukuController.DEFAULT_PERMISSION_REQUEST_CODE) {
                 val granted = grantResult == PackageManager.PERMISSION_GRANTED
                 repoScope.launch {
-                    sharedController?.onPermissionResult(granted)
+                    val ctrl = sharedController ?: return@launch
+                    val cap = ctrl.onPermissionResult(granted)
+                    if (cap is PrivilegedCapabilityState.ShizukuReady) {
+                        runCatching { ctrl.querySystemBackGestureState() }
+                    }
                 }
             }
         }
@@ -688,8 +696,23 @@ object SwitchrPrivilegedStoreProvider {
         val controller = getOrCreateController(context)
         val repository = getOrCreateRepository(context)
         repository.hydrate()
-        controller.refreshStatus()
+        val cap = controller.refreshStatus()
+        if (cap is PrivilegedCapabilityState.ShizukuReady) {
+            runCatching { controller.querySystemBackGestureState() }
+        }
         return controller.diagnosticsSnapshot
+    }
+
+    fun restoreSystemBackBestEffortAsync() {
+        repoScope.launch {
+            val ctrl = sharedController ?: return@launch
+            if (!SwitchrAccessibilityService.connectionState.value.isConnected &&
+                ctrl.capabilityState is PrivilegedCapabilityState.ShizukuReady &&
+                ctrl.shouldAutoRestoreSystemBack()
+            ) {
+                runCatching { ctrl.restoreSystemBackGesture() }
+            }
+        }
     }
 
     private fun ensureInitializedLocked(context: Context) {

@@ -55,6 +55,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.switchr.app.R
+import com.switchr.app.privileged.PrivilegedCapabilityState
+import com.switchr.app.privileged.ShizukuDiagnosticsSnapshot
+import com.switchr.app.privileged.SystemBackMutationResult
+import com.switchr.app.privileged.SystemBackSuppressionTarget
 import com.switchr.app.trigger.BackCoexistenceMode
 import com.switchr.app.trigger.EdgeRole
 import com.switchr.app.trigger.EdgeStripEvaluation
@@ -82,9 +86,17 @@ fun TriggerEditorScreen(
     onSetPinnedSetBinding: (PinnedSetBinding) -> Unit,
     onResetTriggers: () -> Unit,
     modifier: Modifier = Modifier,
+    isServiceConnected: Boolean = true,
+    shizukuDiagnostics: ShizukuDiagnosticsSnapshot = ShizukuDiagnosticsSnapshot(),
+    onRefreshSystemBackState: suspend () -> Unit = {},
+    onSetSystemBackSuppression: suspend (SystemBackSuppressionTarget) -> SystemBackMutationResult = {
+        SystemBackMutationResult.UnsupportedInStandardMode
+    },
 ) {
     var selectedOrientation by remember { mutableStateOf(ScreenOrientation.PORTRAIT) }
     var simulateIme by remember { mutableStateOf(false) }
+    var isUpdatingSystemBack by remember { mutableStateOf(false) }
+    var lastSystemBackMutationError by remember { mutableStateOf<String?>(null) }
 
     val draftController = remember {
         DraftCommitController(
@@ -104,6 +116,8 @@ fun TriggerEditorScreen(
     val latestOrientation by rememberUpdatedState(selectedOrientation)
     val latestApplyPreview by rememberUpdatedState(onApplyLivePreviewConfig)
     val latestCommitConfig by rememberUpdatedState(onCommitTriggerConfig)
+    val latestRefreshSystemBack by rememberUpdatedState(onRefreshSystemBackState)
+    val latestSetSystemBackSuppression by rememberUpdatedState(onSetSystemBackSuppression)
 
     LaunchedEffect(triggerConfig) {
         effectiveConfig = draftController.onAuthoritativeUpdated(triggerConfig)
@@ -598,17 +612,229 @@ fun TriggerEditorScreen(
                                 OrientationTriggerProfile.MAX_STANDARD_HEIGHT_DP.toFloat(),
                         )
                     } else {
-                        Card(
-                            colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                            ),
-                        ) {
-                            Text(
-                                text = stringResource(R.string.trigger_extended_adb_guide),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                modifier = Modifier.padding(12.dp),
-                            )
+                        if (shizukuDiagnostics.capabilityState is PrivilegedCapabilityState.ShizukuReady) {
+                            val systemBackState = shizukuDiagnostics.systemBackState
+                            LaunchedEffect(shizukuDiagnostics.capabilityState) {
+                                lastSystemBackMutationError = null
+                                if (!shizukuDiagnostics.systemBackState.isKnown && !isUpdatingSystemBack) {
+                                    isUpdatingSystemBack = true
+                                    try {
+                                        latestRefreshSystemBack()
+                                    } finally {
+                                        isUpdatingSystemBack = false
+                                    }
+                                }
+                            }
+
+                            val blockedLabel = stringResource(R.string.trigger_shizuku_4d_edge_blocked)
+                            val activeLabel = stringResource(R.string.trigger_shizuku_4d_edge_active)
+                            val unknownLabel = stringResource(R.string.trigger_shizuku_4d_edge_unknown)
+                            val leftStatusLabel = when {
+                                !systemBackState.isKnown -> unknownLabel
+                                systemBackState.isLeftDisabled -> blockedLabel
+                                else -> activeLabel
+                            }
+                            val rightStatusLabel = when {
+                                !systemBackState.isKnown -> unknownLabel
+                                systemBackState.isRightDisabled -> blockedLabel
+                                else -> activeLabel
+                            }
+
+                            Card(
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                ),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.trigger_shizuku_4d_title),
+                                        style = MaterialTheme.typography.titleSmall,
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.trigger_shizuku_4d_desc),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Text(
+                                        text = stringResource(
+                                            R.string.trigger_shizuku_4d_status_line,
+                                            leftStatusLabel,
+                                            rightStatusLabel,
+                                        ),
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
+                                    val displayError = lastSystemBackMutationError ?: systemBackState.lastError
+                                    if (displayError != null) {
+                                        Text(
+                                            text = stringResource(R.string.trigger_shizuku_4d_error_line, displayError),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.error,
+                                        )
+                                    }
+
+                                    val targets = listOf(
+                                        SystemBackSuppressionTarget.NONE to stringResource(R.string.trigger_shizuku_4d_target_none),
+                                        SystemBackSuppressionTarget.LEFT_ONLY to stringResource(R.string.trigger_shizuku_4d_target_left),
+                                        SystemBackSuppressionTarget.RIGHT_ONLY to stringResource(R.string.trigger_shizuku_4d_target_right),
+                                        SystemBackSuppressionTarget.BOTH_EDGES to stringResource(R.string.trigger_shizuku_4d_target_both),
+                                    )
+                                    SingleChoiceSegmentedButtonRow(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(IntrinsicSize.Max),
+                                    ) {
+                                        targets.forEachIndexed { index, (target, label) ->
+                                            SegmentedButton(
+                                                selected = systemBackState.isKnown &&
+                                                    systemBackState.activeSuppressionTarget == target,
+                                                onClick = {
+                                                    if (isUpdatingSystemBack) return@SegmentedButton
+                                                    coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                                        isUpdatingSystemBack = true
+                                                        try {
+                                                            when (val res = latestSetSystemBackSuppression(target)) {
+                                                                is SystemBackMutationResult.Applied -> {
+                                                                    lastSystemBackMutationError = null
+                                                                }
+                                                                SystemBackMutationResult.UnsupportedInStandardMode -> {
+                                                                    lastSystemBackMutationError = "unsupported_in_standard_mode"
+                                                                }
+                                                                is SystemBackMutationResult.FailedSafe -> {
+                                                                    lastSystemBackMutationError = res.reason
+                                                                }
+                                                            }
+                                                        } finally {
+                                                            isUpdatingSystemBack = false
+                                                        }
+                                                    }
+                                                },
+                                                enabled = !isUpdatingSystemBack &&
+                                                    (isServiceConnected || target == SystemBackSuppressionTarget.NONE),
+                                                shape = SegmentedButtonDefaults.itemShape(
+                                                    index = index,
+                                                    count = targets.size,
+                                                ),
+                                                icon = {},
+                                                modifier = Modifier.fillMaxHeight(),
+                                            ) {
+                                                Text(
+                                                    text = label,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    val showLockoutWarning =
+                                        (systemBackState.isLeftDisabled && (
+                                            !isServiceConnected || (
+                                                effectiveConfig.extendedBackDelegationMode != ExtendedBackDelegationMode.LEFT_ONLY &&
+                                                    effectiveConfig.extendedBackDelegationMode != ExtendedBackDelegationMode.BOTH_EDGES
+                                                )
+                                            )) ||
+                                        (systemBackState.isRightDisabled && (
+                                            !isServiceConnected || (
+                                                effectiveConfig.extendedBackDelegationMode != ExtendedBackDelegationMode.RIGHT_ONLY &&
+                                                    effectiveConfig.extendedBackDelegationMode != ExtendedBackDelegationMode.BOTH_EDGES
+                                                )
+                                            ))
+                                    if (showLockoutWarning) {
+                                        Card(
+                                            colors = CardDefaults.cardColors(
+                                                containerColor = MaterialTheme.colorScheme.errorContainer,
+                                            ),
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.trigger_shizuku_4d_lockout_warning),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                                modifier = Modifier.padding(10.dp),
+                                            )
+                                        }
+                                    }
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                if (isUpdatingSystemBack) return@OutlinedButton
+                                                coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                                    isUpdatingSystemBack = true
+                                                    try {
+                                                        when (val res = latestSetSystemBackSuppression(SystemBackSuppressionTarget.NONE)) {
+                                                            is SystemBackMutationResult.Applied -> {
+                                                                lastSystemBackMutationError = null
+                                                            }
+                                                            SystemBackMutationResult.UnsupportedInStandardMode -> {
+                                                                lastSystemBackMutationError = "unsupported_in_standard_mode"
+                                                            }
+                                                            is SystemBackMutationResult.FailedSafe -> {
+                                                                lastSystemBackMutationError = res.reason
+                                                            }
+                                                        }
+                                                    } finally {
+                                                        isUpdatingSystemBack = false
+                                                    }
+                                                }
+                                            },
+                                            enabled = !isUpdatingSystemBack,
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.trigger_shizuku_4d_btn_restore),
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                if (isUpdatingSystemBack) return@OutlinedButton
+                                                lastSystemBackMutationError = null
+                                                coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                                    isUpdatingSystemBack = true
+                                                    try {
+                                                        latestRefreshSystemBack()
+                                                    } finally {
+                                                        isUpdatingSystemBack = false
+                                                    }
+                                                }
+                                            },
+                                            enabled = !isUpdatingSystemBack,
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.trigger_shizuku_4d_btn_verify),
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            Card(
+                                colors = CardDefaults.cardColors(
+                                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                ),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.trigger_extended_adb_guide),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(12.dp),
+                                )
+                            }
                         }
 
                         Text(

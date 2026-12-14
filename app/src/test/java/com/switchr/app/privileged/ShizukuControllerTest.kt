@@ -11,10 +11,12 @@ import java.io.PipedInputStream
 import java.io.PipedOutputStream
 import java.lang.reflect.InvocationTargetException
 import java.nio.charset.StandardCharsets
+import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -1089,5 +1091,626 @@ class ShizukuControllerTest {
             assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
             assertFalse(controller.diagnosticsSnapshot.isCircuitBreakerOpen)
         }
+    }
+
+    @Test
+    fun privileged4DReturnsStandardUnsupportedAndExecutesZeroShellInStandardOrNonReadyModes() {
+        val standardController = StandardController(
+            object : AppLaunchStrategy {
+                override fun resolveLaunchTarget(packageName: String): Any? = null
+                override fun startResolvedTarget(target: Any, flags: Int) = Unit
+            },
+        )
+        assertEquals(SystemBackGestureState(), standardController.querySystemBackGestureState())
+        assertEquals(
+            SystemBackMutationResult.UnsupportedInStandardMode,
+            standardController.setSystemBackSuppression(SystemBackSuppressionTarget.BOTH_EDGES),
+        )
+        assertEquals(
+            SystemBackMutationResult.UnsupportedInStandardMode,
+            standardController.restoreSystemBackGesture(),
+        )
+
+        val gateway = FakeGateway(installed = true, binderAlive = true, permissionGranted = true)
+        val binder = FakeBinderPort()
+        val shell = FakeShellPort()
+        val controller = ShizukuController(
+            standardFallback = standardController,
+            gateway = gateway,
+            binderPort = binder,
+            shellPort = shell,
+        )
+
+        // 1. Disabled opt-in -> StandardOnly, zero IPC/shell
+        gateway.resetCounters()
+        assertEquals(SystemBackGestureState(), controller.querySystemBackGestureState())
+        assertEquals(
+            SystemBackMutationResult.UnsupportedInStandardMode,
+            controller.setSystemBackSuppression(SystemBackSuppressionTarget.LEFT_ONLY),
+        )
+        assertEquals(
+            SystemBackMutationResult.UnsupportedInStandardMode,
+            controller.restoreSystemBackGesture(),
+        )
+        assertFalse(controller.shouldAutoRestoreSystemBack())
+        assertTrue(shell.commands.isEmpty())
+        assertEquals(0, gateway.installedCalls)
+        assertEquals(0, gateway.pingCalls)
+
+        // 2. Enabled opt-in but PERMISSION_REQUIRED -> UnsupportedInStandardMode, zero shell
+        gateway.permissionGranted = false
+        controller.setOptInEnabled(true)
+        assertEquals(PrivilegedCapabilityState.StandardOnly, controller.capabilityState)
+        assertEquals(SystemBackGestureState(), controller.querySystemBackGestureState())
+        assertEquals(
+            SystemBackMutationResult.UnsupportedInStandardMode,
+            controller.setSystemBackSuppression(SystemBackSuppressionTarget.BOTH_EDGES),
+        )
+        assertEquals(
+            SystemBackMutationResult.UnsupportedInStandardMode,
+            controller.restoreSystemBackGesture(),
+        )
+        assertTrue(shell.commands.isEmpty())
+
+        // 3. Degraded (open Circuit Breaker) -> UnsupportedInStandardMode, zero shell
+        gateway.permissionGranted = true
+        controller.refreshStatus()
+        controller.onBinderDead()
+        assertTrue(controller.capabilityState is PrivilegedCapabilityState.Degraded)
+        assertEquals(SystemBackGestureState(), controller.querySystemBackGestureState())
+        assertEquals(
+            SystemBackMutationResult.UnsupportedInStandardMode,
+            controller.setSystemBackSuppression(SystemBackSuppressionTarget.RIGHT_ONLY),
+        )
+        assertTrue(shell.commands.isEmpty())
+    }
+
+    @Test
+    fun parseBackGestureInsetValueAndQuerySyncsColdStartMemoryAcrossTransientTimeout() {
+        assertEquals(null to false, ShizukuController.parseBackGestureInsetValue("null"))
+        assertEquals(null to false, ShizukuController.parseBackGestureInsetValue("NULL\n"))
+        assertEquals(null to false, ShizukuController.parseBackGestureInsetValue(""))
+        assertEquals(null to false, ShizukuController.parseBackGestureInsetValue("   "))
+        assertEquals("1.0" to false, ShizukuController.parseBackGestureInsetValue("1.0\n"))
+        assertEquals("0.75" to false, ShizukuController.parseBackGestureInsetValue(" 0.75 "))
+        assertEquals("-1" to true, ShizukuController.parseBackGestureInsetValue("-1\n"))
+        assertEquals("-1.0" to true, ShizukuController.parseBackGestureInsetValue("-1.0"))
+        assertEquals("0" to true, ShizukuController.parseBackGestureInsetValue("0"))
+        assertEquals("NaN" to false, ShizukuController.parseBackGestureInsetValue("NaN"))
+        assertEquals("-Infinity" to false, ShizukuController.parseBackGestureInsetValue("-Infinity"))
+        assertEquals("bad_val" to false, ShizukuController.parseBackGestureInsetValue("bad_val"))
+
+        var leftSetting = "-1"
+        var rightSetting = "1.0"
+        val shell = FakeShellPort { argv, _ ->
+            when (argv) {
+                listOf("settings", "get", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT) ->
+                    ShellCommandResult(0, leftSetting)
+                listOf("settings", "get", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_RIGHT) ->
+                    ShellCommandResult(0, rightSetting)
+                else -> error("Unexpected argv $argv")
+            }
+        }
+        val controller = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = FakeGateway(),
+            binderPort = FakeBinderPort(),
+            shellPort = shell,
+        )
+        controller.setOptInEnabled(true)
+
+        // Cold-start query detects persisted -1 and syncs anti-lockout flag
+        val state1 = controller.querySystemBackGestureState()
+        assertTrue(state1.isKnown)
+        assertTrue(state1.isLeftDisabled)
+        assertFalse(state1.isRightDisabled)
+        assertEquals(SystemBackSuppressionTarget.LEFT_ONLY, state1.activeSuppressionTarget)
+        assertTrue(state1.hasAnyEdgeDisabled)
+        assertEquals(state1, controller.diagnosticsSnapshot.systemBackState)
+        assertTrue(controller.shouldAutoRestoreSystemBack())
+
+        // Subsequent transient timeout clears diagnostics isKnown but MUST preserve anti-lockout memory
+        shell.handler = { _, _ -> ShellCommandResult(exitCode = -1, stdout = "", timedOut = true) }
+        val errState = controller.querySystemBackGestureState()
+        assertFalse(errState.isKnown)
+        assertEquals("shell_settings_get_timeout", errState.lastError)
+        assertEquals(errState, controller.diagnosticsSnapshot.systemBackState)
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
+        assertFalse(controller.diagnosticsSnapshot.isCircuitBreakerOpen)
+        assertTrue(controller.shouldAutoRestoreSystemBack())
+
+        // Once device reports both active again, anti-lockout flag clears cleanly
+        leftSetting = "null"
+        rightSetting = "1.0"
+        shell.handler = { argv, _ ->
+            when (argv.last()) {
+                ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT -> ShellCommandResult(0, leftSetting)
+                else -> ShellCommandResult(0, rightSetting)
+            }
+        }
+        val activeState = controller.querySystemBackGestureState()
+        assertTrue(activeState.isKnown)
+        assertFalse(activeState.hasAnyEdgeDisabled)
+        assertEquals(SystemBackSuppressionTarget.NONE, activeState.activeSuppressionTarget)
+        assertFalse(controller.shouldAutoRestoreSystemBack())
+    }
+
+    @Test
+    fun privileged4DCycleAppliesAllTargetsWithReadBackAndRestoresCleanly() {
+        var leftStored: String? = null
+        var rightStored: String? = null
+        val shell = FakeShellPort { argv, _ ->
+            when (argv) {
+                listOf("settings", "put", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT, "-1") -> {
+                    leftStored = "-1"
+                    ShellCommandResult(0, "")
+                }
+                listOf("settings", "put", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_RIGHT, "-1") -> {
+                    rightStored = "-1"
+                    ShellCommandResult(0, "")
+                }
+                listOf("settings", "delete", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT) -> {
+                    leftStored = null
+                    ShellCommandResult(0, "Deleted 1 rows")
+                }
+                listOf("settings", "delete", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_RIGHT) -> {
+                    rightStored = null
+                    ShellCommandResult(0, "Deleted 1 rows")
+                }
+                listOf("settings", "get", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT) ->
+                    ShellCommandResult(0, leftStored ?: "null")
+                listOf("settings", "get", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_RIGHT) ->
+                    ShellCommandResult(0, rightStored ?: "null")
+                else -> error("Unexpected argv: $argv")
+            }
+        }
+        val controller = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = FakeGateway(),
+            binderPort = FakeBinderPort(),
+            shellPort = shell,
+        )
+        controller.setOptInEnabled(true)
+
+        val leftRes = controller.setSystemBackSuppression(SystemBackSuppressionTarget.LEFT_ONLY)
+        assertTrue(leftRes is SystemBackMutationResult.Applied)
+        assertEquals(
+            SystemBackSuppressionTarget.LEFT_ONLY,
+            (leftRes as SystemBackMutationResult.Applied).state.activeSuppressionTarget,
+        )
+        assertTrue(controller.shouldAutoRestoreSystemBack())
+        assertEquals(
+            listOf(
+                listOf("settings", "put", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT, "-1"),
+                listOf("settings", "delete", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_RIGHT),
+                listOf("settings", "get", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT),
+                listOf("settings", "get", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_RIGHT),
+            ),
+            shell.commands.map { it.first },
+        )
+
+        shell.commands.clear()
+        val rightRes = controller.setSystemBackSuppression(SystemBackSuppressionTarget.RIGHT_ONLY)
+        assertEquals(
+            SystemBackSuppressionTarget.RIGHT_ONLY,
+            (rightRes as SystemBackMutationResult.Applied).state.activeSuppressionTarget,
+        )
+        assertTrue(controller.shouldAutoRestoreSystemBack())
+
+        val bothRes = controller.setSystemBackSuppression(SystemBackSuppressionTarget.BOTH_EDGES)
+        assertEquals(
+            SystemBackSuppressionTarget.BOTH_EDGES,
+            (bothRes as SystemBackMutationResult.Applied).state.activeSuppressionTarget,
+        )
+        assertTrue(controller.shouldAutoRestoreSystemBack())
+
+        val restoreRes = controller.restoreSystemBackGesture()
+        assertEquals(
+            SystemBackSuppressionTarget.NONE,
+            (restoreRes as SystemBackMutationResult.Applied).state.activeSuppressionTarget,
+        )
+        assertFalse(controller.shouldAutoRestoreSystemBack())
+        assertFalse(controller.diagnosticsSnapshot.systemBackState.hasAnyEdgeDisabled)
+    }
+
+    @Test
+    fun privileged4DDetectsUnreflectedWriteAndNonFatalErrorsWithoutTrippingBreaker() {
+        val binder = FakeBinderPort()
+        val shell = FakeShellPort { argv, _ ->
+            when (argv.getOrNull(1)) {
+                "put", "delete" -> ShellCommandResult(0, "")
+                "get" -> ShellCommandResult(0, "1.0") // ROM ignored write
+                else -> error("Unexpected argv $argv")
+            }
+        }
+        val controller = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = FakeGateway(),
+            binderPort = binder,
+            shellPort = shell,
+        )
+        controller.setOptInEnabled(true)
+
+        // 1. Write returns exitCode=0, but read-back stays 1.0 -> FailedSafe("settings_write_not_reflected")
+        val unreflected = controller.setSystemBackSuppression(SystemBackSuppressionTarget.BOTH_EDGES)
+        assertTrue(unreflected is SystemBackMutationResult.FailedSafe)
+        val unreflectedFail = unreflected as SystemBackMutationResult.FailedSafe
+        assertEquals("settings_write_not_reflected", unreflectedFail.reason)
+        assertTrue(unreflectedFail.state?.isKnown == true)
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
+        assertFalse(controller.diagnosticsSnapshot.isCircuitBreakerOpen)
+        assertFalse(controller.shouldAutoRestoreSystemBack())
+
+        // 2. Non-fatal timeout on query skips second get, clears stale cache, leaves 4A active
+        shell.commands.clear()
+        shell.handler = { _, _ -> ShellCommandResult(exitCode = -1, stdout = "", timedOut = true) }
+        val timeoutQuery = controller.querySystemBackGestureState()
+        assertFalse(timeoutQuery.isKnown)
+        assertEquals(1, shell.commands.size)
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
+        assertEquals(LaunchAppResult.Launched(usedPrivilegedBypass = true), controller.launchApp("com.android.chrome"))
+
+        // 3. Non-fatal failure on LEFT put skips RIGHT put so suppression is not widened
+        shell.commands.clear()
+        shell.handler = { argv, _ ->
+            when {
+                argv == listOf("settings", "put", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT, "-1") ->
+                    ShellCommandResult(exitCode = 1, stdout = "", stderr = "write_error")
+                argv.getOrNull(1) == "get" -> ShellCommandResult(0, "null")
+                else -> error("RIGHT put must not run after LEFT put failed: $argv")
+            }
+        }
+        val partialPutFail = controller.setSystemBackSuppression(SystemBackSuppressionTarget.BOTH_EDGES)
+        assertTrue(partialPutFail is SystemBackMutationResult.FailedSafe)
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
+        assertFalse(controller.diagnosticsSnapshot.isCircuitBreakerOpen)
+        assertFalse(
+            shell.commands.any {
+                it.first == listOf("settings", "put", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_RIGHT, "-1")
+            },
+        )
+    }
+
+    @Test
+    fun privileged4DPartialFailureDuringRestoreStillDeletesRightEdge() {
+        val shell = FakeShellPort { argv, _ ->
+            when (argv) {
+                listOf("settings", "delete", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT) ->
+                    ShellCommandResult(exitCode = -1, stdout = "", timedOut = true)
+                listOf("settings", "delete", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_RIGHT) ->
+                    ShellCommandResult(exitCode = 0, stdout = "")
+                listOf("settings", "get", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT) ->
+                    ShellCommandResult(exitCode = 0, stdout = "-1")
+                listOf("settings", "get", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_RIGHT) ->
+                    ShellCommandResult(exitCode = 0, stdout = "null")
+                else -> error("Unexpected argv $argv")
+            }
+        }
+        val controller = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = FakeGateway(),
+            binderPort = FakeBinderPort(),
+            shellPort = shell,
+        )
+        controller.setOptInEnabled(true)
+
+        val res = controller.restoreSystemBackGesture()
+        assertTrue(res is SystemBackMutationResult.FailedSafe)
+        assertEquals(
+            listOf(
+                listOf("settings", "delete", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT),
+                listOf("settings", "delete", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_RIGHT),
+                listOf("settings", "get", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT),
+                listOf("settings", "get", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_RIGHT),
+            ),
+            shell.commands.map { it.first },
+        )
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
+        assertFalse(controller.diagnosticsSnapshot.isCircuitBreakerOpen)
+        assertTrue(controller.shouldAutoRestoreSystemBack())
+    }
+
+    @Test
+    fun privileged4DFatalSecurityOrDeadBinderTripsBreakerAndClearsDiagnosticsState() {
+        val shell = FakeShellPort { argv, _ ->
+            when (argv.getOrNull(1)) {
+                "put", "delete" -> ShellCommandResult(0, "")
+                "get" -> ShellCommandResult(0, "-1")
+                else -> error("Unexpected argv $argv")
+            }
+        }
+        val controller = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = FakeGateway(),
+            binderPort = FakeBinderPort(),
+            shellPort = shell,
+        )
+        controller.setOptInEnabled(true)
+        assertTrue(
+            controller.setSystemBackSuppression(SystemBackSuppressionTarget.BOTH_EDGES)
+                is SystemBackMutationResult.Applied,
+        )
+        assertTrue(controller.diagnosticsSnapshot.systemBackState.isKnown)
+
+        // SecurityException in stdout during query trips breaker & clears snapshot systemBackState
+        shell.handler = { _, _ -> ShellCommandResult(0, "java.lang.SecurityException: Permission denial") }
+        val secQuery = controller.querySystemBackGestureState()
+        assertFalse(secQuery.isKnown)
+        assertTrue(controller.capabilityState is PrivilegedCapabilityState.Degraded)
+        assertTrue(controller.diagnosticsSnapshot.isCircuitBreakerOpen)
+        assertEquals(SystemBackGestureState(), controller.diagnosticsSnapshot.systemBackState)
+        assertTrue(controller.shouldAutoRestoreSystemBack())
+
+        // DeadObjectException during write also trips breaker
+        val ctl2 = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = FakeGateway(),
+            binderPort = FakeBinderPort(),
+            shellPort = FakeShellPort { _, _ -> throw DeadObjectException("binder dead in 4D") },
+        )
+        ctl2.setOptInEnabled(true)
+        val deadWrite = ctl2.setSystemBackSuppression(SystemBackSuppressionTarget.LEFT_ONLY)
+        assertTrue(deadWrite is SystemBackMutationResult.FailedSafe)
+        assertTrue(ctl2.capabilityState is PrivilegedCapabilityState.Degraded)
+        assertTrue(ctl2.diagnosticsSnapshot.isCircuitBreakerOpen)
+        assertEquals(SystemBackGestureState(), ctl2.diagnosticsSnapshot.systemBackState)
+        assertTrue(ctl2.shouldAutoRestoreSystemBack())
+    }
+
+    @Test
+    fun setOptInDisabledRestoresBothEdgesBestEffortOnlyWhenSuppressionWasActive() {
+        val shell = FakeShellPort { argv, _ ->
+            when (argv.getOrNull(1)) {
+                "put", "delete" -> ShellCommandResult(0, "")
+                "get" -> ShellCommandResult(0, "-1")
+                else -> error("Unexpected argv $argv")
+            }
+        }
+        val controller = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = FakeGateway(),
+            binderPort = FakeBinderPort(),
+            shellPort = shell,
+        )
+
+        // 1. No suppression active -> setOptInEnabled(false) runs 0 shell commands
+        controller.setOptInEnabled(true)
+        assertFalse(controller.shouldAutoRestoreSystemBack())
+        shell.commands.clear()
+        assertEquals(PrivilegedCapabilityState.StandardOnly, controller.setOptInEnabled(false))
+        assertTrue(shell.commands.isEmpty())
+
+        // 2. Suppression active + first delete throws -> still deletes BOTH edges & finishes StandardOnly
+        controller.setOptInEnabled(true)
+        assertTrue(
+            controller.setSystemBackSuppression(SystemBackSuppressionTarget.BOTH_EDGES)
+                is SystemBackMutationResult.Applied,
+        )
+        assertTrue(controller.shouldAutoRestoreSystemBack())
+
+        shell.commands.clear()
+        shell.handler = { argv, _ ->
+            if (argv == listOf("settings", "delete", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT)) {
+                throw ShizukuRemoteExecutionException("transient delete failure on left")
+            }
+            ShellCommandResult(0, "")
+        }
+        assertEquals(PrivilegedCapabilityState.StandardOnly, controller.setOptInEnabled(false))
+        assertEquals(
+            listOf(
+                listOf("settings", "delete", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT),
+                listOf("settings", "delete", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_RIGHT),
+            ),
+            shell.commands.map { it.first },
+        )
+        assertFalse(controller.shouldAutoRestoreSystemBack())
+        assertEquals(SystemBackGestureState(), controller.diagnosticsSnapshot.systemBackState)
+    }
+
+    @Test
+    fun querySystemBackGestureStateDiscardsStaleResultWhenEpochChangesMidFlight() {
+        val enteredQuery = CountDownLatch(1)
+        val allowQueryFinish = CountDownLatch(1)
+        val shell = FakeShellPort { argv, _ ->
+            if (argv == listOf("settings", "get", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT)) {
+                enteredQuery.countDown()
+                assertTrue(allowQueryFinish.await(3, TimeUnit.SECONDS))
+                ShellCommandResult(0, "-1")
+            } else {
+                ShellCommandResult(0, "-1")
+            }
+        }
+        val controller = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = FakeGateway(),
+            binderPort = FakeBinderPort(),
+            shellPort = shell,
+        )
+        controller.setOptInEnabled(true)
+
+        val queryResult = AtomicReference<SystemBackGestureState?>()
+        val queryThread = Thread {
+            queryResult.set(controller.querySystemBackGestureState())
+        }.apply {
+            isDaemon = true
+            start()
+        }
+
+        assertTrue(enteredQuery.await(3, TimeUnit.SECONDS))
+        controller.onBinderDead()
+        allowQueryFinish.countDown()
+        queryThread.join(3_000L)
+
+        assertFalse(queryThread.isAlive)
+        assertTrue(queryResult.get()?.isKnown == true)
+        assertTrue(controller.capabilityState is PrivilegedCapabilityState.Degraded)
+        assertEquals(SystemBackGestureState(), controller.diagnosticsSnapshot.systemBackState)
+        assertFalse(controller.shouldAutoRestoreSystemBack())
+    }
+
+    @Test
+    fun writeAheadAndMutationLockPreventLockoutOnIntermediateFailureAndConcurrentOptOutOrRestore() {
+        // (j.1) Intermediate failure: put left -1 succeeds, put right -1 fails, read-back times out ->
+        //       write-ahead keeps shouldAutoRestoreSystemBack() == true
+        val failingShell = FakeShellPort { argv, _ ->
+            when (argv) {
+                listOf("settings", "put", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT, "-1") ->
+                    ShellCommandResult(0, "")
+                listOf("settings", "put", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_RIGHT, "-1") ->
+                    ShellCommandResult(1, "", "right_put_failed")
+                listOf("settings", "get", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT) ->
+                    ShellCommandResult(-1, "", timedOut = true)
+                else -> error("Unexpected argv $argv")
+            }
+        }
+        val ctlIntermediate = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = FakeGateway(),
+            binderPort = FakeBinderPort(),
+            shellPort = failingShell,
+        )
+        ctlIntermediate.setOptInEnabled(true)
+        val interRes = ctlIntermediate.setSystemBackSuppression(SystemBackSuppressionTarget.BOTH_EDGES)
+        assertTrue(interRes is SystemBackMutationResult.FailedSafe)
+        assertTrue(ctlIntermediate.shouldAutoRestoreSystemBack())
+
+        // (j.2a) Multithreaded race: setOptInEnabled(false) runs while setSystemBackSuppression(BOTH_EDGES)
+        //        is inside put left -1 -> aborts put right -1 and executes both deletes strictly AFTER put left -1
+        val raceLog = Collections.synchronizedList(mutableListOf<List<String>>())
+        val leftPutStarted = CountDownLatch(1)
+        val optOutUpdatedState = CountDownLatch(1)
+        val optOutArmed = AtomicBoolean(false)
+        val persistedMap = Collections.synchronizedMap(mutableMapOf<String, String?>())
+
+        val raceShell = object : ShizukuShellPort {
+            override fun executeCommand(argv: List<String>, timeoutMs: Long): ShellCommandResult {
+                raceLog += argv
+                val op = argv[1]
+                val key = argv[3]
+                if (op == "put" && key == ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT) {
+                    persistedMap[key] = argv[4]
+                    leftPutStarted.countDown()
+                    assertTrue(optOutUpdatedState.await(3, TimeUnit.SECONDS))
+                    return ShellCommandResult(0, "")
+                }
+                if (op == "put") {
+                    persistedMap[key] = argv[4]
+                    return ShellCommandResult(0, "")
+                }
+                if (op == "delete") {
+                    persistedMap.remove(key)
+                    return ShellCommandResult(0, "")
+                }
+                return ShellCommandResult(0, persistedMap[key] ?: "null")
+            }
+        }
+        val raceCtl = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = FakeGateway(),
+            binderPort = FakeBinderPort(),
+            shellPort = raceShell,
+            onCapabilityChanged = { cap ->
+                if (optOutArmed.get() && cap == PrivilegedCapabilityState.StandardOnly) {
+                    optOutUpdatedState.countDown()
+                }
+            },
+        )
+        raceCtl.setOptInEnabled(true)
+        optOutArmed.set(true)
+
+        val mutResult = AtomicReference<SystemBackMutationResult?>()
+        val mutThread = Thread {
+            mutResult.set(raceCtl.setSystemBackSuppression(SystemBackSuppressionTarget.BOTH_EDGES))
+        }.apply {
+            isDaemon = true
+            start()
+        }
+
+        assertTrue(leftPutStarted.await(3, TimeUnit.SECONDS))
+        assertEquals(PrivilegedCapabilityState.StandardOnly, raceCtl.setOptInEnabled(false))
+        mutThread.join(3_000L)
+
+        assertFalse(mutThread.isAlive)
+        assertEquals(SystemBackMutationResult.UnsupportedInStandardMode, mutResult.get())
+        assertFalse(raceCtl.shouldAutoRestoreSystemBack())
+        assertNull(persistedMap[ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT])
+        assertNull(persistedMap[ShizukuController.SETTING_BACK_GESTURE_INSET_RIGHT])
+        assertEquals(
+            listOf(
+                listOf("settings", "put", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT, "-1"),
+                listOf("settings", "delete", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT),
+                listOf("settings", "delete", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_RIGHT),
+            ),
+            raceLog.toList(),
+        )
+
+        // (j.2b) Multithreaded race: restoreSystemBackGesture() invoked concurrently with setSystemBackSuppression(BOTH_EDGES)
+        //        serializes under systemBackMutationLock so deletes run strictly AFTER puts
+        val restoreRaceLog = Collections.synchronizedList(mutableListOf<List<String>>())
+        val putStarted = CountDownLatch(1)
+        val allowPutContinue = CountDownLatch(1)
+        val restoreStore = Collections.synchronizedMap(mutableMapOf<String, String?>())
+        val restoreRaceShell = object : ShizukuShellPort {
+            override fun executeCommand(argv: List<String>, timeoutMs: Long): ShellCommandResult {
+                restoreRaceLog += argv
+                val op = argv[1]
+                val key = argv[3]
+                if (op == "put" && key == ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT) {
+                    restoreStore[key] = argv[4]
+                    putStarted.countDown()
+                    assertTrue(allowPutContinue.await(3, TimeUnit.SECONDS))
+                    return ShellCommandResult(0, "")
+                }
+                if (op == "put") {
+                    restoreStore[key] = argv[4]
+                    return ShellCommandResult(0, "")
+                }
+                if (op == "delete") {
+                    restoreStore.remove(key)
+                    return ShellCommandResult(0, "")
+                }
+                return ShellCommandResult(0, restoreStore[key] ?: "null")
+            }
+        }
+        val restoreCtl = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = FakeGateway(),
+            binderPort = FakeBinderPort(),
+            shellPort = restoreRaceShell,
+        )
+        restoreCtl.setOptInEnabled(true)
+
+        val applyThread = Thread {
+            restoreCtl.setSystemBackSuppression(SystemBackSuppressionTarget.BOTH_EDGES)
+        }.apply {
+            isDaemon = true
+            start()
+        }
+        assertTrue(putStarted.await(3, TimeUnit.SECONDS))
+
+        val restoreOutcome = AtomicReference<SystemBackMutationResult?>()
+        val restoreThread = Thread {
+            restoreOutcome.set(restoreCtl.restoreSystemBackGesture())
+        }.apply {
+            isDaemon = true
+            start()
+        }
+        Thread.sleep(40L)
+        allowPutContinue.countDown()
+
+        applyThread.join(3_000L)
+        restoreThread.join(3_000L)
+        assertFalse(applyThread.isAlive)
+        assertFalse(restoreThread.isAlive)
+        assertEquals(
+            SystemBackSuppressionTarget.NONE,
+            (restoreOutcome.get() as SystemBackMutationResult.Applied).state.activeSuppressionTarget,
+        )
+        assertFalse(restoreCtl.shouldAutoRestoreSystemBack())
+        assertNull(restoreStore[ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT])
+        assertNull(restoreStore[ShizukuController.SETTING_BACK_GESTURE_INSET_RIGHT])
+        val lastPutIndex = restoreRaceLog.indexOfLast { it[1] == "put" }
+        val firstDeleteIndex = restoreRaceLog.indexOfFirst { it[1] == "delete" }
+        assertTrue(lastPutIndex >= 0 && firstDeleteIndex > lastPutIndex)
     }
 }
