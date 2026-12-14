@@ -414,6 +414,11 @@ internal class SwitcherOverlayView(
             dampingRatio = SpringValue1D.DAMPING_CRITICAL,
         )
     }
+    private val slidebarEntranceSpring = SpringValue1D(
+        initialValue = 1f,
+        stiffness = SpringValue1D.STIFFNESS_SNAPPY,
+        dampingRatio = SpringValue1D.DAMPING_CRITICAL,
+    )
     private val requestedPrewarmPackages = HashSet<String>(MAX_RENDER_ITEMS)
 
     // Pre-allocated geometry & paths
@@ -530,6 +535,9 @@ internal class SwitcherOverlayView(
             lastLocalFrameNanos = frameTimeNanos
 
             var anyActive = false
+            if (slidebarEntranceSpring.advanceByNanos(dtNanos)) {
+                anyActive = true
+            }
             val count = minOf(renderState.items.size, MAX_RENDER_ITEMS)
             for (i in 0 until count) {
                 if (itemZoomSprings[i].advanceByNanos(dtNanos)) {
@@ -694,6 +702,14 @@ internal class SwitcherOverlayView(
             }
         }
 
+        if (prevMode != SwitcherMode.SLIDEBAR && state.mode == SwitcherMode.SLIDEBAR) {
+            slidebarEntranceSpring.snapTo(0f)
+            slidebarEntranceSpring.animateTo(1f)
+            startLocalAnimations()
+        } else if (state.mode == SwitcherMode.HIDDEN) {
+            slidebarEntranceSpring.snapTo(0f)
+        }
+
         syncFrostedHaloNodeIfNeeded()
         syncGlassSpecularShaderIfNeeded()
     }
@@ -855,6 +871,7 @@ internal class SwitcherOverlayView(
         delegatedBackState = DelegatedBackVisualState()
         quickFlipFlashStartMs = 0L
         closeUnsupportedStartMs = 0L
+        slidebarEntranceSpring.snapTo(1f)
         localAnimRunning = false
         localFrameScheduled = false
         lastLocalFrameNanos = 0L
@@ -932,7 +949,15 @@ internal class SwitcherOverlayView(
             SwitcherMode.HIDDEN -> Unit
             SwitcherMode.SLIDE -> drawSlideCard(canvas, w, h, d, state, morph = 0f)
             SwitcherMode.MORPHING_TO_SLIDEBAR -> drawMorphingTransition(canvas, w, h, d, state)
-            SwitcherMode.SLIDEBAR -> drawSlidebarCapsule(canvas, w, h, d, state, alphaFraction = 1f)
+            SwitcherMode.SLIDEBAR -> {
+                val entrance = slidebarEntranceSpring.value.coerceIn(0f, 1f)
+                val slideOffsetPx = (1f - entrance) * 20f * d *
+                    (if (state.activeEdge == EdgeSide.LEFT) -1f else 1f)
+                val slideSave = canvas.save()
+                canvas.translate(slideOffsetPx, 0f)
+                drawSlidebarCapsule(canvas, w, h, d, state, alphaFraction = entrance)
+                canvas.restoreToCount(slideSave)
+            }
         }
 
         // 4. 2C Unsupported force-close pill (non-blocking)
@@ -1042,7 +1067,7 @@ internal class SwitcherOverlayView(
         }
         val safeTop = SlideCardGeometryMath.CARD_VERTICAL_SAFE_MARGIN_DP * d
         val safeBottom = (screenH - cardH - SlideCardGeometryMath.CARD_VERTICAL_SAFE_MARGIN_DP * d).coerceAtLeast(safeTop)
-        val top = (state.anchorY - cardH * 0.5f).coerceIn(safeTop, safeBottom)
+        val top = (screenH * 0.5f - cardH * 0.5f).coerceIn(safeTop, safeBottom)
         outRect.set(left, top, left + cardW, top + cardH)
     }
 
@@ -1123,7 +1148,7 @@ internal class SwitcherOverlayView(
                 } else {
                     fillPaint.color = accent
                     fillPaint.alpha = 46
-                    canvas.drawCircle(cardRectF.centerX(), cardRectF.centerY() - 8f * d, 42f * d, fillPaint)
+                    canvas.drawCircle(cardRectF.centerX(), cardRectF.centerY() - 10f * d, 52f * d, fillPaint)
                     fillPaint.alpha = 255
                 }
                 canvas.restoreToCount(clipSave)
@@ -1153,7 +1178,7 @@ internal class SwitcherOverlayView(
             // Pure Icon soft radial glow behind floating icon
             fillPaint.color = accent
             fillPaint.alpha = 48
-            canvas.drawCircle(cardRectF.centerX(), cardRectF.centerY() - 10f * d, 42f * d, fillPaint)
+            canvas.drawCircle(cardRectF.centerX(), cardRectF.centerY() - 10f * d, 52f * d, fillPaint)
             fillPaint.alpha = 255
         }
 
@@ -1163,30 +1188,30 @@ internal class SwitcherOverlayView(
         // 4-dot MRU position indicator at top of Slide
         val dotCount = minOf(4, state.items.size.coerceAtLeast(1))
         val activeDot = if (idx >= 0) idx % dotCount else 0
-        val dotSpacing = 10f * d
+        val dotSpacing = 12f * d
         val dotsStartX = cardRectF.centerX() - (dotCount - 1) * dotSpacing * 0.5f
-        val dotsY = cardRectF.top + 16f * d
+        val dotsY = cardRectF.top + 18f * d
         for (dotIdx in 0 until dotCount) {
             val isActiveDot = dotIdx == activeDot && idx >= 0
             dotPaint.color = if (isActiveDot) blendArgb(accent, sysOnErrorContainer, closeP) else sysOutlineVariant
             dotPaint.alpha = ((if (isActiveDot) 240 else 140) * contentAlpha).roundToInt()
-            canvas.drawCircle(dotsStartX + dotIdx * dotSpacing, dotsY, (if (isActiveDot) 3.2f else 2.2f) * d, dotPaint)
+            canvas.drawCircle(dotsStartX + dotIdx * dotSpacing, dotsY, (if (isActiveDot) 3.8f else 2.6f) * d, dotPaint)
         }
         dotPaint.alpha = 255
 
         // Icon or Close X glyph
-        val iconSize = if (preset == SlideVisualPreset.PURE_ICON) 64f * d else 56f * d
+        val iconSize = if (preset == SlideVisualPreset.PURE_ICON) 80f * d else 72f * d
         val iconCx = cardRectF.centerX()
         val iconCy = cardRectF.centerY() - 10f * d
         if (closeP >= 0.55f) {
-            val xHalf = 14f * d
+            val xHalf = 18f * d
             closeGlyphPath.rewind()
             closeGlyphPath.moveTo(iconCx - xHalf, iconCy - xHalf)
             closeGlyphPath.lineTo(iconCx + xHalf, iconCy + xHalf)
             closeGlyphPath.moveTo(iconCx + xHalf, iconCy - xHalf)
             closeGlyphPath.lineTo(iconCx - xHalf, iconCy + xHalf)
             glyphPaint.color = sysOnErrorContainer
-            glyphPaint.strokeWidth = 4f * d
+            glyphPaint.strokeWidth = 4.5f * d
             glyphPaint.alpha = (255f * contentAlpha).roundToInt()
             canvas.drawPath(closeGlyphPath, glyphPaint)
             glyphPaint.alpha = 255
@@ -1194,31 +1219,31 @@ internal class SwitcherOverlayView(
             drawItemIcon(canvas, idx, item, iconCx, iconCy, iconSize, d, contentAlpha)
         } else {
             dotPaint.color = sysOutlineVariant
-            canvas.drawCircle(iconCx, iconCy, 20f * d, dotPaint)
+            canvas.drawCircle(iconCx, iconCy, 24f * d, dotPaint)
         }
 
         // App title or directional action preview
         val previewAction = vp.activeVerticalActionPreview
-        val labelY = cardRectF.bottom - 20f * d
+        val labelY = cardRectF.bottom - 24f * d
         val labelText = when {
             closeP >= 0.55f -> if (vp.isForceCloseSupported) LABEL_CLOSE_APP else LABEL_CLOSE_REQUIRES_SHIZUKU
             previewAction != SlideVerticalAction.NONE -> verticalActionLabel(previewAction)
             idx in 0 until MAX_RENDER_ITEMS && item != null -> ellipsizedLabels[idx]
             else -> LABEL_NO_RECENT_APPS
         }
-        titlePaint.textSize = 12.5f * d
+        titlePaint.textSize = 15f * d
         val hasVerticalPreview = previewAction != SlideVerticalAction.NONE && closeP < 0.55f
         if ((preset == SlideVisualPreset.PURE_ICON && closeP <= 0.05f) || hasVerticalPreview) {
             val textW = titlePaint.measureText(labelText)
             val pillHalfW = (textW * 0.5f + 12f * d).coerceAtMost(cardRectF.width() * 0.9f)
-            pillRectF.set(iconCx - pillHalfW, labelY - 14f * d, iconCx + pillHalfW, labelY + 6f * d)
+            pillRectF.set(iconCx - pillHalfW, labelY - 17f * d, iconCx + pillHalfW, labelY + 7f * d)
             fillPaint.color = when {
                 hasVerticalPreview && previewAction == SlideVerticalAction.CANCEL -> sysErrorContainer
                 hasVerticalPreview -> sysPrimaryContainer
                 else -> sysSurfaceContainerHigh
             }
             fillPaint.alpha = (225f * contentAlpha).roundToInt()
-            canvas.drawRoundRect(pillRectF, 12f * d, 12f * d, fillPaint)
+            canvas.drawRoundRect(pillRectF, 13f * d, 13f * d, fillPaint)
             fillPaint.alpha = 255
         }
         titlePaint.color = when {
@@ -1247,7 +1272,7 @@ internal class SwitcherOverlayView(
         val metrics = cachedSlidebarMetrics
 
         cardRectF.set(vp.capsuleLeftPx, vp.capsuleTopPx, vp.capsuleRightPx, vp.capsuleBottomPx)
-        val capsuleRadius = 24f * d
+        val capsuleRadius = 28f * d
         val alphaInt = (240f * alphaFraction).roundToInt().coerceIn(0, 255)
 
         fillPaint.color = sysSurfaceColor
@@ -1268,8 +1293,8 @@ internal class SwitcherOverlayView(
         // Section A: Fixed Top Pinned Header (never scrolls or fades)
         if (metrics.pinnedCount > 0 && metrics.pinnedHeaderHeightPx > 0f) {
             val pinnedSlotH = metrics.pinnedSlotHeightPx
-            val pinnedIconSize = minOf(38f * d, pinnedSlotH * 0.68f)
-            val pinnedHighlightR = minOf(22f * d, pinnedSlotH * 0.44f)
+            val pinnedIconSize = minOf(44f * d, pinnedSlotH * 0.70f)
+            val pinnedHighlightR = minOf(25f * d, pinnedSlotH * 0.45f)
             val pinnedSave = canvas.save()
             clipRectF.set(
                 vp.capsuleLeftPx,
@@ -1328,8 +1353,8 @@ internal class SwitcherOverlayView(
             }
 
             val mruSlotH = metrics.itemSlotHeightPx
-            val mruIconSize = 38f * d
-            val mruHighlightR = 22f * d
+            val mruIconSize = 44f * d
+            val mruHighlightR = 25f * d
             val mruArr = metrics.rotatedMruItemIndices
             for (pos in 0 until minOf(metrics.mruCount, mruArr.size)) {
                 val itemIdx = mruArr[pos]
@@ -1428,7 +1453,7 @@ internal class SwitcherOverlayView(
         if (vp.isHomeAnchorSelected) {
             fillPaint.color = sysPrimaryContainer
             fillPaint.alpha = (220f * alphaFraction).roundToInt()
-            canvas.drawCircle(capsuleCx, homeCy, 19f * d, fillPaint)
+            canvas.drawCircle(capsuleCx, homeCy, 21f * d, fillPaint)
             fillPaint.alpha = 255
             drawLateralNamePill(
                 canvas = canvas,
@@ -1445,7 +1470,7 @@ internal class SwitcherOverlayView(
             canvas = canvas,
             cx = capsuleCx,
             cy = homeCy,
-            radius = 9f * d,
+            radius = 10.5f * d,
             color = if (vp.isHomeAnchorSelected) sysOnPrimaryContainer else sysOnSurface,
             d = d,
             alphaFraction = alphaFraction,
@@ -1594,12 +1619,12 @@ internal class SwitcherOverlayView(
         alphaFraction: Float,
     ) {
         if (text.isEmpty()) return
-        pillTextPaint.textSize = 12.5f * d
-        val textW = pillTextPaint.measureText(text).coerceAtMost(180f * d)
-        val padH = 12f * d
+        pillTextPaint.textSize = 14.5f * d
+        val textW = pillTextPaint.measureText(text).coerceAtMost(200f * d)
+        val padH = 14f * d
         val pillW = textW + padH * 2f
-        val pillH = 28f * d
-        val gap = 10f * d
+        val pillH = 34f * d
+        val gap = 12f * d
 
         val left: Float
         val right: Float
@@ -1613,18 +1638,18 @@ internal class SwitcherOverlayView(
         pillRectF.set(left, centerY - pillH * 0.5f, right, centerY + pillH * 0.5f)
         fillPaint.color = sysSurfaceContainerHigh
         fillPaint.alpha = (238f * alphaFraction).roundToInt()
-        canvas.drawRoundRect(pillRectF, 14f * d, 14f * d, fillPaint)
+        canvas.drawRoundRect(pillRectF, 17f * d, 17f * d, fillPaint)
         fillPaint.alpha = 255
 
         strokePaint.color = sysOutlineVariant
         strokePaint.alpha = (160f * alphaFraction).roundToInt()
         strokePaint.strokeWidth = 1f * d
-        canvas.drawRoundRect(pillRectF, 14f * d, 14f * d, strokePaint)
+        canvas.drawRoundRect(pillRectF, 17f * d, 17f * d, strokePaint)
         strokePaint.alpha = 255
 
         pillTextPaint.color = sysOnSurface
         pillTextPaint.alpha = (255f * alphaFraction).roundToInt()
-        canvas.drawText(text, left + padH, centerY + 4.2f * d, pillTextPaint)
+        canvas.drawText(text, left + padH, centerY + 5.0f * d, pillTextPaint)
         pillTextPaint.alpha = 255
     }
 
@@ -1681,8 +1706,8 @@ internal class SwitcherOverlayView(
 
     private fun syncEllipsizedLabelsAndBitmaps(items: List<SwitcherItemModel>, count: Int) {
         val d = density
-        titlePaint.textSize = 12.5f * d
-        val maxLabelWidth = 124f * d
+        titlePaint.textSize = 15f * d
+        val maxLabelWidth = (SlideCardGeometryMath.CARD_WIDTH_DP - 24f) * d
         for (i in 0 until MAX_RENDER_ITEMS) {
             if (i < count) {
                 val item = items[i]
@@ -1751,7 +1776,7 @@ internal class SwitcherOverlayView(
         val item = state.items.getOrNull(idx) ?: return
         val bmp = if (idx in 0 until MAX_RENDER_ITEMS) primaryBitmaps[idx] else null
         val accent = if (idx in 0 until MAX_RENDER_ITEMS) itemAccentColors[idx] else sysPrimary
-        val sizePx = (140f * density).roundToInt().coerceAtLeast(64)
+        val sizePx = (164f * density).roundToInt().coerceAtLeast(64)
         val blurPx = (24f * density).coerceIn(4f, 64f)
 
         if (frostedHaloRecordedPkg == item.packageName &&
@@ -1776,14 +1801,14 @@ internal class SwitcherOverlayView(
         val half = sizePx * 0.5f
         if (bmp != null && !bmp.isRecycled) {
             bitmapSrcRect.set(0, 0, bmp.width, bmp.height)
-            iconDstRectF.set(half - 34f * density, half - 34f * density, half + 34f * density, half + 34f * density)
+            iconDstRectF.set(half - 42f * density, half - 42f * density, half + 42f * density, half + 42f * density)
             bitmapPaint.alpha = 185
             rec.drawBitmap(bmp, bitmapSrcRect, iconDstRectF, bitmapPaint)
             bitmapPaint.alpha = 255
         } else {
             fillPaint.color = accent
             fillPaint.alpha = 160
-            rec.drawCircle(half, half, 36f * density, fillPaint)
+            rec.drawCircle(half, half, 42f * density, fillPaint)
             fillPaint.alpha = 255
         }
         frostedHaloNode.endRecording()

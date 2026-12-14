@@ -174,6 +174,7 @@ class SpringValue1D(
         const val STIFFNESS_MORPH: Float = 1400f
         const val STIFFNESS_CARD_ENTRANCE: Float = 1600f
         const val STIFFNESS_MAGNIFY: Float = 2200f
+        const val STIFFNESS_SNAPPY: Float = 2000f
         const val STIFFNESS_BACK_ARROW: Float = 1700f
         const val DAMPING_CRITICAL: Float = 1.0f
         const val DAMPING_LOW_BOUNCE: Float = 0.82f
@@ -266,7 +267,7 @@ data class SlideHorizontalZones(
 )
 
 /**
- * Shared pure JVM bounds of the horizontally-tracking, vertically-locked Slide card.
+ * Shared pure JVM bounds of the horizontally-tracking, vertically-centered portrait Slide card.
  */
 data class SlideCardBounds(
     val leftPx: Float = 0f,
@@ -276,8 +277,8 @@ data class SlideCardBounds(
 )
 
 object SlideCardGeometryMath {
-    const val CARD_WIDTH_DP: Float = 148f
-    const val CARD_HEIGHT_DP: Float = 160f
+    const val CARD_WIDTH_DP: Float = 160f
+    const val CARD_HEIGHT_DP: Float = 196f
     const val CARD_HORIZONTAL_MARGIN_DP: Float = 12f
     const val CARD_VERTICAL_SAFE_MARGIN_DP: Float = 48f
     const val ORIGIN_DETACH_HYSTERESIS_DP: Float = 16f
@@ -310,6 +311,7 @@ object SlideCardGeometryMath {
         )
     }
 
+    @Suppress("UNUSED_PARAMETER")
     fun computeBounds(
         rawX: Float,
         anchorY: Float,
@@ -318,7 +320,6 @@ object SlideCardGeometryMath {
     ): SlideCardBounds {
         val safeDensity = if (density.isFinite() && density > 0f) density else 1f
         val safeRawX = if (rawX.isFinite()) rawX else (screenBounds.left + screenBounds.width * 0.5f)
-        val safeAnchorY = if (anchorY.isFinite()) anchorY else (screenBounds.top + screenBounds.height * 0.5f)
         val cardW = CARD_WIDTH_DP * safeDensity
         val cardH = CARD_HEIGHT_DP * safeDensity
         val horizMargin = CARD_HORIZONTAL_MARGIN_DP * safeDensity
@@ -331,7 +332,8 @@ object SlideCardGeometryMath {
 
         val safeTop = (screenBounds.top + vertMargin).coerceAtMost(screenBounds.bottom.toFloat())
         val safeBottom = (screenBounds.bottom - cardH - vertMargin).coerceAtLeast(safeTop)
-        val topPx = (safeAnchorY - cardH * 0.5f).coerceIn(safeTop, safeBottom)
+        val screenCenterY = screenBounds.top + screenBounds.height * 0.5f
+        val topPx = (screenCenterY - cardH * 0.5f).coerceIn(safeTop, safeBottom)
         val bottomPx = topPx + cardH
         return SlideCardBounds(
             leftPx = leftPx,
@@ -349,14 +351,14 @@ object SlideCardGeometryMath {
  */
 object SlidebarGeometryMath {
     const val CAPSULE_EDGE_MARGIN_DP: Float = 12f
-    const val CAPSULE_WIDTH_DP: Float = 64f
+    const val CAPSULE_WIDTH_DP: Float = 76f
     const val CAPSULE_PADDING_VERTICAL_DP: Float = 10f
-    const val ITEM_SLOT_HEIGHT_DP: Float = 56f
+    const val ITEM_SLOT_HEIGHT_DP: Float = 64f
     const val SECTION_DIVIDER_HEIGHT_DP: Float = 9f
-    const val HOME_FOOTER_HEIGHT_DP: Float = 52f
+    const val HOME_FOOTER_HEIGHT_DP: Float = 58f
     const val SCREEN_VERTICAL_SAFE_MARGIN_DP: Float = 16f
-    const val MAX_CAPSULE_HEIGHT_DP: Float = 520f
-    const val MAX_CAPSULE_SCREEN_HEIGHT_FRACTION: Float = 0.72f
+    const val MAX_CAPSULE_HEIGHT_DP: Float = 600f
+    const val MAX_CAPSULE_SCREEN_HEIGHT_FRACTION: Float = 0.78f
     const val AUTO_SCROLL_EDGE_ZONE_DP: Float = 48f
     const val MAX_AUTO_SCROLL_SPEED_DP_PER_SEC: Float = 720f
     const val FADE_RAMP_DP: Float = 28f
@@ -381,6 +383,7 @@ object SlidebarGeometryMath {
         return count
     }
 
+    @Suppress("UNUSED_PARAMETER")
     fun computeMetrics(
         edge: EdgeSide,
         items: List<SwitcherItemModel>,
@@ -391,7 +394,6 @@ object SlidebarGeometryMath {
         mruAnchorItemIndex: Int = -1,
     ): SlidebarLayoutMetrics {
         val safeDensity = if (density.isFinite() && density > 0f) density else 1f
-        val safeAnchorY = if (anchorY.isFinite()) anchorY else (screenBounds.top + screenBounds.height * 0.5f)
         val itemSlotHeightPx = ITEM_SLOT_HEIGHT_DP * safeDensity
         val dividerHeightPx = SECTION_DIVIDER_HEIGHT_DP * safeDensity
         val paddingPx = CAPSULE_PADDING_VERTICAL_DP * safeDensity
@@ -519,14 +521,8 @@ object SlidebarGeometryMath {
                 mruViewportHeightPx +
                 homeFooterHeightPx
             ).coerceIn(minCapsuleHeightPx, maxAllowedCapsuleH)
-        val focusOffsetInCapsule = if (mruCount > 0) {
-            paddingPx + pinnedHeaderHeightPx + dividerH + mruViewportHeightPx * 0.5f
-        } else {
-            paddingPx + pinnedHeaderHeightPx * 0.5f
-        }
-        val desiredTop = safeAnchorY - focusOffsetInCapsule
         val maxCapsuleTop = (safeBottom - capsuleHeightPx).coerceAtLeast(safeTop)
-        val capsuleTopPx = desiredTop.coerceIn(safeTop, maxCapsuleTop)
+        val capsuleTopPx = (safeTop + (safeBottom - safeTop - capsuleHeightPx) * 0.5f).coerceIn(safeTop, maxCapsuleTop)
         val capsuleBottomPx = capsuleTopPx + capsuleHeightPx
 
         val pinnedHeaderTopPx = capsuleTopPx + paddingPx
@@ -1391,6 +1387,9 @@ class SwitcherStateMachine(
     private var armedVerticalAction: SlideVerticalAction = SlideVerticalAction.NONE
     private var verticalHapticArmedUp: Boolean = false
     private var verticalHapticArmedDown: Boolean = false
+    private var verticalGuardOriginY: Float = 0f
+    private var verticalUpOriginGuarded: Boolean = false
+    private var verticalDownOriginGuarded: Boolean = false
 
     private var hasExecutedLiveSwitch: Boolean = false
     private var lastLiveSwitchedPackage: String? = null
@@ -1464,6 +1463,11 @@ class SwitcherStateMachine(
         armedVerticalAction = SlideVerticalAction.NONE
         verticalHapticArmedUp = false
         verticalHapticArmedDown = false
+        val topBoundary = topZoneBottomPx()
+        val bottomBoundary = bottomZoneTopPx()
+        verticalGuardOriginY = rawY
+        verticalUpOriginGuarded = rawY < topBoundary
+        verticalDownOriginGuarded = rawY > bottomBoundary
         hasExecutedLiveSwitch = false
         lastLiveSwitchedPackage = null
         hasScrubbedInSlidebar = false
@@ -1570,6 +1574,9 @@ class SwitcherStateMachine(
                         morphSpring.snapTo(0f)
                         dwellAnchorX = rawX
                         dwellAnchorY = rawY
+                        verticalGuardOriginY = rawY
+                        verticalUpOriginGuarded = rawY < topZoneBottomPx()
+                        verticalDownOriginGuarded = rawY > bottomZoneTopPx()
                         scheduleDwellTimers(eventTimeMs)
                     } else {
                         val dwellSlopPx = dpToPx(DWELL_MOVEMENT_SLOP_DP)
@@ -1578,10 +1585,8 @@ class SwitcherStateMachine(
                             if (phase == SwitcherGesturePhase.EDGE_DWELL) {
                                 phase = SwitcherGesturePhase.SLIDE_ACTIVE
                                 mode = SwitcherMode.SLIDE
-                                morphSpring.animateTo(0f)
-                                if (morphSpring.isActive) {
-                                    ensureFrameClockRunning()
-                                } else {
+                                morphSpring.snapTo(0f)
+                                if (!closeSpring.isActive && !slidebarScrollEngine.hasActiveAnimation) {
                                     stopFrameClock()
                                 }
                             } else if (phase == SwitcherGesturePhase.SHUFFLE_BUMP) {
@@ -1603,10 +1608,8 @@ class SwitcherStateMachine(
                     if (phase == SwitcherGesturePhase.EDGE_DWELL || morphSpring.value > 0f || morphSpring.isActive) {
                         phase = SwitcherGesturePhase.SLIDE_ACTIVE
                         mode = SwitcherMode.SLIDE
-                        morphSpring.animateTo(0f)
-                        if (morphSpring.isActive) {
-                            ensureFrameClockRunning()
-                        } else {
+                        morphSpring.snapTo(0f)
+                        if (!closeSpring.isActive && !slidebarScrollEngine.hasActiveAnimation) {
                             stopFrameClock()
                         }
                     } else if (phase == SwitcherGesturePhase.SHUFFLE_BUMP) {
@@ -1658,36 +1661,12 @@ class SwitcherStateMachine(
                     wallContactRearmed = true
                 }
 
-                // Spatial vertical actions strictly above/below the vertically-locked Slide square.
-                val cardBounds = SlideCardGeometryMath.computeBounds(rawX, downRawY, screenBounds, density)
-                val rearmMarginPx = dpToPx(VERTICAL_HAPTIC_REARM_MARGIN_DP)
-                if (rawY >= cardBounds.topPx + rearmMarginPx) {
-                    verticalHapticArmedUp = false
-                }
-                if (rawY <= cardBounds.bottomPx - rearmMarginPx) {
-                    verticalHapticArmedDown = false
-                }
-
-                val candidateAction = resolveSpatialVerticalAction(cardBounds, rawY)
-                if (candidateAction != armedVerticalAction) {
-                    armedVerticalAction = candidateAction
-                    if (candidateAction != SlideVerticalAction.NONE) {
-                        timerScheduler.cancel(TimerToken.LIVE_SWITCH_DEBOUNCE)
-                        if (rawY < cardBounds.topPx && !verticalHapticArmedUp) {
-                            verticalHapticArmedUp = true
-                            hapticPerformer.performHaptic(SwitcherHapticCue.DIRECTIONAL_ARM_TICK)
-                        } else if (rawY > cardBounds.bottomPx && !verticalHapticArmedDown) {
-                            verticalHapticArmedDown = true
-                            hapticPerformer.performHaptic(SwitcherHapticCue.DIRECTIONAL_ARM_TICK)
-                        }
-                    } else {
-                        scheduleLiveSwitchIfEligible(eventTimeMs)
-                    }
-                } else if ((justLeftOriginPin || retreatedFromCloseRamp) &&
-                    candidateAction == SlideVerticalAction.NONE
-                ) {
-                    scheduleLiveSwitchIfEligible(eventTimeMs)
-                }
+                // Fixed 1/4 top and bottom screen vertical bands with 48 dp origin guard.
+                syncVerticalActionForMove(
+                    rawY = rawY,
+                    eventTimeMs = eventTimeMs,
+                    forceLiveSwitchReschedule = justLeftOriginPin || retreatedFromCloseRamp,
+                )
 
                 publishRenderAndTelemetry(counter = null)
             }
@@ -1801,8 +1780,8 @@ class SwitcherStateMachine(
                 val finalVerticalAction = if (closeSpring.value > 0f) {
                     SlideVerticalAction.NONE
                 } else {
-                    val cardBounds = SlideCardGeometryMath.computeBounds(safeRawX, downRawY, screenBounds, density)
-                    resolveSpatialVerticalAction(cardBounds, safeRawY)
+                    updateVerticalOriginGuard(safeRawY)
+                    resolveSpatialVerticalAction(safeRawY)
                 }
 
                 if (finalVerticalAction == SlideVerticalAction.CANCEL) {
@@ -1977,20 +1956,8 @@ class SwitcherStateMachine(
                     armedVerticalAction == SlideVerticalAction.NONE
                 ) {
                     phase = SwitcherGesturePhase.EDGE_DWELL
-                    mode = SwitcherMode.MORPHING_TO_SLIDEBAR
-                    slidebarScrollEngine.recomputeLayout(
-                        edge = activeEdge,
-                        items = gestureItems,
-                        anchorY = downRawY,
-                        bottomUpOrder = activeConfig.bottomUpOrder,
-                        screenBounds = screenBounds,
-                        density = density,
-                        resetScroll = true,
-                        mruAnchorItemIndex = resolveMruAnchorItemIndex(gestureItems, selectedIndex),
-                    )
-                    morphSpring.snapTo(maxOf(morphSpring.value, 0.08f))
-                    morphSpring.animateTo(DWELL_PRE_MORPH_TARGET)
-                    ensureFrameClockRunning()
+                    mode = SwitcherMode.SLIDE
+                    morphSpring.snapTo(0f)
                     publishRenderAndTelemetry(counter = null)
                 }
             }
@@ -2177,7 +2144,18 @@ class SwitcherStateMachine(
         }
         timerScheduler.cancel(TimerToken.EDGE_DWELL_START)
         timerScheduler.cancel(TimerToken.EDGE_DWELL_COMPLETE)
-        scheduleLiveSwitchIfEligible(eventTimeMs)
+
+        val closeSpan = (horizontalZones.oppositeLimitInwardPx - horizontalZones.closeRampStartPx).coerceAtLeast(1f)
+        val closeTarget = ((inwardFromEdge - horizontalZones.closeRampStartPx) / closeSpan).coerceIn(0f, 1f)
+        if (closeTarget > 0f) {
+            timerScheduler.cancel(TimerToken.LIVE_SWITCH_DEBOUNCE)
+        } else {
+            syncVerticalActionForMove(
+                rawY = rawY,
+                eventTimeMs = eventTimeMs,
+                forceLiveSwitchReschedule = true,
+            )
+        }
         publishRenderAndTelemetry(counter = null)
     }
 
@@ -2250,6 +2228,9 @@ class SwitcherStateMachine(
         armedVerticalAction = SlideVerticalAction.NONE
         verticalHapticArmedUp = false
         verticalHapticArmedDown = false
+        verticalGuardOriginY = 0f
+        verticalUpOriginGuarded = false
+        verticalDownOriginGuarded = false
         hasExecutedLiveSwitch = false
         lastLiveSwitchedPackage = null
         hasScrubbedInSlidebar = false
@@ -2319,15 +2300,78 @@ class SwitcherStateMachine(
         onTelemetryChanged(phase, mode, slidebarScrollEngine.isLatchedInteractive, counter)
     }
 
-    private fun resolveSpatialVerticalAction(
-        cardBounds: SlideCardBounds,
+    private fun topZoneBottomPx(): Float =
+        screenBounds.top + screenBounds.height * VERTICAL_ZONE_SCREEN_FRACTION
+
+    private fun bottomZoneTopPx(): Float =
+        screenBounds.bottom - screenBounds.height * VERTICAL_ZONE_SCREEN_FRACTION
+
+    private fun updateVerticalOriginGuard(rawY: Float) {
+        if (!rawY.isFinite()) return
+        val topBoundary = topZoneBottomPx()
+        val bottomBoundary = bottomZoneTopPx()
+        val pushPx = dpToPx(VERTICAL_ORIGIN_GUARD_PUSH_DP)
+        if (verticalUpOriginGuarded) {
+            if (rawY >= topBoundary || (verticalGuardOriginY - rawY) >= pushPx) {
+                verticalUpOriginGuarded = false
+            }
+        }
+        if (verticalDownOriginGuarded) {
+            if (rawY <= bottomBoundary || (rawY - verticalGuardOriginY) >= pushPx) {
+                verticalDownOriginGuarded = false
+            }
+        }
+    }
+
+    private fun syncVerticalActionForMove(
         rawY: Float,
-    ): SlideVerticalAction = when {
-        rawY < cardBounds.topPx && activeConfig.swipeUpAction != SlideVerticalAction.NONE ->
-            activeConfig.swipeUpAction
-        rawY > cardBounds.bottomPx && activeConfig.swipeDownAction != SlideVerticalAction.NONE ->
-            activeConfig.swipeDownAction
-        else -> SlideVerticalAction.NONE
+        eventTimeMs: Long,
+        forceLiveSwitchReschedule: Boolean,
+    ) {
+        val topBoundary = topZoneBottomPx()
+        val bottomBoundary = bottomZoneTopPx()
+        val rearmMarginPx = dpToPx(VERTICAL_HAPTIC_REARM_MARGIN_DP)
+        if (rawY >= topBoundary + rearmMarginPx) {
+            verticalHapticArmedUp = false
+        }
+        if (rawY <= bottomBoundary - rearmMarginPx) {
+            verticalHapticArmedDown = false
+        }
+        updateVerticalOriginGuard(rawY)
+        val candidateAction = resolveSpatialVerticalAction(rawY)
+        if (candidateAction != armedVerticalAction) {
+            armedVerticalAction = candidateAction
+            if (candidateAction != SlideVerticalAction.NONE) {
+                timerScheduler.cancel(TimerToken.LIVE_SWITCH_DEBOUNCE)
+                if (rawY < topBoundary && !verticalHapticArmedUp) {
+                    verticalHapticArmedUp = true
+                    hapticPerformer.performHaptic(SwitcherHapticCue.DIRECTIONAL_ARM_TICK)
+                } else if (rawY > bottomBoundary && !verticalHapticArmedDown) {
+                    verticalHapticArmedDown = true
+                    hapticPerformer.performHaptic(SwitcherHapticCue.DIRECTIONAL_ARM_TICK)
+                }
+            } else {
+                scheduleLiveSwitchIfEligible(eventTimeMs)
+            }
+        } else if (forceLiveSwitchReschedule && candidateAction == SlideVerticalAction.NONE) {
+            scheduleLiveSwitchIfEligible(eventTimeMs)
+        }
+    }
+
+    private fun resolveSpatialVerticalAction(rawY: Float): SlideVerticalAction {
+        val topBoundary = topZoneBottomPx()
+        val bottomBoundary = bottomZoneTopPx()
+        return when {
+            rawY < topBoundary &&
+                !verticalUpOriginGuarded &&
+                activeConfig.swipeUpAction != SlideVerticalAction.NONE ->
+                activeConfig.swipeUpAction
+            rawY > bottomBoundary &&
+                !verticalDownOriginGuarded &&
+                activeConfig.swipeDownAction != SlideVerticalAction.NONE ->
+                activeConfig.swipeDownAction
+            else -> SlideVerticalAction.NONE
+        }
     }
 
     private fun resolveQuickFlipTarget(): SwitcherItemModel? {
@@ -2353,6 +2397,8 @@ class SwitcherStateMachine(
         const val DWELL_COMPLETE_MS: Long = 320L
         const val DWELL_PRE_MORPH_TARGET: Float = 0.38f
         const val LIVE_SWITCH_DEBOUNCE_MS: Long = 110L
+        const val VERTICAL_ZONE_SCREEN_FRACTION: Float = 0.25f
+        const val VERTICAL_ORIGIN_GUARD_PUSH_DP: Float = 48f
         const val VERTICAL_HAPTIC_REARM_MARGIN_DP: Float = 6f
         const val SLIDEBAR_SCRUB_SLOP_DP: Float = 16f
         const val SLIDEBAR_NEUTRAL_DETACH_DP: Float = 180f
