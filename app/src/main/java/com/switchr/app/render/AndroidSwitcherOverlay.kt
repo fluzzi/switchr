@@ -434,6 +434,7 @@ internal class SwitcherOverlayView(
     private var lastMetricsWidth: Int = -1
     private var lastMetricsHeight: Int = -1
     private var lastMetricsDensity: Float = -1f
+    private var lastMetricsMruAnchorItemIndex: Int = -1
     private val backWavePath = Path()
     private val chevronPath = Path()
     private val closeGlyphPath = Path()
@@ -635,6 +636,7 @@ internal class SwitcherOverlayView(
 
     fun render(state: SwitcherRenderState) {
         applyRenderState(state)
+        applyViewportEffects(viewportState)
         invalidate()
     }
 
@@ -642,14 +644,16 @@ internal class SwitcherOverlayView(
         state: SwitcherRenderState,
         viewport: SlidebarViewportSnapshot,
     ) {
-        applyViewportState(viewport)
+        viewportState = viewport
         applyRenderState(state)
+        applyViewportEffects(viewport)
         invalidate()
     }
 
     fun setSlidebarViewportState(viewport: SlidebarViewportSnapshot) {
-        applyViewportState(viewport)
+        viewportState = viewport
         recomputeCachedSlidebarMetricsIfNeeded(renderState)
+        applyViewportEffects(viewport)
         invalidate()
     }
 
@@ -694,14 +698,21 @@ internal class SwitcherOverlayView(
         syncGlassSpecularShaderIfNeeded()
     }
 
-    private fun applyViewportState(viewport: SlidebarViewportSnapshot) {
-        viewportState = viewport
+    private fun applyViewportEffects(viewport: SlidebarViewportSnapshot) {
         val d = density
         val fadeRampPx = (SlidebarGeometryMath.FADE_RAMP_DP * d).coerceAtLeast(1f)
         val capW = (viewport.capsuleRightPx - viewport.capsuleLeftPx).roundToInt().coerceAtLeast(1)
-        val vpTop = viewport.capsuleTopPx + SlidebarGeometryMath.CAPSULE_PADDING_VERTICAL_DP * d
-        val vpBottom = (viewport.capsuleBottomPx - SlidebarGeometryMath.HOME_FOOTER_HEIGHT_DP * d -
-            SlidebarGeometryMath.CAPSULE_PADDING_VERTICAL_DP * d).coerceAtLeast(vpTop)
+        val m = cachedSlidebarMetrics
+        val vpTop: Float
+        val vpBottom: Float
+        if (m.capsuleRightPx > m.capsuleLeftPx && m.mruViewportBottomPx >= m.mruViewportTopPx) {
+            vpTop = m.mruViewportTopPx
+            vpBottom = m.mruViewportBottomPx
+        } else {
+            vpTop = viewport.capsuleTopPx + SlidebarGeometryMath.CAPSULE_PADDING_VERTICAL_DP * d
+            vpBottom = (viewport.capsuleBottomPx - SlidebarGeometryMath.HOME_FOOTER_HEIGHT_DP * d -
+                SlidebarGeometryMath.CAPSULE_PADDING_VERTICAL_DP * d).coerceAtLeast(vpTop)
+        }
         val vpH = (vpBottom - vpTop).roundToInt().coerceAtLeast(1)
 
         if (abs(vpTop - lastFadeViewportTop) > 0.5f ||
@@ -770,13 +781,15 @@ internal class SwitcherOverlayView(
         val w = if (width > 0) width else resources.displayMetrics.widthPixels.coerceAtLeast(2)
         val h = if (height > 0) height else resources.displayMetrics.heightPixels.coerceAtLeast(2)
         val d = density
+        val mruAnchor = viewportState.mruAnchorItemIndex
         val sameInputs = lastMetricsEdge == state.activeEdge &&
             lastMetricsItems === state.items &&
             lastMetricsAnchorY == state.anchorY &&
             lastMetricsBottomUp == state.bottomUpOrder &&
             lastMetricsWidth == w &&
             lastMetricsHeight == h &&
-            lastMetricsDensity == d
+            lastMetricsDensity == d &&
+            lastMetricsMruAnchorItemIndex == mruAnchor
         if (sameInputs) return
 
         lastMetricsEdge = state.activeEdge
@@ -786,6 +799,7 @@ internal class SwitcherOverlayView(
         lastMetricsWidth = w
         lastMetricsHeight = h
         lastMetricsDensity = d
+        lastMetricsMruAnchorItemIndex = mruAnchor
 
         cachedSlidebarMetrics = SlidebarGeometryMath.computeMetrics(
             edge = state.activeEdge,
@@ -794,6 +808,7 @@ internal class SwitcherOverlayView(
             bottomUpOrder = state.bottomUpOrder,
             screenBounds = com.switchr.app.trigger.ScreenRect(0, 0, w, h),
             density = d,
+            mruAnchorItemIndex = mruAnchor,
         )
     }
 
@@ -858,9 +873,15 @@ internal class SwitcherOverlayView(
         lastMetricsEdge = null
         lastMetricsItems = null
         lastMetricsAnchorY = Float.NaN
+        lastMetricsBottomUp = false
         lastMetricsWidth = -1
         lastMetricsHeight = -1
         lastMetricsDensity = -1f
+        lastMetricsMruAnchorItemIndex = -1
+        topEdgeEffect.finish()
+        bottomEdgeEffect.finish()
+        lastTopOverscrollPull = 0f
+        lastBottomOverscrollPull = 0f
         invalidate()
     }
 
@@ -1240,175 +1261,162 @@ internal class SwitcherOverlayView(
         canvas.drawRoundRect(cardRectF, capsuleRadius, capsuleRadius, strokePaint)
         strokePaint.alpha = 255
 
-        // Viewport clip & optional fading edges
-        val vpTop = metrics.viewportTopPx
-        val vpBottom = metrics.viewportBottomPx
-        val hasFade = vp.topFadeStrength > 0.01f || vp.bottomFadeStrength > 0.01f
-        val layerSave = if (hasFade) {
-            canvas.saveLayer(vp.capsuleLeftPx, vpTop, vp.capsuleRightPx, vpBottom, null)
-        } else {
-            val s = canvas.save()
-            clipRectF.set(vp.capsuleLeftPx, vpTop, vp.capsuleRightPx, vpBottom)
-            canvas.clipRect(clipRectF)
-            s
-        }
-
         val count = minOf(items.size, MAX_RENDER_ITEMS)
         val capsuleCx = (vp.capsuleLeftPx + vp.capsuleRightPx) * 0.5f
-        val slotH = metrics.itemSlotHeightPx
-        val vpMidY = (vpTop + vpBottom) * 0.5f
         var selectedCenterY = Float.NaN
-        var selectedBestDist = Float.MAX_VALUE
 
-        if (metrics.isCircular && metrics.cycleHeightPx > 0f) {
-            val cycleH = metrics.cycleHeightPx
-            for (i in 0 until count) {
-                val slotCycleTop = metrics.slotTopInCyclePx(i)
-                val relY = SlidebarGeometryMath.positiveMod(slotCycleTop - vp.scrollOffsetPx, cycleH)
-                val slotTop1 = vpTop + relY
-                val slotBottom1 = slotTop1 + slotH
-                if (slotBottom1 > vpTop - 4f * d && slotTop1 < vpBottom + 4f * d) {
-                    val cy1 = (slotTop1 + slotBottom1) * 0.5f
-                    drawSlidebarSlot(
-                        canvas = canvas,
-                        index = i,
-                        item = items[i],
-                        capsuleCx = capsuleCx,
-                        iconCy = cy1,
-                        isSelected = !vp.isHomeAnchorSelected && i == state.selectedIndex,
-                        d = d,
-                        alphaFraction = alphaFraction,
-                    )
-                    if (!vp.isHomeAnchorSelected && i == state.selectedIndex) {
-                        val dist = abs(cy1 - vpMidY)
-                        if (dist < selectedBestDist) {
-                            selectedBestDist = dist
-                            selectedCenterY = cy1
-                        }
-                    }
-                }
-                val slotTop2 = slotTop1 - cycleH
-                val slotBottom2 = slotTop2 + slotH
-                if (slotBottom2 > vpTop - 4f * d && slotTop2 < vpBottom + 4f * d) {
-                    val cy2 = (slotTop2 + slotBottom2) * 0.5f
-                    drawSlidebarSlot(
-                        canvas = canvas,
-                        index = i,
-                        item = items[i],
-                        capsuleCx = capsuleCx,
-                        iconCy = cy2,
-                        isSelected = !vp.isHomeAnchorSelected && i == state.selectedIndex,
-                        d = d,
-                        alphaFraction = alphaFraction,
-                    )
-                    if (!vp.isHomeAnchorSelected && i == state.selectedIndex) {
-                        val dist = abs(cy2 - vpMidY)
-                        if (dist < selectedBestDist) {
-                            selectedBestDist = dist
-                            selectedCenterY = cy2
-                        }
-                    }
-                }
-            }
-
-            if (metrics.hasDivider) {
-                val halfDiv = metrics.dividerHeightPx * 0.5f
-                val div0Rel = SlidebarGeometryMath.positiveMod(metrics.divider0TopInCyclePx() - vp.scrollOffsetPx, cycleH)
-                drawDividerWrapped(
-                    canvas = canvas,
-                    capsuleLeft = vp.capsuleLeftPx,
-                    capsuleRight = vp.capsuleRightPx,
-                    divY = vpTop + div0Rel + halfDiv,
-                    cycleH = cycleH,
-                    vpTop = vpTop,
-                    vpBottom = vpBottom,
-                    d = d,
-                    alphaFraction = alphaFraction,
-                )
-                val div1Rel = SlidebarGeometryMath.positiveMod(metrics.divider1TopInCyclePx() - vp.scrollOffsetPx, cycleH)
-                drawDividerWrapped(
-                    canvas = canvas,
-                    capsuleLeft = vp.capsuleLeftPx,
-                    capsuleRight = vp.capsuleRightPx,
-                    divY = vpTop + div1Rel + halfDiv,
-                    cycleH = cycleH,
-                    vpTop = vpTop,
-                    vpBottom = vpBottom,
-                    d = d,
-                    alphaFraction = alphaFraction,
-                )
-            }
-        } else {
-            for (i in 0 until count) {
-                val slotTop = vpTop + metrics.slotTopInCyclePx(i)
-                val slotBottom = slotTop + slotH
-                val cy = (slotTop + slotBottom) * 0.5f
+        // Section A: Fixed Top Pinned Header (never scrolls or fades)
+        if (metrics.pinnedCount > 0 && metrics.pinnedHeaderHeightPx > 0f) {
+            val pinnedSlotH = metrics.pinnedSlotHeightPx
+            val pinnedIconSize = minOf(38f * d, pinnedSlotH * 0.68f)
+            val pinnedHighlightR = minOf(22f * d, pinnedSlotH * 0.44f)
+            val pinnedSave = canvas.save()
+            clipRectF.set(
+                vp.capsuleLeftPx,
+                metrics.pinnedHeaderTopPx,
+                vp.capsuleRightPx,
+                metrics.pinnedHeaderBottomPx,
+            )
+            canvas.clipRect(clipRectF)
+            val pinnedArr = metrics.pinnedItemIndices
+            for (p in 0 until minOf(metrics.pinnedCount, pinnedArr.size)) {
+                val itemIdx = pinnedArr[p]
+                if (itemIdx !in 0 until count) continue
+                val cy = metrics.pinnedHeaderTopPx + (p + 0.5f) * pinnedSlotH
+                val isSel = !vp.isHomeAnchorSelected && itemIdx == state.selectedIndex
                 drawSlidebarSlot(
                     canvas = canvas,
-                    index = i,
-                    item = items[i],
+                    index = itemIdx,
+                    item = items[itemIdx],
                     capsuleCx = capsuleCx,
                     iconCy = cy,
-                    isSelected = !vp.isHomeAnchorSelected && i == state.selectedIndex,
+                    baseIconSizePx = pinnedIconSize,
+                    highlightRadiusPx = pinnedHighlightR,
+                    isSelected = isSel,
                     d = d,
                     alphaFraction = alphaFraction,
                 )
-                if (!vp.isHomeAnchorSelected && i == state.selectedIndex) {
+                if (isSel) {
                     selectedCenterY = cy
                 }
             }
+            canvas.restoreToCount(pinnedSave)
         }
 
-        // Fading edge shaders
-        if (hasFade) {
-            val fadeRampPx = SlidebarGeometryMath.FADE_RAMP_DP * d
-            fadeMaskPaint.xfermode = dstInXfermode
-            if (vp.topFadeStrength > 0.01f && cachedTopFadeShader != null) {
-                fadeMaskPaint.shader = cachedTopFadeShader
-                fadeMaskPaint.alpha = (vp.topFadeStrength * 255f).roundToInt().coerceIn(0, 255)
-                canvas.drawRect(vp.capsuleLeftPx, vpTop, vp.capsuleRightPx, (vpTop + fadeRampPx).coerceAtMost(vpBottom), fadeMaskPaint)
+        // Fixed Divider between Section A and Section B
+        if (metrics.hasDivider) {
+            val divY = (metrics.dividerTopPx + metrics.dividerBottomPx) * 0.5f
+            dividerPaint.color = sysOutlineVariant
+            dividerPaint.strokeWidth = 1f * d
+            dividerPaint.alpha = (180f * alphaFraction).roundToInt()
+            canvas.drawLine(vp.capsuleLeftPx + 14f * d, divY, vp.capsuleRightPx - 14f * d, divY, dividerPaint)
+            dividerPaint.alpha = 255
+        }
+
+        // Section B: Finite Rotated MRU Viewport with fading edges and stretch overscroll
+        val mruVpTop = metrics.mruViewportTopPx
+        val mruVpBottom = metrics.mruViewportBottomPx
+        if (metrics.mruCount > 0 && mruVpBottom > mruVpTop) {
+            val hasFade = vp.topFadeStrength > 0.01f || vp.bottomFadeStrength > 0.01f
+            val layerSave = if (hasFade) {
+                canvas.saveLayer(vp.capsuleLeftPx, mruVpTop, vp.capsuleRightPx, mruVpBottom, null)
+            } else {
+                val s = canvas.save()
+                clipRectF.set(vp.capsuleLeftPx, mruVpTop, vp.capsuleRightPx, mruVpBottom)
+                canvas.clipRect(clipRectF)
+                s
             }
-            if (vp.bottomFadeStrength > 0.01f && cachedBottomFadeShader != null) {
-                fadeMaskPaint.shader = cachedBottomFadeShader
-                fadeMaskPaint.alpha = (vp.bottomFadeStrength * 255f).roundToInt().coerceIn(0, 255)
-                canvas.drawRect(vp.capsuleLeftPx, (vpBottom - fadeRampPx).coerceAtLeast(vpTop), vp.capsuleRightPx, vpBottom, fadeMaskPaint)
+
+            val mruSlotH = metrics.itemSlotHeightPx
+            val mruIconSize = 38f * d
+            val mruHighlightR = 22f * d
+            val mruArr = metrics.rotatedMruItemIndices
+            for (pos in 0 until minOf(metrics.mruCount, mruArr.size)) {
+                val itemIdx = mruArr[pos]
+                if (itemIdx !in 0 until count) continue
+                val slotTop = mruVpTop + pos * mruSlotH - vp.scrollOffsetPx
+                val slotBottom = slotTop + mruSlotH
+                if (slotBottom <= mruVpTop - 4f * d || slotTop >= mruVpBottom + 4f * d) {
+                    continue
+                }
+                val cy = (slotTop + slotBottom) * 0.5f
+                val isSel = !vp.isHomeAnchorSelected && itemIdx == state.selectedIndex
+                drawSlidebarSlot(
+                    canvas = canvas,
+                    index = itemIdx,
+                    item = items[itemIdx],
+                    capsuleCx = capsuleCx,
+                    iconCy = cy,
+                    baseIconSizePx = mruIconSize,
+                    highlightRadiusPx = mruHighlightR,
+                    isSelected = isSel,
+                    d = d,
+                    alphaFraction = alphaFraction,
+                )
+                if (isSel) {
+                    selectedCenterY = cy
+                }
             }
-            fadeMaskPaint.shader = null
-            fadeMaskPaint.xfermode = null
-        }
 
-        // Android 12+ stretch overscroll EdgeEffects
-        if (!topEdgeEffect.isFinished) {
-            val s = canvas.save()
-            canvas.translate(vp.capsuleLeftPx, vpTop)
-            topEdgeEffect.draw(canvas)
-            canvas.restoreToCount(s)
-        }
-        if (!bottomEdgeEffect.isFinished) {
-            val s = canvas.save()
-            canvas.translate(vp.capsuleRightPx, vpBottom)
-            canvas.rotate(180f)
-            bottomEdgeEffect.draw(canvas)
-            canvas.restoreToCount(s)
-        }
+            if (hasFade) {
+                val fadeRampPx = SlidebarGeometryMath.FADE_RAMP_DP * d
+                fadeMaskPaint.xfermode = dstInXfermode
+                if (vp.topFadeStrength > 0.01f && cachedTopFadeShader != null) {
+                    fadeMaskPaint.shader = cachedTopFadeShader
+                    fadeMaskPaint.alpha = (vp.topFadeStrength * 255f).roundToInt().coerceIn(0, 255)
+                    canvas.drawRect(vp.capsuleLeftPx, mruVpTop, vp.capsuleRightPx, (mruVpTop + fadeRampPx).coerceAtMost(mruVpBottom), fadeMaskPaint)
+                }
+                if (vp.bottomFadeStrength > 0.01f && cachedBottomFadeShader != null) {
+                    fadeMaskPaint.shader = cachedBottomFadeShader
+                    fadeMaskPaint.alpha = (vp.bottomFadeStrength * 255f).roundToInt().coerceIn(0, 255)
+                    canvas.drawRect(vp.capsuleLeftPx, (mruVpBottom - fadeRampPx).coerceAtLeast(mruVpTop), vp.capsuleRightPx, mruVpBottom, fadeMaskPaint)
+                }
+                fadeMaskPaint.shader = null
+                fadeMaskPaint.xfermode = null
+            }
 
-        canvas.restoreToCount(layerSave)
+            var needsEdgeAnim = false
+            if (!topEdgeEffect.isFinished) {
+                val s = canvas.save()
+                canvas.translate(vp.capsuleLeftPx, mruVpTop)
+                if (topEdgeEffect.draw(canvas)) {
+                    needsEdgeAnim = true
+                }
+                canvas.restoreToCount(s)
+            }
+            if (!bottomEdgeEffect.isFinished) {
+                val s = canvas.save()
+                canvas.translate(vp.capsuleRightPx, mruVpBottom)
+                canvas.rotate(180f)
+                if (bottomEdgeEffect.draw(canvas)) {
+                    needsEdgeAnim = true
+                }
+                canvas.restoreToCount(s)
+            }
+
+            canvas.restoreToCount(layerSave)
+            if (needsEdgeAnim) {
+                postInvalidateOnAnimation()
+            }
+        }
 
         // Lateral floating name pill for selected item (drawn outside viewport clip)
         if (!vp.isHomeAnchorSelected && state.selectedIndex in 0 until count && !selectedCenterY.isNaN()) {
+            val pillMinY = metrics.pinnedHeaderTopPx
+            val pillMaxY = maxOf(pillMinY, metrics.mruViewportBottomPx)
             drawLateralNamePill(
                 canvas = canvas,
                 edge = state.activeEdge,
                 capsuleLeft = vp.capsuleLeftPx,
                 capsuleRight = vp.capsuleRightPx,
-                centerY = selectedCenterY.coerceIn(vpTop, vpBottom),
+                centerY = selectedCenterY.coerceIn(pillMinY, pillMaxY),
                 text = ellipsizedLabels[state.selectedIndex],
                 d = d,
                 alphaFraction = alphaFraction,
             )
         }
 
-        // Fixed Home anchor at bottom of Slidebar
+        // Section C: Fixed Home anchor at bottom of Slidebar
         val homeTop = metrics.homeFooterTopPx
         dividerPaint.color = sysOutlineVariant
         dividerPaint.strokeWidth = 1f * d
@@ -1450,6 +1458,8 @@ internal class SwitcherOverlayView(
         item: SwitcherItemModel,
         capsuleCx: Float,
         iconCy: Float,
+        baseIconSizePx: Float,
+        highlightRadiusPx: Float,
         isSelected: Boolean,
         d: Float,
         alphaFraction: Float,
@@ -1458,34 +1468,10 @@ internal class SwitcherOverlayView(
         if (isSelected) {
             fillPaint.color = itemAccentColors[index]
             fillPaint.alpha = (46f * alphaFraction).roundToInt()
-            canvas.drawCircle(capsuleCx, iconCy, 22f * d * zoom, fillPaint)
+            canvas.drawCircle(capsuleCx, iconCy, highlightRadiusPx * zoom, fillPaint)
             fillPaint.alpha = 255
         }
-        drawItemIcon(canvas, index, item, capsuleCx, iconCy, 38f * d * zoom, d, alphaFraction)
-    }
-
-    private fun drawDividerWrapped(
-        canvas: Canvas,
-        capsuleLeft: Float,
-        capsuleRight: Float,
-        divY: Float,
-        cycleH: Float,
-        vpTop: Float,
-        vpBottom: Float,
-        d: Float,
-        alphaFraction: Float,
-    ) {
-        dividerPaint.color = sysOutlineVariant
-        dividerPaint.strokeWidth = 1f * d
-        dividerPaint.alpha = (180f * alphaFraction).roundToInt()
-        if (divY in vpTop..vpBottom) {
-            canvas.drawLine(capsuleLeft + 14f * d, divY, capsuleRight - 14f * d, divY, dividerPaint)
-        }
-        val wrappedY = divY - cycleH
-        if (wrappedY in vpTop..vpBottom) {
-            canvas.drawLine(capsuleLeft + 14f * d, wrappedY, capsuleRight - 14f * d, wrappedY, dividerPaint)
-        }
-        dividerPaint.alpha = 255
+        drawItemIcon(canvas, index, item, capsuleCx, iconCy, baseIconSizePx * zoom, d, alphaFraction)
     }
 
     private fun drawItemIcon(

@@ -186,6 +186,7 @@ data class SlidebarViewportSnapshot(
     val slideCardBottomPx: Float = 0f,
     val cycleHeightPx: Float = 0f,
     val isCircularCarousel: Boolean = false,
+    val mruAnchorItemIndex: Int = -1,
 ) {
     init {
         require(capsuleLeftPx.isFinite()) { "capsuleLeftPx must be finite" }
@@ -224,6 +225,9 @@ data class SlidebarViewportSnapshot(
         }
         require(cycleHeightPx.isFinite() && cycleHeightPx >= 0f) {
             "cycleHeightPx ($cycleHeightPx) must be finite and >= 0f"
+        }
+        require(mruAnchorItemIndex >= -1) {
+            "mruAnchorItemIndex ($mruAnchorItemIndex) must be >= -1"
         }
     }
 }

@@ -254,6 +254,18 @@ class DeterministicInertialScroller(
 }
 
 /**
+ * Precalculated pure JVM horizontal zone thresholds derived from the Slide card clamp limits
+ * (zero allocations during ACTION_MOVE).
+ */
+data class SlideHorizontalZones(
+    val originLimitInwardPx: Float = 0f,
+    val originDetachPx: Float = 0f,
+    val closeRampStartPx: Float = 0f,
+    val closeDisarmPx: Float = 0f,
+    val oppositeLimitInwardPx: Float = 0f,
+)
+
+/**
  * Shared pure JVM bounds of the horizontally-tracking, vertically-locked Slide card.
  */
 data class SlideCardBounds(
@@ -268,6 +280,35 @@ object SlideCardGeometryMath {
     const val CARD_HEIGHT_DP: Float = 160f
     const val CARD_HORIZONTAL_MARGIN_DP: Float = 12f
     const val CARD_VERTICAL_SAFE_MARGIN_DP: Float = 48f
+    const val ORIGIN_DETACH_HYSTERESIS_DP: Float = 16f
+    const val CLOSE_RAMP_SPAN_DP: Float = 48f
+    const val CLOSE_DISARM_HYSTERESIS_DP: Float = 12f
+
+    fun computeHorizontalZones(
+        screenBounds: ScreenRect,
+        density: Float,
+    ): SlideHorizontalZones {
+        val safeDensity = if (density.isFinite() && density > 0f) density else 1f
+        val w = screenBounds.width.toFloat().coerceAtLeast(1f)
+        val nominalOriginLimit = (CARD_HORIZONTAL_MARGIN_DP + CARD_WIDTH_DP * 0.5f) * safeDensity
+        val originLimitInwardPx = minOf(nominalOriginLimit, w * 0.30f)
+            .coerceAtLeast(minOf(24f * safeDensity, w * 0.20f))
+        val originDetachPx = minOf(originLimitInwardPx + ORIGIN_DETACH_HYSTERESIS_DP * safeDensity, w * 0.45f)
+            .coerceAtLeast(originLimitInwardPx + 1f)
+        val oppositeLimitInwardPx = maxOf(w - originLimitInwardPx, originDetachPx + 24f * safeDensity)
+            .coerceAtMost((w - 12f * safeDensity).coerceAtLeast(originDetachPx + 2f))
+        val closeRampStartPx = maxOf(oppositeLimitInwardPx - CLOSE_RAMP_SPAN_DP * safeDensity, originDetachPx + 1f)
+            .coerceAtMost(oppositeLimitInwardPx - 1f)
+        val closeDisarmPx = maxOf(oppositeLimitInwardPx - CLOSE_DISARM_HYSTERESIS_DP * safeDensity, closeRampStartPx)
+            .coerceAtMost(oppositeLimitInwardPx - 0.5f)
+        return SlideHorizontalZones(
+            originLimitInwardPx = originLimitInwardPx,
+            originDetachPx = originDetachPx,
+            closeRampStartPx = closeRampStartPx,
+            closeDisarmPx = closeDisarmPx,
+            oppositeLimitInwardPx = oppositeLimitInwardPx,
+        )
+    }
 
     fun computeBounds(
         rawX: Float,
@@ -302,8 +343,9 @@ object SlideCardGeometryMath {
 }
 
 /**
- * Shared pure JVM layout geometry math for middle-anchored circular Slidebar capsule,
- * item slots, dual ring dividers, and fixed Home anchor.
+ * Shared pure JVM layout geometry math for 3-section finite Slidebar capsule:
+ * Section A (Fixed Top Pinned Header), Section B (Finite Rotated MRU Viewport),
+ * and Section C (Fixed Bottom Home Footer).
  */
 object SlidebarGeometryMath {
     const val CAPSULE_EDGE_MARGIN_DP: Float = 12f
@@ -346,6 +388,7 @@ object SlidebarGeometryMath {
         bottomUpOrder: Boolean,
         screenBounds: ScreenRect,
         density: Float,
+        mruAnchorItemIndex: Int = -1,
     ): SlidebarLayoutMetrics {
         val safeDensity = if (density.isFinite() && density > 0f) density else 1f
         val safeAnchorY = if (anchorY.isFinite()) anchorY else (screenBounds.top + screenBounds.height * 0.5f)
@@ -366,16 +409,66 @@ object SlidebarGeometryMath {
             capsuleLeftPx = (capsuleRightPx - capsuleWidthPx).coerceAtLeast(screenBounds.left.toFloat())
         }
 
-        val isCircular = items.size >= 2
+        val itemCount = items.size
         val pinnedCount = countPinnedItems(items)
-        val hasDivider = isCircular && pinnedCount > 0 && pinnedCount < items.size
-        val dividerCount = if (hasDivider) 2 else 0
-        val cycleHeightPx = when {
-            items.isEmpty() -> 0f
-            !isCircular -> itemSlotHeightPx
-            else -> items.size * itemSlotHeightPx + dividerCount * dividerHeightPx
+        val mruCount = (itemCount - pinnedCount).coerceAtLeast(0)
+        val pinnedItemIndices = IntArray(pinnedCount)
+        val rawMruItemIndices = IntArray(mruCount)
+        var pCursor = 0
+        var mCursor = 0
+        for (i in 0 until itemCount) {
+            if (items[i].isPinned) {
+                pinnedItemIndices[pCursor++] = i
+            } else {
+                rawMruItemIndices[mCursor++] = i
+            }
         }
-        val appsContentHeightPx = cycleHeightPx
+
+        val resolvedMruAnchorItemIndex: Int
+        val activeLogicalPos: Int
+        if (mruCount > 0) {
+            var matchedLogical = -1
+            for (k in 0 until mruCount) {
+                if (rawMruItemIndices[k] == mruAnchorItemIndex) {
+                    matchedLogical = k
+                    break
+                }
+            }
+            if (matchedLogical >= 0) {
+                activeLogicalPos = matchedLogical
+                resolvedMruAnchorItemIndex = mruAnchorItemIndex
+            } else {
+                activeLogicalPos = 0
+                resolvedMruAnchorItemIndex = rawMruItemIndices[0]
+            }
+        } else {
+            activeLogicalPos = 0
+            resolvedMruAnchorItemIndex = -1
+        }
+
+        val midPos = if (mruCount > 0) (mruCount - 1) / 2 else 0
+        val rotatedMruItemIndices = IntArray(mruCount)
+        for (pos in 0 until mruCount) {
+            val delta = pos - midPos
+            val logicalIdx = if (!bottomUpOrder) {
+                ((activeLogicalPos + delta) % mruCount + mruCount) % mruCount
+            } else {
+                ((activeLogicalPos - delta) % mruCount + mruCount) % mruCount
+            }
+            rotatedMruItemIndices[pos] = rawMruItemIndices[logicalIdx]
+        }
+
+        val itemIndexToPinnedPos = IntArray(itemCount) { -1 }
+        for (p in 0 until pinnedCount) {
+            itemIndexToPinnedPos[pinnedItemIndices[p]] = p
+        }
+        val itemIndexToMruDisplayPos = IntArray(itemCount) { -1 }
+        for (pos in 0 until mruCount) {
+            itemIndexToMruDisplayPos[rotatedMruItemIndices[pos]] = pos
+        }
+
+        val hasDivider = pinnedCount > 0 && mruCount > 0
+        val dividerH = if (hasDivider) dividerHeightPx else 0f
 
         val safeMarginPx = SCREEN_VERTICAL_SAFE_MARGIN_DP * safeDensity
         val minCapsuleHeightPx = homeFooterHeightPx + paddingPx * 2f
@@ -387,43 +480,103 @@ object SlidebarGeometryMath {
             availableScreenH,
             screenBounds.height * MAX_CAPSULE_SCREEN_HEIGHT_FRACTION,
         ).coerceAtLeast(minCapsuleHeightPx)
+        val maxAppsAreaH = (maxAllowedCapsuleH - paddingPx * 2f - homeFooterHeightPx).coerceAtLeast(0f)
 
-        val idealAppsAreaPx = if (items.size <= 1) itemSlotHeightPx else cycleHeightPx
-        val idealCapsuleH = paddingPx * 2f + idealAppsAreaPx + homeFooterHeightPx
-        val capsuleHeightPx = minOf(idealCapsuleH, maxAllowedCapsuleH).coerceAtLeast(minCapsuleHeightPx)
-        val viewportHeightPx = (capsuleHeightPx - paddingPx * 2f - homeFooterHeightPx).coerceAtLeast(0f)
-        val maxScrollPx = if (isCircular) (cycleHeightPx - viewportHeightPx).coerceAtLeast(0f) else 0f
+        val minReservedMruH = if (mruCount > 0) {
+            minOf(mruCount * itemSlotHeightPx, 3f * itemSlotHeightPx, maxAppsAreaH * 0.45f)
+        } else {
+            0f
+        }
+        val maxPinnedHeaderH = if (pinnedCount == 0) {
+            0f
+        } else {
+            (maxAppsAreaH - dividerH - minReservedMruH)
+                .coerceAtLeast(minOf(itemSlotHeightPx, (maxAppsAreaH - dividerH).coerceAtLeast(0f)))
+        }
+        val pinnedHeaderHeightPx = minOf(pinnedCount * itemSlotHeightPx, maxPinnedHeaderH)
+        val pinnedSlotHeightPx = if (pinnedCount > 0) pinnedHeaderHeightPx / pinnedCount.toFloat() else 0f
 
-        val desiredTop = safeAnchorY - (paddingPx + viewportHeightPx * 0.5f)
+        val mruContentHeightPx = mruCount * itemSlotHeightPx
+        val maxMruViewportH = (maxAppsAreaH - pinnedHeaderHeightPx - dividerH).coerceAtLeast(0f)
+        val idealMruViewportH = when {
+            mruCount > 0 -> mruContentHeightPx
+            pinnedCount == 0 -> itemSlotHeightPx
+            else -> 0f
+        }
+        val mruViewportHeightPx = minOf(idealMruViewportH, maxMruViewportH)
+        val maxScrollPx = if (mruCount > 0) (mruContentHeightPx - mruViewportHeightPx).coerceAtLeast(0f) else 0f
+        val initialScrollOffsetPx = if (mruCount > 0) {
+            ((midPos * itemSlotHeightPx + itemSlotHeightPx * 0.5f) - mruViewportHeightPx * 0.5f)
+                .coerceIn(0f, maxScrollPx)
+        } else {
+            0f
+        }
+
+        val capsuleHeightPx = (
+            paddingPx * 2f +
+                pinnedHeaderHeightPx +
+                dividerH +
+                mruViewportHeightPx +
+                homeFooterHeightPx
+            ).coerceIn(minCapsuleHeightPx, maxAllowedCapsuleH)
+        val focusOffsetInCapsule = if (mruCount > 0) {
+            paddingPx + pinnedHeaderHeightPx + dividerH + mruViewportHeightPx * 0.5f
+        } else {
+            paddingPx + pinnedHeaderHeightPx * 0.5f
+        }
+        val desiredTop = safeAnchorY - focusOffsetInCapsule
         val maxCapsuleTop = (safeBottom - capsuleHeightPx).coerceAtLeast(safeTop)
         val capsuleTopPx = desiredTop.coerceIn(safeTop, maxCapsuleTop)
         val capsuleBottomPx = capsuleTopPx + capsuleHeightPx
-        val viewportTopPx = capsuleTopPx + paddingPx
-        val viewportBottomPx = (capsuleBottomPx - homeFooterHeightPx - paddingPx).coerceAtLeast(viewportTopPx)
-        val homeFooterTopPx = (capsuleBottomPx - homeFooterHeightPx).coerceAtLeast(viewportBottomPx)
+
+        val pinnedHeaderTopPx = capsuleTopPx + paddingPx
+        val pinnedHeaderBottomPx = pinnedHeaderTopPx + pinnedHeaderHeightPx
+        val dividerTopPx = pinnedHeaderBottomPx
+        val dividerBottomPx = dividerTopPx + dividerH
+        val mruViewportTopPx = dividerBottomPx
+        val mruViewportBottomPx = mruViewportTopPx + mruViewportHeightPx
+        val homeFooterTopPx = (capsuleBottomPx - homeFooterHeightPx).coerceAtLeast(mruViewportBottomPx)
 
         return SlidebarLayoutMetrics(
             capsuleLeftPx = capsuleLeftPx,
             capsuleTopPx = capsuleTopPx,
             capsuleRightPx = capsuleRightPx,
             capsuleBottomPx = capsuleBottomPx,
-            viewportTopPx = viewportTopPx,
-            viewportBottomPx = viewportBottomPx,
+            pinnedHeaderTopPx = pinnedHeaderTopPx,
+            pinnedHeaderBottomPx = pinnedHeaderBottomPx,
+            pinnedHeaderHeightPx = pinnedHeaderHeightPx,
+            pinnedSlotHeightPx = pinnedSlotHeightPx,
+            dividerTopPx = dividerTopPx,
+            dividerBottomPx = dividerBottomPx,
+            mruViewportTopPx = mruViewportTopPx,
+            mruViewportBottomPx = mruViewportBottomPx,
+            mruViewportHeightPx = mruViewportHeightPx,
+            mruContentHeightPx = mruContentHeightPx,
+            viewportTopPx = mruViewportTopPx,
+            viewportBottomPx = mruViewportBottomPx,
             homeFooterTopPx = homeFooterTopPx,
             homeFooterHeightPx = homeFooterHeightPx,
             paddingPx = paddingPx,
             itemSlotHeightPx = itemSlotHeightPx,
             dividerHeightPx = dividerHeightPx,
             pinnedCount = pinnedCount,
+            mruCount = mruCount,
             hasDivider = hasDivider,
-            itemCount = items.size,
+            itemCount = itemCount,
             bottomUpOrder = bottomUpOrder,
-            appsContentHeightPx = appsContentHeightPx,
-            viewportHeightPx = viewportHeightPx,
+            appsContentHeightPx = mruContentHeightPx,
+            viewportHeightPx = mruViewportHeightPx,
             maxScrollPx = maxScrollPx,
             density = safeDensity,
-            isCircular = isCircular,
-            cycleHeightPx = cycleHeightPx,
+            isCircular = false,
+            cycleHeightPx = 0f,
+            mruAnchorItemIndex = resolvedMruAnchorItemIndex,
+            midMruDisplayPos = midPos,
+            initialScrollOffsetPx = initialScrollOffsetPx,
+            pinnedItemIndices = pinnedItemIndices,
+            rotatedMruItemIndices = rotatedMruItemIndices,
+            itemIndexToPinnedPos = itemIndexToPinnedPos,
+            itemIndexToMruDisplayPos = itemIndexToMruDisplayPos,
         )
     }
 }
@@ -433,6 +586,16 @@ data class SlidebarLayoutMetrics(
     val capsuleTopPx: Float = 0f,
     val capsuleRightPx: Float = 0f,
     val capsuleBottomPx: Float = 0f,
+    val pinnedHeaderTopPx: Float = 0f,
+    val pinnedHeaderBottomPx: Float = 0f,
+    val pinnedHeaderHeightPx: Float = 0f,
+    val pinnedSlotHeightPx: Float = 0f,
+    val dividerTopPx: Float = 0f,
+    val dividerBottomPx: Float = 0f,
+    val mruViewportTopPx: Float = 0f,
+    val mruViewportBottomPx: Float = 0f,
+    val mruViewportHeightPx: Float = 0f,
+    val mruContentHeightPx: Float = 0f,
     val viewportTopPx: Float = 0f,
     val viewportBottomPx: Float = 0f,
     val homeFooterTopPx: Float = 0f,
@@ -441,6 +604,7 @@ data class SlidebarLayoutMetrics(
     val itemSlotHeightPx: Float = 0f,
     val dividerHeightPx: Float = 0f,
     val pinnedCount: Int = 0,
+    val mruCount: Int = 0,
     val hasDivider: Boolean = false,
     val itemCount: Int = 0,
     val bottomUpOrder: Boolean = false,
@@ -450,109 +614,70 @@ data class SlidebarLayoutMetrics(
     val density: Float = 1f,
     val isCircular: Boolean = false,
     val cycleHeightPx: Float = 0f,
+    val mruAnchorItemIndex: Int = -1,
+    val midMruDisplayPos: Int = 0,
+    val initialScrollOffsetPx: Float = 0f,
+    val pinnedItemIndices: IntArray = IntArray(0),
+    val rotatedMruItemIndices: IntArray = IntArray(0),
+    val itemIndexToPinnedPos: IntArray = IntArray(0),
+    val itemIndexToMruDisplayPos: IntArray = IntArray(0),
 ) {
-    fun slotTopInCyclePx(index: Int): Float {
-        if (index !in 0 until itemCount) return 0f
-        if (!isCircular) return 0f
-        return if (!bottomUpOrder) {
-            val dividerOffset = if (hasDivider && index >= pinnedCount) dividerHeightPx else 0f
-            index * itemSlotHeightPx + dividerOffset
-        } else {
-            val dividerOffset = when {
-                hasDivider && index >= pinnedCount -> 2f * dividerHeightPx
-                hasDivider -> dividerHeightPx
-                else -> 0f
-            }
-            cycleHeightPx - (index + 1) * itemSlotHeightPx - dividerOffset
-        }
+    fun dividerTopInContentPx(): Float = if (hasDivider) dividerTopPx else 0f
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is SlidebarLayoutMetrics) return false
+        return capsuleLeftPx == other.capsuleLeftPx &&
+            capsuleTopPx == other.capsuleTopPx &&
+            capsuleRightPx == other.capsuleRightPx &&
+            capsuleBottomPx == other.capsuleBottomPx &&
+            pinnedHeaderTopPx == other.pinnedHeaderTopPx &&
+            pinnedHeaderBottomPx == other.pinnedHeaderBottomPx &&
+            pinnedHeaderHeightPx == other.pinnedHeaderHeightPx &&
+            pinnedSlotHeightPx == other.pinnedSlotHeightPx &&
+            dividerTopPx == other.dividerTopPx &&
+            dividerBottomPx == other.dividerBottomPx &&
+            mruViewportTopPx == other.mruViewportTopPx &&
+            mruViewportBottomPx == other.mruViewportBottomPx &&
+            mruViewportHeightPx == other.mruViewportHeightPx &&
+            mruContentHeightPx == other.mruContentHeightPx &&
+            homeFooterTopPx == other.homeFooterTopPx &&
+            homeFooterHeightPx == other.homeFooterHeightPx &&
+            paddingPx == other.paddingPx &&
+            itemSlotHeightPx == other.itemSlotHeightPx &&
+            dividerHeightPx == other.dividerHeightPx &&
+            pinnedCount == other.pinnedCount &&
+            mruCount == other.mruCount &&
+            hasDivider == other.hasDivider &&
+            itemCount == other.itemCount &&
+            bottomUpOrder == other.bottomUpOrder &&
+            maxScrollPx == other.maxScrollPx &&
+            density == other.density &&
+            isCircular == other.isCircular &&
+            cycleHeightPx == other.cycleHeightPx &&
+            mruAnchorItemIndex == other.mruAnchorItemIndex &&
+            midMruDisplayPos == other.midMruDisplayPos &&
+            initialScrollOffsetPx == other.initialScrollOffsetPx &&
+            pinnedItemIndices.contentEquals(other.pinnedItemIndices) &&
+            rotatedMruItemIndices.contentEquals(other.rotatedMruItemIndices) &&
+            itemIndexToPinnedPos.contentEquals(other.itemIndexToPinnedPos) &&
+            itemIndexToMruDisplayPos.contentEquals(other.itemIndexToMruDisplayPos)
     }
 
-    fun slotTopInContentPx(index: Int): Float = slotTopInCyclePx(index)
-
-    fun divider0TopInCyclePx(): Float {
-        if (!hasDivider) return 0f
-        return if (!bottomUpOrder) {
-            pinnedCount * itemSlotHeightPx
-        } else {
-            (itemCount - pinnedCount) * itemSlotHeightPx
-        }
+    override fun hashCode(): Int {
+        var result = capsuleLeftPx.hashCode()
+        result = 31 * result + capsuleTopPx.hashCode()
+        result = 31 * result + capsuleRightPx.hashCode()
+        result = 31 * result + capsuleBottomPx.hashCode()
+        result = 31 * result + pinnedCount
+        result = 31 * result + mruCount
+        result = 31 * result + hasDivider.hashCode()
+        result = 31 * result + bottomUpOrder.hashCode()
+        result = 31 * result + mruAnchorItemIndex
+        result = 31 * result + pinnedItemIndices.contentHashCode()
+        result = 31 * result + rotatedMruItemIndices.contentHashCode()
+        return result
     }
-
-    fun divider1TopInCyclePx(): Float {
-        if (!hasDivider) return 0f
-        return itemCount * itemSlotHeightPx + dividerHeightPx
-    }
-
-    fun dividerTopInContentPx(): Float = divider0TopInCyclePx()
-
-    fun indexAtCycleY(cycleY: Float): Int {
-        if (itemCount <= 0) return -1
-        if (!isCircular || cycleHeightPx <= 0f) return 0
-        val y = SlidebarGeometryMath.positiveMod(cycleY, cycleHeightPx)
-        return if (!bottomUpOrder) {
-            if (!hasDivider) {
-                (y / itemSlotHeightPx).toInt().coerceIn(0, itemCount - 1)
-            } else {
-                val div0Start = pinnedCount * itemSlotHeightPx
-                val div0End = div0Start + dividerHeightPx
-                val div1Start = itemCount * itemSlotHeightPx + dividerHeightPx
-                when {
-                    y < div0Start ->
-                        (y / itemSlotHeightPx).toInt().coerceIn(0, (pinnedCount - 1).coerceAtLeast(0))
-                    y < div0End ->
-                        if (y < div0Start + dividerHeightPx * 0.5f) {
-                            (pinnedCount - 1).coerceAtLeast(0)
-                        } else {
-                            pinnedCount.coerceAtMost(itemCount - 1)
-                        }
-                    y < div1Start ->
-                        (pinnedCount + ((y - div0End) / itemSlotHeightPx).toInt())
-                            .coerceIn(pinnedCount, itemCount - 1)
-                    else ->
-                        if (y < div1Start + dividerHeightPx * 0.5f) {
-                            itemCount - 1
-                        } else {
-                            0
-                        }
-                }
-            }
-        } else {
-            if (!hasDivider) {
-                val slotFromTop = (y / itemSlotHeightPx).toInt().coerceIn(0, itemCount - 1)
-                (itemCount - 1 - slotFromTop).coerceIn(0, itemCount - 1)
-            } else {
-                val mruCount = itemCount - pinnedCount
-                val div0Start = mruCount * itemSlotHeightPx
-                val div0End = div0Start + dividerHeightPx
-                val div1Start = itemCount * itemSlotHeightPx + dividerHeightPx
-                when {
-                    y < div0Start -> {
-                        val offset = (y / itemSlotHeightPx).toInt().coerceIn(0, (mruCount - 1).coerceAtLeast(0))
-                        (itemCount - 1 - offset).coerceIn(pinnedCount, itemCount - 1)
-                    }
-                    y < div0End ->
-                        if (y < div0Start + dividerHeightPx * 0.5f) {
-                            pinnedCount.coerceAtMost(itemCount - 1)
-                        } else {
-                            (pinnedCount - 1).coerceAtLeast(0)
-                        }
-                    y < div1Start -> {
-                        val offset = ((y - div0End) / itemSlotHeightPx).toInt()
-                            .coerceIn(0, (pinnedCount - 1).coerceAtLeast(0))
-                        (pinnedCount - 1 - offset).coerceIn(0, (pinnedCount - 1).coerceAtLeast(0))
-                    }
-                    else ->
-                        if (y < div1Start + dividerHeightPx * 0.5f) {
-                            0
-                        } else {
-                            itemCount - 1
-                        }
-                }
-            }
-        }
-    }
-
-    fun indexAtContentY(contentY: Float): Int = indexAtCycleY(contentY)
 }
 
 sealed interface LatchedSlidebarTouchOutcome {
@@ -569,8 +694,8 @@ data class ContinuousSlidebarHit(
 )
 
 /**
- * Pure JVM Slidebar viewport, inertial fling, stretch overscroll, fading edge,
- * and continuous 48 dp extreme-zone auto-scroll engine.
+ * Pure JVM 3-section finite Slidebar viewport, inertial OverScroller fling, stretch overscroll,
+ * fading edge, and bounded 48 dp extreme-zone auto-scroll engine.
  */
 internal class SlidebarScrollEngine(
     private val scrollerPort: ScrollerPhysicsPort,
@@ -596,6 +721,7 @@ internal class SlidebarScrollEngine(
     var autoScrollVelocityPxPerSec: Float = 0f
         private set
 
+    private var overscrollPx: Float = 0f
     private var latchedDownX: Float = 0f
     private var latchedDownY: Float = 0f
     private var latchedLastMoveY: Float = 0f
@@ -604,7 +730,6 @@ internal class SlidebarScrollEngine(
     private var latchedDragDistancePx: Float = 0f
     private var latchedIsDragging: Boolean = false
     private var latchedTouchActive: Boolean = false
-    private var lastFlingScrollerY: Int = 0
 
     val maxScrollPx: Float
         get() = metrics.maxScrollPx
@@ -616,6 +741,7 @@ internal class SlidebarScrollEngine(
         scrollerPort.forceFinished(true)
         metrics = SlidebarLayoutMetrics()
         scrollOffsetPx = 0f
+        overscrollPx = 0f
         topOverscrollPull = 0f
         bottomOverscrollPull = 0f
         isHomeAnchorSelected = false
@@ -625,7 +751,6 @@ internal class SlidebarScrollEngine(
         latchedTouchActive = false
         latchedDragDistancePx = 0f
         latchedVelocityY = 0f
-        lastFlingScrollerY = 0
     }
 
     fun recomputeLayout(
@@ -636,7 +761,7 @@ internal class SlidebarScrollEngine(
         screenBounds: ScreenRect,
         density: Float,
         resetScroll: Boolean,
-        initialSelectedIndex: Int = 0,
+        mruAnchorItemIndex: Int = -1,
     ) {
         val next = SlidebarGeometryMath.computeMetrics(
             edge = edge,
@@ -645,29 +770,22 @@ internal class SlidebarScrollEngine(
             bottomUpOrder = bottomUpOrder,
             screenBounds = screenBounds,
             density = density,
+            mruAnchorItemIndex = mruAnchorItemIndex,
         )
         metrics = next
         if (resetScroll) {
             scrollerPort.forceFinished(true)
-            lastFlingScrollerY = 0
-            scrollOffsetPx = if (next.isCircular && next.cycleHeightPx > 0f) {
-                val targetIdx = if (initialSelectedIndex in 0 until next.itemCount) initialSelectedIndex else 0
-                val targetCenterInCycle = next.slotTopInCyclePx(targetIdx) + next.itemSlotHeightPx * 0.5f
-                SlidebarGeometryMath.positiveMod(targetCenterInCycle - next.viewportHeightPx * 0.5f, next.cycleHeightPx)
-            } else {
-                0f
-            }
+            scrollOffsetPx = next.initialScrollOffsetPx.coerceIn(0f, next.maxScrollPx)
+            overscrollPx = 0f
             topOverscrollPull = 0f
             bottomOverscrollPull = 0f
             isHomeAnchorSelected = false
             autoScrollVelocityPxPerSec = 0f
         } else {
-            if (next.isCircular && next.cycleHeightPx > 0f) {
-                scrollOffsetPx = SlidebarGeometryMath.positiveMod(scrollOffsetPx, next.cycleHeightPx)
-            } else {
-                scrollOffsetPx = 0f
+            scrollOffsetPx = scrollOffsetPx.coerceIn(0f, next.maxScrollPx)
+            overscrollPx = 0f
+            if (next.maxScrollPx <= 0f) {
                 scrollerPort.forceFinished(true)
-                lastFlingScrollerY = 0
                 topOverscrollPull = 0f
                 bottomOverscrollPull = 0f
                 autoScrollVelocityPxPerSec = 0f
@@ -704,40 +822,67 @@ internal class SlidebarScrollEngine(
         if (m.itemCount <= 0) {
             return ContinuousSlidebarHit(selectedIndex = -1, isHomeAnchorSelected = false)
         }
-        if (!m.isCircular || m.cycleHeightPx <= 0f) {
-            return ContinuousSlidebarHit(selectedIndex = 0, isHomeAnchorSelected = false)
+        if (m.pinnedCount > 0 && (m.mruCount == 0 || rawY < m.pinnedHeaderBottomPx + m.dividerHeightPx * 0.5f)) {
+            val safeSlotH = m.pinnedSlotHeightPx.coerceAtLeast(1f)
+            val pinnedPos = ((rawY - m.pinnedHeaderTopPx) / safeSlotH).toInt().coerceIn(0, m.pinnedCount - 1)
+            return ContinuousSlidebarHit(
+                selectedIndex = m.pinnedItemIndices[pinnedPos],
+                isHomeAnchorSelected = false,
+            )
         }
-        val clampedViewportY = rawY.coerceIn(m.viewportTopPx, m.viewportBottomPx)
-        val cycleY = SlidebarGeometryMath.positiveMod(clampedViewportY - m.viewportTopPx + scrollOffsetPx, m.cycleHeightPx)
-        val idx = m.indexAtCycleY(cycleY)
-        return ContinuousSlidebarHit(selectedIndex = idx, isHomeAnchorSelected = false)
+        if (m.mruCount > 0) {
+            val clampedRelY = (rawY - m.mruViewportTopPx).coerceIn(
+                0f,
+                (m.mruViewportHeightPx - 0.01f).coerceAtLeast(0f),
+            )
+            val contentY = clampedRelY + scrollOffsetPx
+            val displayPos = (contentY / m.itemSlotHeightPx.coerceAtLeast(1f)).toInt().coerceIn(0, m.mruCount - 1)
+            return ContinuousSlidebarHit(
+                selectedIndex = m.rotatedMruItemIndices[displayPos],
+                isHomeAnchorSelected = false,
+            )
+        }
+        return ContinuousSlidebarHit(selectedIndex = -1, isHomeAnchorSelected = false)
     }
 
     fun updateAutoScrollVelocity(rawY: Float) {
         val m = metrics
-        if (isLatchedInteractive || !m.isCircular || m.cycleHeightPx <= 0f || !rawY.isFinite()) {
+        if (isLatchedInteractive ||
+            m.maxScrollPx <= 0f ||
+            m.mruViewportHeightPx <= 0f ||
+            !rawY.isFinite() ||
+            rawY < m.mruViewportTopPx ||
+            rawY >= m.mruViewportBottomPx
+        ) {
             autoScrollVelocityPxPerSec = 0f
             return
         }
-        if (rawY >= m.homeFooterTopPx) {
+        val zonePx = minOf(SlidebarGeometryMath.AUTO_SCROLL_EDGE_ZONE_DP * m.density, m.mruViewportHeightPx * 0.35f)
+        if (zonePx <= 0f) {
             autoScrollVelocityPxPerSec = 0f
             return
         }
-        val zonePx = SlidebarGeometryMath.AUTO_SCROLL_EDGE_ZONE_DP * m.density
         val maxSpeedPx = SlidebarGeometryMath.MAX_AUTO_SCROLL_SPEED_DP_PER_SEC * m.density
-        val topZoneEnd = m.viewportTopPx + zonePx
-        val bottomZoneStart = (m.viewportBottomPx - zonePx)
-            .coerceAtLeast(m.viewportTopPx + minOf(zonePx, m.viewportHeightPx * 0.5f))
+        val topZoneEnd = m.mruViewportTopPx + zonePx
+        val bottomZoneStart = m.mruViewportBottomPx - zonePx
 
         autoScrollVelocityPxPerSec = when {
             rawY < topZoneEnd -> {
-                val proximity = ((topZoneEnd - rawY) / zonePx).coerceIn(0f, 1f)
-                -proximity * maxSpeedPx
+                if (scrollOffsetPx <= 0f) {
+                    0f
+                } else {
+                    val proximity = ((topZoneEnd - rawY) / zonePx).coerceIn(0f, 1f)
+                    -proximity * maxSpeedPx
+                }
             }
 
             rawY > bottomZoneStart -> {
-                val proximity = ((rawY - bottomZoneStart) / zonePx).coerceIn(0f, 1f)
-                proximity * maxSpeedPx
+                if (scrollOffsetPx >= m.maxScrollPx) {
+                    0f
+                } else {
+                    val proximity = ((rawY - bottomZoneStart) / zonePx).coerceIn(0f, 1f)
+                    proximity * maxSpeedPx
+                }
             }
 
             else -> 0f
@@ -746,25 +891,24 @@ internal class SlidebarScrollEngine(
 
     fun stepFrame(dtNanos: Long): Boolean {
         val m = metrics
-        if (!isLatchedInteractive && autoScrollVelocityPxPerSec != 0f && m.isCircular && m.cycleHeightPx > 0f && dtNanos > 0L) {
+        if (!isLatchedInteractive && autoScrollVelocityPxPerSec != 0f && m.maxScrollPx > 0f && dtNanos > 0L) {
             val dtSec = (dtNanos.coerceAtMost(64_000_000L).toDouble() / 1_000_000_000.0).toFloat()
             val prevOffset = scrollOffsetPx
-            scrollOffsetPx = SlidebarGeometryMath.positiveMod(
-                scrollOffsetPx + autoScrollVelocityPxPerSec * dtSec,
-                m.cycleHeightPx,
-            )
-            return scrollOffsetPx != prevOffset || autoScrollVelocityPxPerSec != 0f
+            scrollOffsetPx = (scrollOffsetPx + autoScrollVelocityPxPerSec * dtSec).coerceIn(0f, m.maxScrollPx)
+            if ((autoScrollVelocityPxPerSec < 0f && scrollOffsetPx <= 0f) ||
+                (autoScrollVelocityPxPerSec > 0f && scrollOffsetPx >= m.maxScrollPx)
+            ) {
+                autoScrollVelocityPxPerSec = 0f
+            }
+            return scrollOffsetPx != prevOffset
         }
 
         if (isLatchedInteractive && !scrollerPort.isFinished) {
             val stillScrolling = scrollerPort.computeScrollOffset()
-            if (m.isCircular && m.cycleHeightPx > 0f) {
-                val curY = scrollerPort.currentY
-                val delta = (curY - lastFlingScrollerY).toFloat()
-                lastFlingScrollerY = curY
-                scrollOffsetPx = SlidebarGeometryMath.positiveMod(scrollOffsetPx + delta, m.cycleHeightPx)
+            scrollOffsetPx = if (m.maxScrollPx > 0f) {
+                scrollerPort.currentY.toFloat().coerceIn(0f, m.maxScrollPx)
             } else {
-                scrollOffsetPx = 0f
+                0f
             }
             return stillScrolling
         }
@@ -784,6 +928,7 @@ internal class SlidebarScrollEngine(
         val m = metrics
         val touchSlopPx = SlidebarGeometryMath.LATCHED_TOUCH_SLOP_DP * m.density
         val minFlingVelPx = SlidebarGeometryMath.MIN_FLING_VELOCITY_DP_PER_SEC * m.density
+        val overscrollMaxPx = (SlidebarGeometryMath.OVERSCROLL_MAX_DISTANCE_DP * m.density).coerceAtLeast(1f)
 
         return when (action) {
             OverlayTouchListener.ACTION_DOWN -> {
@@ -794,7 +939,6 @@ internal class SlidebarScrollEngine(
                     return LatchedSlidebarTouchOutcome.DismissOutside
                 }
                 scrollerPort.forceFinished(true)
-                lastFlingScrollerY = 0
                 latchedTouchActive = true
                 latchedDownX = rawX
                 latchedDownY = rawY
@@ -803,6 +947,7 @@ internal class SlidebarScrollEngine(
                 latchedVelocityY = 0f
                 latchedDragDistancePx = 0f
                 latchedIsDragging = false
+                overscrollPx = 0f
                 topOverscrollPull = 0f
                 bottomOverscrollPull = 0f
                 isHomeAnchorSelected = rawY >= m.homeFooterTopPx
@@ -828,12 +973,34 @@ internal class SlidebarScrollEngine(
                 latchedLastMoveTimeMs = eventTimeMs
                 latchedDragDistancePx += abs(dy)
 
-                if (m.isCircular && m.cycleHeightPx > 0f && latchedDragDistancePx >= touchSlopPx) {
+                if (m.maxScrollPx > 0f && latchedDragDistancePx >= touchSlopPx) {
                     latchedIsDragging = true
                     isHomeAnchorSelected = false
-                    scrollOffsetPx = SlidebarGeometryMath.positiveMod(scrollOffsetPx - dy, m.cycleHeightPx)
-                    topOverscrollPull = 0f
-                    bottomOverscrollPull = 0f
+                    val virtualNext = when {
+                        overscrollPx < 0f -> overscrollPx - dy
+                        overscrollPx > 0f -> m.maxScrollPx + overscrollPx - dy
+                        else -> scrollOffsetPx - dy
+                    }
+                    when {
+                        virtualNext < 0f -> {
+                            scrollOffsetPx = 0f
+                            overscrollPx = virtualNext.coerceAtLeast(-overscrollMaxPx)
+                            topOverscrollPull = (-overscrollPx / overscrollMaxPx).coerceIn(0f, 1f)
+                            bottomOverscrollPull = 0f
+                        }
+                        virtualNext > m.maxScrollPx -> {
+                            scrollOffsetPx = m.maxScrollPx
+                            overscrollPx = (virtualNext - m.maxScrollPx).coerceAtMost(overscrollMaxPx)
+                            bottomOverscrollPull = (overscrollPx / overscrollMaxPx).coerceIn(0f, 1f)
+                            topOverscrollPull = 0f
+                        }
+                        else -> {
+                            scrollOffsetPx = virtualNext
+                            overscrollPx = 0f
+                            topOverscrollPull = 0f
+                            bottomOverscrollPull = 0f
+                        }
+                    }
                     LatchedSlidebarTouchOutcome.ScrollOrFlingUpdated
                 } else {
                     isHomeAnchorSelected = rawY >= m.homeFooterTopPx && rawY <= m.capsuleBottomPx
@@ -844,19 +1011,19 @@ internal class SlidebarScrollEngine(
             OverlayTouchListener.ACTION_UP -> {
                 if (!latchedTouchActive) return LatchedSlidebarTouchOutcome.None
                 latchedTouchActive = false
+                overscrollPx = 0f
                 topOverscrollPull = 0f
                 bottomOverscrollPull = 0f
 
                 if (latchedIsDragging) {
                     latchedIsDragging = false
                     val freshVelocityY = if ((eventTimeMs - latchedLastMoveTimeMs) > 100L) 0f else latchedVelocityY
-                    if (m.isCircular && m.cycleHeightPx > 0f && abs(freshVelocityY) >= minFlingVelPx) {
-                        lastFlingScrollerY = 0
+                    if (m.maxScrollPx > 0f && abs(freshVelocityY) >= minFlingVelPx) {
                         scrollerPort.startFling(
-                            startY = 0,
+                            startY = scrollOffsetPx.roundToInt(),
                             velocityY = (-freshVelocityY).roundToInt(),
-                            minY = -1_000_000,
-                            maxY = 1_000_000,
+                            minY = 0,
+                            maxY = m.maxScrollPx.roundToInt(),
                         )
                     }
                     return LatchedSlidebarTouchOutcome.ScrollOrFlingUpdated
@@ -871,17 +1038,9 @@ internal class SlidebarScrollEngine(
                     isHomeAnchorSelected = true
                     return LatchedSlidebarTouchOutcome.CommitHome
                 }
-                if (m.itemCount <= 0) {
-                    return LatchedSlidebarTouchOutcome.None
-                }
-                if (!m.isCircular || m.cycleHeightPx <= 0f) {
-                    return LatchedSlidebarTouchOutcome.CommitItem(0)
-                }
-                val clampedViewportY = rawY.coerceIn(m.viewportTopPx, m.viewportBottomPx)
-                val cycleY = SlidebarGeometryMath.positiveMod(clampedViewportY - m.viewportTopPx + scrollOffsetPx, m.cycleHeightPx)
-                val idx = m.indexAtCycleY(cycleY)
-                if (idx >= 0) {
-                    LatchedSlidebarTouchOutcome.CommitItem(idx)
+                val hit = hitTestContinuous(rawY)
+                if (hit.selectedIndex >= 0) {
+                    LatchedSlidebarTouchOutcome.CommitItem(hit.selectedIndex)
                 } else {
                     LatchedSlidebarTouchOutcome.None
                 }
@@ -890,10 +1049,10 @@ internal class SlidebarScrollEngine(
             OverlayTouchListener.ACTION_CANCEL -> {
                 latchedTouchActive = false
                 latchedIsDragging = false
+                overscrollPx = 0f
                 topOverscrollPull = 0f
                 bottomOverscrollPull = 0f
                 scrollerPort.forceFinished(true)
-                lastFlingScrollerY = 0
                 LatchedSlidebarTouchOutcome.ScrollOrFlingUpdated
             }
 
@@ -907,22 +1066,9 @@ internal class SlidebarScrollEngine(
         slideCardBounds: SlideCardBounds = SlideCardBounds(),
     ): SlidebarViewportSnapshot {
         val m = metrics
-        val topFade: Float
-        val bottomFade: Float
-        when {
-            !m.isCircular -> {
-                topFade = 0f
-                bottomFade = 0f
-            }
-            m.cycleHeightPx > m.viewportHeightPx + 0.5f -> {
-                topFade = 1f
-                bottomFade = 1f
-            }
-            else -> {
-                topFade = 0.55f
-                bottomFade = 0.55f
-            }
-        }
+        val fadeRampPx = (SlidebarGeometryMath.FADE_RAMP_DP * m.density).coerceAtLeast(1f)
+        val topFade = if (m.maxScrollPx > 0f) (scrollOffsetPx / fadeRampPx).coerceIn(0f, 1f) else 0f
+        val bottomFade = if (m.maxScrollPx > 0f) ((m.maxScrollPx - scrollOffsetPx) / fadeRampPx).coerceIn(0f, 1f) else 0f
         return SlidebarViewportSnapshot(
             capsuleLeftPx = m.capsuleLeftPx,
             capsuleTopPx = m.capsuleTopPx,
@@ -942,8 +1088,9 @@ internal class SlidebarScrollEngine(
             slideCardTopPx = slideCardBounds.topPx,
             slideCardRightPx = slideCardBounds.rightPx,
             slideCardBottomPx = slideCardBounds.bottomPx,
-            cycleHeightPx = m.cycleHeightPx,
-            isCircularCarousel = m.isCircular,
+            cycleHeightPx = 0f,
+            isCircularCarousel = false,
+            mruAnchorItemIndex = m.mruAnchorItemIndex,
         )
     }
 }
@@ -1220,6 +1367,7 @@ class SwitcherStateMachine(
     private var activeRole: EdgeRole = EdgeRole.SLIDE
     private var screenBounds: ScreenRect = ScreenRect.EMPTY
     private var density: Float = 1f
+    private var horizontalZones: SlideHorizontalZones = SlideHorizontalZones()
 
     private var originForegroundPackage: String? = null
     private var originIsHome: Boolean = false
@@ -1234,9 +1382,9 @@ class SwitcherStateMachine(
 
     private var shuffleCount: Int = 0
     private var peakInwardDx: Float = 0f
-    private var isInOriginEdgeZone: Boolean = false
-    private var hasClearedOriginZone: Boolean = false
-    private var originBounceArmed: Boolean = false
+    private var hasClearedOriginLimit: Boolean = false
+    private var isPinnedAtOriginLimit: Boolean = false
+    private var wallContactRearmed: Boolean = false
     private var wasInCloseRamp: Boolean = false
     private var closeThresholdArmed: Boolean = false
     private var closeHapticFired: Boolean = false
@@ -1284,6 +1432,7 @@ class SwitcherStateMachine(
         activeRole = role
         this.screenBounds = screenBounds
         this.density = if (density.isFinite() && density > 0f) density else 1f
+        horizontalZones = SlideCardGeometryMath.computeHorizontalZones(screenBounds, this.density)
 
         val snapshotItems = mruSnapshot.itemsForEdge(edge)
         gestureItems = snapshotItems
@@ -1306,9 +1455,9 @@ class SwitcherStateMachine(
 
         shuffleCount = 0
         peakInwardDx = 0f
-        isInOriginEdgeZone = false
-        hasClearedOriginZone = false
-        originBounceArmed = false
+        hasClearedOriginLimit = false
+        isPinnedAtOriginLimit = false
+        wallContactRearmed = false
         wasInCloseRamp = false
         closeThresholdArmed = false
         closeHapticFired = false
@@ -1393,17 +1542,23 @@ class SwitcherStateMachine(
             SwitcherGesturePhase.SHUFFLE_BUMP,
             SwitcherGesturePhase.EDGE_DWELL,
             -> {
-                val originZonePx = dpToPx(ORIGIN_EDGE_ZONE_DP)
-                val bounceExitPx = dpToPx(ORIGIN_BOUNCE_EXIT_DP)
+                val zones = horizontalZones
+                val isAtOriginLimit = inwardFromEdge <= zones.originLimitInwardPx
 
-                // Origin edge zone: exclusively handles dwell-to-Slidebar, bounce-shuffle arming,
-                // and quick-release cancellation (never triggers mid-screen).
-                if (inwardFromEdge <= originZonePx) {
-                    if (!isInOriginEdgeZone) {
-                        isInOriginEdgeZone = true
-                        if (hasClearedOriginZone) {
-                            originBounceArmed = true
+                if (hasClearedOriginLimit && isAtOriginLimit) {
+                    if (wallContactRearmed) {
+                        wallContactRearmed = false
+                        shuffleCount++
+                        if (gestureItems.isNotEmpty()) {
+                            selectedIndex = (selectedIndex + 1) % gestureItems.size
                         }
+                        phase = SwitcherGesturePhase.SHUFFLE_BUMP
+                        mode = SwitcherMode.SLIDE
+                        hapticPerformer.performHaptic(SwitcherHapticCue.SHUFFLE_LOW_TICK)
+                    }
+
+                    if (!isPinnedAtOriginLimit) {
+                        isPinnedAtOriginLimit = true
                         timerScheduler.cancel(TimerToken.LIVE_SWITCH_DEBOUNCE)
                         armedVerticalAction = SlideVerticalAction.NONE
                         verticalHapticArmedUp = false
@@ -1412,21 +1567,23 @@ class SwitcherStateMachine(
                         closeHapticFired = false
                         closeSpring.snapTo(0f)
                         wasInCloseRamp = false
+                        morphSpring.snapTo(0f)
                         dwellAnchorX = rawX
                         dwellAnchorY = rawY
                         scheduleDwellTimers(eventTimeMs)
                     } else {
                         val dwellSlopPx = dpToPx(DWELL_MOVEMENT_SLOP_DP)
-                        val dxAnchor = rawX - dwellAnchorX
-                        val dyAnchor = rawY - dwellAnchorY
-                        if (dxAnchor * dxAnchor + dyAnchor * dyAnchor > dwellSlopPx * dwellSlopPx) {
-                            dwellAnchorX = rawX
+                        if (abs(rawY - dwellAnchorY) > dwellSlopPx) {
                             dwellAnchorY = rawY
                             if (phase == SwitcherGesturePhase.EDGE_DWELL) {
                                 phase = SwitcherGesturePhase.SLIDE_ACTIVE
                                 mode = SwitcherMode.SLIDE
                                 morphSpring.animateTo(0f)
-                                ensureFrameClockRunning()
+                                if (morphSpring.isActive) {
+                                    ensureFrameClockRunning()
+                                } else {
+                                    stopFrameClock()
+                                }
                             } else if (phase == SwitcherGesturePhase.SHUFFLE_BUMP) {
                                 phase = SwitcherGesturePhase.SLIDE_ACTIVE
                             }
@@ -1437,48 +1594,50 @@ class SwitcherStateMachine(
                     return
                 }
 
-                // Outside origin edge zone: cancel any pending dwell and clear EDGE_DWELL pre-morph.
-                var justLeftOriginZone = false
-                if (isInOriginEdgeZone) {
-                    isInOriginEdgeZone = false
-                    hasClearedOriginZone = true
-                    justLeftOriginZone = true
+                var justLeftOriginPin = false
+                if (isPinnedAtOriginLimit && !isAtOriginLimit) {
+                    isPinnedAtOriginLimit = false
+                    justLeftOriginPin = true
                     timerScheduler.cancel(TimerToken.EDGE_DWELL_START)
                     timerScheduler.cancel(TimerToken.EDGE_DWELL_COMPLETE)
-                    if (phase == SwitcherGesturePhase.EDGE_DWELL || morphSpring.value > 0f) {
+                    if (phase == SwitcherGesturePhase.EDGE_DWELL || morphSpring.value > 0f || morphSpring.isActive) {
                         phase = SwitcherGesturePhase.SLIDE_ACTIVE
                         mode = SwitcherMode.SLIDE
-                        morphSpring.snapTo(0f)
-                        stopFrameClock()
+                        morphSpring.animateTo(0f)
+                        if (morphSpring.isActive) {
+                            ensureFrameClockRunning()
+                        } else {
+                            stopFrameClock()
+                        }
+                    } else if (phase == SwitcherGesturePhase.SHUFFLE_BUMP) {
+                        phase = SwitcherGesturePhase.SLIDE_ACTIVE
                     }
+                } else if (phase == SwitcherGesturePhase.SHUFFLE_BUMP && !isAtOriginLimit) {
+                    phase = SwitcherGesturePhase.SLIDE_ACTIVE
                 }
 
-                // 2C Opposite-edge close ramp: starts at 78% of screen width and commits strictly at <= 28 dp from opposite edge.
-                val screenWidthPx = screenBounds.width.toFloat().coerceAtLeast(1f)
-                val commitInwardPx = (screenWidthPx - dpToPx(OPPOSITE_EDGE_CLOSE_ZONE_DP))
-                    .coerceAtLeast(screenWidthPx * CLOSE_COMMIT_FRACTION)
-                val rampStartPx = minOf(
-                    screenWidthPx * CLOSE_RAMP_START_FRACTION,
-                    (commitInwardPx - dpToPx(24f)).coerceAtLeast(dpToPx(48f)),
-                )
-                val closeSpan = (commitInwardPx - rampStartPx).coerceAtLeast(1f)
-                val closeTarget = ((inwardFromEdge - rampStartPx) / closeSpan).coerceIn(0f, 1f)
+                // 2C Opposite-edge close ramp: 48 dp ramp before card opposite clamp limit
+                val closeSpan = (zones.oppositeLimitInwardPx - zones.closeRampStartPx).coerceAtLeast(1f)
+                val closeTarget = ((inwardFromEdge - zones.closeRampStartPx) / closeSpan).coerceIn(0f, 1f)
 
                 if (closeTarget > 0f) {
+                    if (!hasClearedOriginLimit && inwardFromEdge >= zones.originDetachPx) {
+                        hasClearedOriginLimit = true
+                    }
                     wasInCloseRamp = true
-                    originBounceArmed = false
+                    wallContactRearmed = false
                     armedVerticalAction = SlideVerticalAction.NONE
                     verticalHapticArmedUp = false
                     verticalHapticArmedDown = false
                     timerScheduler.cancel(TimerToken.LIVE_SWITCH_DEBOUNCE)
                     closeSpring.snapTo(closeTarget)
-                    if (closeTarget >= 1.0f) {
+                    if (inwardFromEdge >= zones.oppositeLimitInwardPx) {
                         closeThresholdArmed = true
                         if (!closeHapticFired) {
                             closeHapticFired = true
                             hapticPerformer.performHaptic(SwitcherHapticCue.CLOSE_THRESHOLD_THUD)
                         }
-                    } else if (closeTarget < CLOSE_DISARM_HYSTERESIS) {
+                    } else if (inwardFromEdge < zones.closeDisarmPx) {
                         closeThresholdArmed = false
                         closeHapticFired = false
                     }
@@ -1492,25 +1651,11 @@ class SwitcherStateMachine(
                 val retreatedFromCloseRamp = wasInCloseRamp
                 if (wasInCloseRamp) {
                     wasInCloseRamp = false
-                    originBounceArmed = false
                 }
 
-                // Origin-edge Alt-Tab shuffle bounce: triggers strictly upon leaving origin zone >= 40 dp after re-entry.
-                var didShuffleThisEvent = false
-                if (originBounceArmed && inwardFromEdge >= bounceExitPx) {
-                    originBounceArmed = false
-                    didShuffleThisEvent = true
-                    shuffleCount++
-                    if (gestureItems.isNotEmpty()) {
-                        selectedIndex = (selectedIndex + 1) % gestureItems.size
-                    }
-                    phase = SwitcherGesturePhase.SHUFFLE_BUMP
-                    mode = SwitcherMode.SLIDE
-                    morphSpring.snapTo(0f)
-                    hapticPerformer.performHaptic(SwitcherHapticCue.SHUFFLE_LOW_TICK)
-                    scheduleLiveSwitchIfEligible(eventTimeMs)
-                } else if (phase == SwitcherGesturePhase.SHUFFLE_BUMP) {
-                    phase = SwitcherGesturePhase.SLIDE_ACTIVE
+                if (inwardFromEdge >= zones.originDetachPx) {
+                    hasClearedOriginLimit = true
+                    wallContactRearmed = true
                 }
 
                 // Spatial vertical actions strictly above/below the vertically-locked Slide square.
@@ -1535,11 +1680,10 @@ class SwitcherStateMachine(
                             verticalHapticArmedDown = true
                             hapticPerformer.performHaptic(SwitcherHapticCue.DIRECTIONAL_ARM_TICK)
                         }
-                    } else if (!didShuffleThisEvent) {
+                    } else {
                         scheduleLiveSwitchIfEligible(eventTimeMs)
                     }
-                } else if ((justLeftOriginZone || retreatedFromCloseRamp) &&
-                    !didShuffleThisEvent &&
+                } else if ((justLeftOriginPin || retreatedFromCloseRamp) &&
                     candidateAction == SlideVerticalAction.NONE
                 ) {
                     scheduleLiveSwitchIfEligible(eventTimeMs)
@@ -1564,6 +1708,8 @@ class SwitcherStateMachine(
                 slidebarScrollEngine.updateAutoScrollVelocity(rawY)
                 if (slidebarScrollEngine.autoScrollVelocityPxPerSec != 0f) {
                     ensureFrameClockRunning()
+                } else if (!morphSpring.isActive && !closeSpring.isActive && !slidebarScrollEngine.hasActiveAnimation) {
+                    stopFrameClock()
                 }
                 publishRenderAndTelemetry(counter = null)
             }
@@ -1625,8 +1771,9 @@ class SwitcherStateMachine(
             SwitcherGesturePhase.SHUFFLE_BUMP,
             SwitcherGesturePhase.EDGE_DWELL,
             -> {
-                val originZonePx = dpToPx(ORIGIN_EDGE_ZONE_DP)
-                if (computeInwardFromEdge(safeRawX) <= originZonePx) {
+                if (isPinnedAtOriginLimit ||
+                    (hasClearedOriginLimit && computeInwardFromEdge(safeRawX) <= horizontalZones.originLimitInwardPx)
+                ) {
                     cancelActiveGesture(
                         counter = if (hasExecutedLiveSwitch) TelemetryCounterKind.LIVE_ROLLBACK else null,
                     )
@@ -1822,10 +1969,10 @@ class SwitcherStateMachine(
             }
 
             TimerToken.EDGE_DWELL_START -> {
-                val originZonePx = dpToPx(ORIGIN_EDGE_ZONE_DP)
                 if ((phase == SwitcherGesturePhase.SLIDE_ACTIVE || phase == SwitcherGesturePhase.SHUFFLE_BUMP) &&
-                    isInOriginEdgeZone &&
-                    computeInwardFromEdge(lastRawX) <= originZonePx &&
+                    hasClearedOriginLimit &&
+                    isPinnedAtOriginLimit &&
+                    computeInwardFromEdge(lastRawX) <= horizontalZones.originLimitInwardPx &&
                     closeSpring.value == 0f &&
                     armedVerticalAction == SlideVerticalAction.NONE
                 ) {
@@ -1839,26 +1986,27 @@ class SwitcherStateMachine(
                         screenBounds = screenBounds,
                         density = density,
                         resetScroll = true,
-                        initialSelectedIndex = selectedIndex,
+                        mruAnchorItemIndex = resolveMruAnchorItemIndex(gestureItems, selectedIndex),
                     )
                     morphSpring.snapTo(maxOf(morphSpring.value, 0.08f))
-                    morphSpring.animateTo(1f)
+                    morphSpring.animateTo(DWELL_PRE_MORPH_TARGET)
                     ensureFrameClockRunning()
                     publishRenderAndTelemetry(counter = null)
                 }
             }
 
             TimerToken.EDGE_DWELL_COMPLETE -> {
-                val originZonePx = dpToPx(ORIGIN_EDGE_ZONE_DP)
                 if ((phase == SwitcherGesturePhase.SLIDE_ACTIVE ||
                         phase == SwitcherGesturePhase.SHUFFLE_BUMP ||
                         phase == SwitcherGesturePhase.EDGE_DWELL) &&
-                    isInOriginEdgeZone &&
-                    computeInwardFromEdge(lastRawX) <= originZonePx &&
+                    hasClearedOriginLimit &&
+                    isPinnedAtOriginLimit &&
+                    computeInwardFromEdge(lastRawX) <= horizontalZones.originLimitInwardPx &&
                     closeSpring.value == 0f &&
                     armedVerticalAction == SlideVerticalAction.NONE
                 ) {
-                    originBounceArmed = false
+                    isPinnedAtOriginLimit = false
+                    wallContactRearmed = false
                     enterSlidebarOpen(rawY = lastRawY, eventTimeMs = uptimeMs, latched = false)
                 }
             }
@@ -1896,6 +2044,7 @@ class SwitcherStateMachine(
             return
         }
         val prevPkg = gestureItems.getOrNull(selectedIndex)?.packageName
+        val prevAnchorPkg = gestureItems.getOrNull(slidebarScrollEngine.metrics.mruAnchorItemIndex)?.packageName
         val updatedItems = snapshot.itemsForEdge(activeEdge)
         gestureItems = updatedItems
         selectedIndex = when {
@@ -1907,6 +2056,14 @@ class SwitcherStateMachine(
             selectedIndex < 0 -> -1
             else -> selectedIndex.coerceIn(0, updatedItems.lastIndex)
         }
+        val remappedMruAnchor = when {
+            updatedItems.isEmpty() -> -1
+            prevAnchorPkg != null -> {
+                val keptMru = updatedItems.indexOfFirst { !it.isPinned && it.packageName == prevAnchorPkg }
+                if (keptMru >= 0) keptMru else updatedItems.indexOfFirst { !it.isPinned }
+            }
+            else -> updatedItems.indexOfFirst { !it.isPinned }
+        }
         slidebarScrollEngine.recomputeLayout(
             edge = activeEdge,
             items = updatedItems,
@@ -1915,7 +2072,7 @@ class SwitcherStateMachine(
             screenBounds = screenBounds,
             density = density,
             resetScroll = false,
-            initialSelectedIndex = selectedIndex,
+            mruAnchorItemIndex = remappedMruAnchor,
         )
         publishRenderAndTelemetry(counter = null)
     }
@@ -1947,7 +2104,7 @@ class SwitcherStateMachine(
                 screenBounds = screenBounds,
                 density = density,
                 resetScroll = prevBottomUp != config.bottomUpOrder,
-                initialSelectedIndex = selectedIndex,
+                mruAnchorItemIndex = slidebarScrollEngine.metrics.mruAnchorItemIndex,
             )
             publishRenderAndTelemetry(counter = null)
         }
@@ -2010,21 +2167,17 @@ class SwitcherStateMachine(
         hapticPerformer.performHaptic(SwitcherHapticCue.SLIDE_ACTIVATE_TICK)
 
         val inwardFromEdge = computeInwardFromEdge(rawX)
-        val originZonePx = dpToPx(ORIGIN_EDGE_ZONE_DP)
-        if (inwardFromEdge > originZonePx) {
-            isInOriginEdgeZone = false
-            hasClearedOriginZone = true
-            originBounceArmed = false
-            timerScheduler.cancel(TimerToken.EDGE_DWELL_START)
-            timerScheduler.cancel(TimerToken.EDGE_DWELL_COMPLETE)
-            scheduleLiveSwitchIfEligible(eventTimeMs)
+        isPinnedAtOriginLimit = false
+        if (inwardFromEdge >= horizontalZones.originDetachPx) {
+            hasClearedOriginLimit = true
+            wallContactRearmed = true
         } else {
-            isInOriginEdgeZone = true
-            hasClearedOriginZone = false
-            originBounceArmed = false
-            timerScheduler.cancel(TimerToken.LIVE_SWITCH_DEBOUNCE)
-            scheduleDwellTimers(eventTimeMs)
+            hasClearedOriginLimit = false
+            wallContactRearmed = false
         }
+        timerScheduler.cancel(TimerToken.EDGE_DWELL_START)
+        timerScheduler.cancel(TimerToken.EDGE_DWELL_COMPLETE)
+        scheduleLiveSwitchIfEligible(eventTimeMs)
         publishRenderAndTelemetry(counter = null)
     }
 
@@ -2039,6 +2192,7 @@ class SwitcherStateMachine(
         phase = SwitcherGesturePhase.SLIDEBAR_OPEN
         mode = SwitcherMode.SLIDEBAR
         morphSpring.snapTo(1f)
+        closeSpring.snapTo(0f)
         slidebarAnchorRawY = rawY
         hasScrubbedInSlidebar = false
         slidebarScrollEngine.recomputeLayout(
@@ -2049,9 +2203,10 @@ class SwitcherStateMachine(
             screenBounds = screenBounds,
             density = density,
             resetScroll = true,
-            initialSelectedIndex = selectedIndex,
+            mruAnchorItemIndex = resolveMruAnchorItemIndex(gestureItems, selectedIndex),
         )
         slidebarScrollEngine.setLatchedInteractive(latched)
+        stopFrameClock()
         hapticPerformer.performHaptic(SwitcherHapticCue.DWELL_SLIDEBAR_CLICK)
         if (!latched) {
             scheduleLiveSwitchIfEligible(eventTimeMs)
@@ -2086,9 +2241,9 @@ class SwitcherStateMachine(
         originIsHome = false
         shuffleCount = 0
         peakInwardDx = 0f
-        isInOriginEdgeZone = false
-        hasClearedOriginZone = false
-        originBounceArmed = false
+        hasClearedOriginLimit = false
+        isPinnedAtOriginLimit = false
+        wallContactRearmed = false
         wasInCloseRamp = false
         closeThresholdArmed = false
         closeHapticFired = false
@@ -2193,21 +2348,26 @@ class SwitcherStateMachine(
         const val QUICK_FLIP_MIN_INWARD_DP: Float = 18f
         const val QUICK_FLIP_MAX_DURATION_MS: Long = 80L
         const val IMMEDIATE_SLIDE_EXPAND_DP: Float = 96f
-        const val ORIGIN_EDGE_ZONE_DP: Float = 24f
-        const val ORIGIN_BOUNCE_EXIT_DP: Float = 40f
         const val DWELL_MOVEMENT_SLOP_DP: Float = 12f
         const val DWELL_START_MS: Long = 140L
         const val DWELL_COMPLETE_MS: Long = 320L
+        const val DWELL_PRE_MORPH_TARGET: Float = 0.38f
         const val LIVE_SWITCH_DEBOUNCE_MS: Long = 110L
-        const val CLOSE_RAMP_START_FRACTION: Float = 0.78f
-        const val CLOSE_COMMIT_FRACTION: Float = 0.92f
-        const val OPPOSITE_EDGE_CLOSE_ZONE_DP: Float = 28f
-        const val CLOSE_DISARM_HYSTERESIS: Float = 0.85f
         const val VERTICAL_HAPTIC_REARM_MARGIN_DP: Float = 6f
         const val SLIDEBAR_SCRUB_SLOP_DP: Float = 16f
         const val SLIDEBAR_NEUTRAL_DETACH_DP: Float = 180f
         private const val MAX_DRIFT_RATIO: Float = 1.35f
         private const val DEFAULT_FRAME_NANOS: Long = 8_333_333L
+
+        fun resolveMruAnchorItemIndex(
+            items: List<SwitcherItemModel>,
+            selectedIdx: Int,
+        ): Int {
+            if (selectedIdx in items.indices && !items[selectedIdx].isPinned) {
+                return selectedIdx
+            }
+            return items.indexOfFirst { !it.isPinned }
+        }
 
         fun resolveInitialSelectedIndex(
             items: List<SwitcherItemModel>,
