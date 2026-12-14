@@ -35,6 +35,7 @@ import com.switchr.app.mru.MruRuntimeHub
 import com.switchr.app.mru.MruRuntimeSnapshot
 import com.switchr.app.mru.SwitchrMruStoreProvider
 import com.switchr.app.mru.TriggerMruSyncCoordinator
+import com.switchr.app.privileged.PrivilegedCapabilityState
 import com.switchr.app.privileged.StandardController
 import com.switchr.app.render.AndroidLraHapticsPerformer
 import com.switchr.app.render.AndroidOverScrollerAdapter
@@ -55,11 +56,14 @@ import com.switchr.app.render.SwitcherTelemetryState
 import com.switchr.app.render.SwitchrSwitcherConfigStoreProvider
 import com.switchr.app.trigger.EdgeTouchStreamListener
 import com.switchr.app.trigger.EdgeTriggerConfig
+import com.switchr.app.trigger.EdgeTriggerConfigRepository
 import com.switchr.app.trigger.EdgeTriggerDiagnosticsState
 import com.switchr.app.trigger.EdgeTriggerOverlayCoordinator
+import com.switchr.app.trigger.EdgeTriggerPersistenceSnapshot
 import com.switchr.app.trigger.EdgeTriggerRuntimeHub
 import com.switchr.app.trigger.ObservedWindow
 import com.switchr.app.trigger.ScreenRect
+import com.switchr.app.trigger.SwitchrEdgeTriggerStoreProvider
 import com.switchr.app.trigger.WindowKind
 import com.switchr.app.trigger.WindowManagerEdgeTriggerController
 import com.switchr.app.trigger.WindowSnapshotAnalyzer
@@ -232,6 +236,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
     private var serviceScope: CoroutineScope? = null
     private var overlayCoordinator: EdgeTriggerOverlayCoordinator? = null
     private var switcherCoordinator: SwitcherSessionCoordinator? = null
+    private var edgeTriggerConfigRepo: EdgeTriggerConfigRepository? = null
     private var switcherConfigRepo: SwitcherConfigRepository? = null
     private var mruEngine: MruEngine? = null
     private var iconPackRepository: IconPackRepository<Bitmap>? = null
@@ -272,7 +277,12 @@ class SwitchrAccessibilityService : AccessibilityService() {
         iconPackRepository = iconRepo
         val configRepo = SwitchrSwitcherConfigStoreProvider.getOrCreateRepository(applicationContext)
         switcherConfigRepo = configRepo
+        val triggerRepo = SwitchrEdgeTriggerStoreProvider.getOrCreateRepository(applicationContext)
+        edgeTriggerConfigRepo = triggerRepo
 
+        scope.launch {
+            triggerRepo.hydrate()
+        }
         scope.launch {
             iconRepo.refreshInstalledPacks()
         }
@@ -280,11 +290,14 @@ class SwitchrAccessibilityService : AccessibilityService() {
             configRepo.hydrate()
         }
 
+        val localPrivilegedController = StandardController(applicationContext)
+        switcherRuntimeHub.publishPrivilegedCapability(localPrivilegedController.capabilityState)
+
         val localActionCoordinator = AppSwitcherActionCoordinator(
             sessionId = sessionId,
             isSessionActive = { id -> instanceSessionId == id },
             globalActionPerformer = AndroidGlobalActionPerformer(this),
-            privilegedController = StandardController(applicationContext),
+            privilegedController = localPrivilegedController,
             onPackageNotFound = { missingPkg ->
                 scope.launch {
                     engine.onPackageRemoved(missingPkg)
@@ -761,6 +774,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
         switcherCoordinator = null
         val windowRendererToTeardown = activeWindowRenderer
         activeWindowRenderer = null
+        edgeTriggerConfigRepo = null
         switcherConfigRepo = null
         val launcherAppsToUnregister = registeredLauncherApps
         val callbackToUnregister = launcherAppsCallback
@@ -794,6 +808,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
 
         internal val runtimeHub = EdgeTriggerRuntimeHub(ownPackageName = DEFAULT_PACKAGE_NAME)
         val triggerConfig: StateFlow<EdgeTriggerConfig> = runtimeHub.configFlow.asStateFlow()
+        val triggerPersistenceState: StateFlow<EdgeTriggerPersistenceSnapshot> = runtimeHub.persistenceFlow.asStateFlow()
         val triggerDiagnostics: StateFlow<EdgeTriggerDiagnosticsState> = runtimeHub.diagnosticsFlow.asStateFlow()
 
         internal val mruRuntimeHub = MruRuntimeHub()
@@ -805,6 +820,8 @@ class SwitchrAccessibilityService : AccessibilityService() {
         internal val switcherRuntimeHub = SwitcherRuntimeHub()
         val switcherConfig: StateFlow<SwitcherConfig> = switcherRuntimeHub.configFlow.asStateFlow()
         val switcherTelemetry: StateFlow<SwitcherTelemetryState> = switcherRuntimeHub.telemetryFlow.asStateFlow()
+        val privilegedCapabilityState: StateFlow<PrivilegedCapabilityState> =
+            switcherRuntimeHub.privilegedCapabilityFlow.asStateFlow()
 
         fun dispatchMruCommand(command: MruRuntimeCommand): Boolean =
             mruRuntimeHub.tryDispatch(command)

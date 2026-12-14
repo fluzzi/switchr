@@ -1,0 +1,909 @@
+package com.switchr.app.ui
+
+import android.graphics.Bitmap
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Card
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.switchr.app.R
+import com.switchr.app.iconpack.AppIconOverride
+import com.switchr.app.iconpack.CachedAppIcon
+import com.switchr.app.iconpack.ComponentInfoParser
+import com.switchr.app.iconpack.IconPackRepository
+import com.switchr.app.iconpack.IconPackRuntimeSnapshot
+import com.switchr.app.iconpack.NormalizedComponent
+import com.switchr.app.mru.LaunchableAppInfo
+import com.switchr.app.mru.MruRuntimeSnapshot
+import com.switchr.app.mru.SystemGlobalAction
+import com.switchr.app.render.SwitcherTelemetryState
+import com.switchr.app.trigger.EdgeTriggerConfig
+import com.switchr.app.trigger.EdgeTriggerDiagnosticsState
+import java.util.Locale
+
+private data class OverridePickerTarget(
+    val app: LaunchableAppInfo,
+    val component: NormalizedComponent,
+)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun IconPacksAndDiagnosticsScreen(
+    iconPackState: IconPackRuntimeSnapshot,
+    iconPackRepository: IconPackRepository<Bitmap>,
+    mruSnapshot: MruRuntimeSnapshot,
+    triggerConfig: EdgeTriggerConfig,
+    triggerDiagnostics: EdgeTriggerDiagnosticsState,
+    switcherTelemetry: SwitcherTelemetryState,
+    serviceConnected: Boolean,
+    onSelectIconPack: (String?) -> Unit,
+    onRescanPacks: () -> Unit,
+    onSetMonochromeFallback: (Boolean) -> Unit,
+    onSetCustomOverride: (NormalizedComponent, String, String) -> Unit,
+    onForceSystemOverride: (NormalizedComponent) -> Unit,
+    onClearOverride: (NormalizedComponent) -> Unit,
+    onClearAllOverrides: () -> Unit,
+    onEvictRamCache: () -> Unit,
+    onClearAllCaches: () -> Unit,
+    onToggleDiagnosticOverlay: (Boolean) -> Unit,
+    onResetSwipeTelemetry: () -> Unit,
+    onResetSwitcherTelemetry: () -> Unit,
+    onRerunBootstrap: () -> Unit,
+    onQuickSwitch: () -> Unit,
+    onDispatchGlobalAction: (SystemGlobalAction) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var searchQuery by remember { mutableStateOf("") }
+    var onlyOverrides by remember { mutableStateOf(false) }
+    var pickerTarget by remember { mutableStateOf<OverridePickerTarget?>(null) }
+    var diagnosticsExpanded by remember { mutableStateOf(false) }
+    var lastPeekStatus by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    var localCacheNonce by remember { mutableIntStateOf(0) }
+
+    val yesLabel = stringResource(R.string.diag_bool_yes)
+    val noLabel = stringResource(R.string.diag_bool_no)
+    val noneLabel = stringResource(R.string.diag_none)
+    val systemDefaultLabel = stringResource(R.string.icons_system_default)
+
+    val activePackLabel = iconPackState.activePackInfo?.let { "${it.label} (${it.packageName})" }
+        ?: iconPackState.activePackPackageName
+        ?: systemDefaultLabel
+
+    val filteredApps = remember(
+        mruSnapshot.launchableApps,
+        searchQuery,
+        onlyOverrides,
+        iconPackState.overrides,
+    ) {
+        val base = AppsCatalogFilter.filterLaunchableApps(mruSnapshot.launchableApps, searchQuery)
+        if (!onlyOverrides) {
+            base
+        } else {
+            val overriddenPackages = iconPackState.overrides.keys.map { it.packageName }.toSet()
+            base.filter { it.packageName in overriddenPackages }
+        }
+    }
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        // 1. Icon Pack selector + Monochrome Fallback
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.icons_packs_section),
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Text(
+                        text = stringResource(
+                            R.string.icons_active_summary,
+                            activePackLabel,
+                            iconPackState.installedPacks.size,
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    PackRadioRow(
+                        label = systemDefaultLabel,
+                        sublabel = null,
+                        selected = iconPackState.activePackPackageName == null,
+                        onClick = { onSelectIconPack(null) },
+                    )
+                    iconPackState.installedPacks.forEach { pack ->
+                        PackRadioRow(
+                            label = pack.label,
+                            sublabel = pack.packageName,
+                            selected = iconPackState.activePackPackageName == pack.packageName,
+                            onClick = { onSelectIconPack(pack.packageName) },
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onRescanPacks,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(stringResource(R.string.icons_btn_rescan))
+                    }
+
+                    HorizontalDivider()
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.icons_monochrome_toggle),
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                        )
+                        Switch(
+                            checked = iconPackState.themedMonochromeFallback,
+                            onCheckedChange = onSetMonochromeFallback,
+                        )
+                    }
+                }
+            }
+        }
+
+        // 2. 2D Individual Overrides Header
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.icons_overrides_section),
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        label = { Text(stringResource(R.string.icons_overrides_search)) },
+                        leadingIcon = {
+                            Icon(imageVector = SwitchrIcons.Search, contentDescription = null)
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        FilterChip(
+                            selected = onlyOverrides,
+                            onClick = { onlyOverrides = !onlyOverrides },
+                            label = { Text(stringResource(R.string.icons_overrides_only_chip)) },
+                        )
+                        if (iconPackState.overrides.isNotEmpty()) {
+                            TextButton(onClick = onClearAllOverrides) {
+                                Text(stringResource(R.string.icons_overrides_clear_all))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (filteredApps.isEmpty()) {
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = stringResource(R.string.icons_overrides_empty),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(16.dp),
+                    )
+                }
+            }
+        } else {
+            items(filteredApps, key = { it.packageName }) { app ->
+                val resolvedComponent = remember(app, iconPackState.overrides) {
+                    resolveComponentForApp(app, iconPackState.overrides)
+                }
+                val existingOverrideEntry = remember(app, resolvedComponent, iconPackState.overrides) {
+                    resolvedComponent?.let { comp ->
+                        iconPackState.overrides[comp]?.let { comp to it }
+                    } ?: iconPackState.overrides.entries
+                        .firstOrNull { it.key.packageName == app.packageName }
+                        ?.let { it.key to it.value }
+                }
+
+                OverrideAppRowCard(
+                    app = app,
+                    component = resolvedComponent,
+                    existingOverrideKey = existingOverrideEntry?.first,
+                    existingOverride = existingOverrideEntry?.second,
+                    iconPackState = iconPackState,
+                    iconPackRepository = iconPackRepository,
+                    cacheNonce = localCacheNonce,
+                    noneLabel = noneLabel,
+                    onPickIcon = { comp ->
+                        pickerTarget = OverridePickerTarget(app = app, component = comp)
+                    },
+                    onForceSystem = onForceSystemOverride,
+                    onClear = onClearOverride,
+                )
+            }
+        }
+
+        // 3. Collapsible Pixel 9 Empirical Diagnostics & Cache Metrics
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { diagnosticsExpanded = !diagnosticsExpanded },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.diag_section_title),
+                            style = MaterialTheme.typography.titleMedium,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Icon(
+                            imageVector = if (diagnosticsExpanded) {
+                                SwitchrIcons.ArrowUp
+                            } else {
+                                SwitchrIcons.ArrowDown
+                            },
+                            contentDescription = null,
+                        )
+                    }
+
+                    AnimatedVisibility(visible = diagnosticsExpanded) {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            HorizontalDivider()
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.trigger_preview_diag_overlay),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                                Switch(
+                                    checked = triggerConfig.diagnosticOverlayVisible,
+                                    onCheckedChange = onToggleDiagnosticOverlay,
+                                )
+                            }
+
+                            Text(
+                                text = stringResource(
+                                    R.string.diag_appfilter_summary,
+                                    iconPackState.activeFilterXmlOrigin.name,
+                                    iconPackState.activeFilterItemCount,
+                                    iconPackState.activeFilterCalendarCount,
+                                    iconPackState.activeFilterBackCount,
+                                    if (iconPackState.hasActiveMask) yesLabel else noLabel,
+                                    if (iconPackState.hasActiveUpon) yesLabel else noLabel,
+                                    iconPackState.activeScaleFactor,
+                                    iconPackState.searchableDrawableCount,
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+
+                            val metrics = iconPackState.cacheMetrics
+                            Text(
+                                text = stringResource(
+                                    R.string.diag_cache_summary,
+                                    metrics.ramHits,
+                                    metrics.ramMisses,
+                                    metrics.ramEvictions,
+                                    metrics.ramEntries,
+                                    metrics.ramBytes / 1024L,
+                                    metrics.diskHits,
+                                    metrics.diskMisses,
+                                    metrics.diskWrites,
+                                    metrics.diskCorruptRecovered,
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+
+                            val peekDisplay = lastPeekStatus?.let { (hits, total) ->
+                                stringResource(R.string.diag_peek_ok, hits, total)
+                            } ?: stringResource(R.string.diag_peek_none)
+                            Text(
+                                text = stringResource(
+                                    R.string.diag_ui_io_summary,
+                                    metrics.uiThreadIoViolations,
+                                    peekDisplay,
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        localCacheNonce++
+                                        lastPeekStatus = null
+                                        onEvictRamCache()
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.diag_btn_evict_ram),
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        localCacheNonce++
+                                        lastPeekStatus = null
+                                        onClearAllCaches()
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.diag_btn_clear_all),
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                            }
+
+                            FilledTonalButton(
+                                onClick = {
+                                    val targets = mruSnapshot.launchableApps.take(8)
+                                    var ramHits = 0
+                                    for (app in targets) {
+                                        if (iconPackRepository.peekMemoryIcon(
+                                                app.packageName,
+                                                app.activityName,
+                                            ) != null
+                                        ) {
+                                            ramHits++
+                                        }
+                                    }
+                                    lastPeekStatus = ramHits to targets.size
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(stringResource(R.string.diag_btn_verify_io))
+                            }
+
+                            HorizontalDivider()
+
+                            Text(
+                                text = stringResource(
+                                    R.string.diag_triggers_summary,
+                                    triggerDiagnostics.orientation.name,
+                                    triggerDiagnostics.screenBounds.width,
+                                    triggerDiagnostics.screenBounds.height,
+                                    triggerDiagnostics.foregroundAppPackage ?: noneLabel,
+                                    triggerDiagnostics.lastExternalForegroundPackage ?: noneLabel,
+                                    triggerDiagnostics.activeExclusionMode.name,
+                                    if (triggerDiagnostics.isImeVisible) yesLabel else noLabel,
+                                    if (triggerDiagnostics.isFullscreen) yesLabel else noLabel,
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            Text(
+                                text = stringResource(
+                                    R.string.diag_swipe_counters,
+                                    triggerDiagnostics.totalCapturedSwipes,
+                                    triggerDiagnostics.leftCapturedSwipes,
+                                    triggerDiagnostics.rightCapturedSwipes,
+                                    triggerDiagnostics.delegatedBackSwipes,
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            Text(
+                                text = stringResource(
+                                    R.string.diag_switcher_counters,
+                                    switcherTelemetry.activePhase.name,
+                                    switcherTelemetry.activeMode.name,
+                                    switcherTelemetry.quickFlipCommits,
+                                    switcherTelemetry.slideCommits,
+                                    switcherTelemetry.slidebarCommits,
+                                    switcherTelemetry.closeAttempts,
+                                    switcherTelemetry.liveSwitchesExecuted,
+                                    switcherTelemetry.liveRollbacksExecuted,
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            Text(
+                                text = stringResource(
+                                    R.string.diag_last_action,
+                                    switcherTelemetry.lastActionSummary ?: noneLabel,
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = onResetSwipeTelemetry,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.diag_btn_reset_swipes),
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = onResetSwitcherTelemetry,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.diag_btn_reset_switcher_telemetry),
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                            }
+
+                            OutlinedButton(
+                                onClick = onRerunBootstrap,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(stringResource(R.string.diag_btn_rerun_bootstrap))
+                            }
+
+                            val quickTarget = mruSnapshot.quickSwitchTarget
+                            FilledTonalButton(
+                                onClick = onQuickSwitch,
+                                enabled = serviceConnected && quickTarget != null,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text(
+                                    text = if (quickTarget != null) {
+                                        stringResource(R.string.diag_btn_quick_switch, quickTarget.label)
+                                    } else {
+                                        stringResource(R.string.diag_btn_quick_switch_none)
+                                    },
+                                )
+                            }
+
+                            Text(
+                                text = stringResource(R.string.diag_global_actions_label),
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                val actions = listOf(
+                                    SystemGlobalAction.HOME to stringResource(R.string.diag_action_home),
+                                    SystemGlobalAction.BACK to stringResource(R.string.diag_action_back),
+                                    SystemGlobalAction.RECENTS to stringResource(R.string.diag_action_recents),
+                                    SystemGlobalAction.LOCK_SCREEN to stringResource(R.string.diag_action_lock),
+                                )
+                                actions.forEach { (action, label) ->
+                                    OutlinedButton(
+                                        onClick = { onDispatchGlobalAction(action) },
+                                        enabled = serviceConnected,
+                                    ) {
+                                        Text(label)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val activeTarget = pickerTarget
+    val activePack = iconPackState.activePackPackageName
+    if (activeTarget != null && activePack != null) {
+        IconOverridePickerDialog(
+            target = activeTarget,
+            activePackPackageName = activePack,
+            iconPackRepository = iconPackRepository,
+            onSelectDrawable = { drawableName ->
+                onSetCustomOverride(activeTarget.component, activePack, drawableName)
+                pickerTarget = null
+            },
+            onDismiss = { pickerTarget = null },
+        )
+    }
+}
+
+@Composable
+private fun PackRadioRow(
+    label: String,
+    sublabel: String?,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) {
+            MaterialTheme.colorScheme.secondaryContainer
+        } else {
+            MaterialTheme.colorScheme.surfaceContainerLow
+        },
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            RadioButton(selected = selected, onClick = onClick)
+            Spacer(modifier = Modifier.width(6.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (sublabel != null) {
+                    Text(
+                        text = sublabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OverrideAppRowCard(
+    app: LaunchableAppInfo,
+    component: NormalizedComponent?,
+    existingOverrideKey: NormalizedComponent?,
+    existingOverride: AppIconOverride?,
+    iconPackState: IconPackRuntimeSnapshot,
+    iconPackRepository: IconPackRepository<Bitmap>,
+    cacheNonce: Int,
+    noneLabel: String,
+    onPickIcon: (NormalizedComponent) -> Unit,
+    onForceSystem: (NormalizedComponent) -> Unit,
+    onClear: (NormalizedComponent) -> Unit,
+) {
+    val cachedInitial = remember(app.packageName, app.activityName, iconPackState.generation, cacheNonce) {
+        iconPackRepository.peekMemoryIcon(app.packageName, app.activityName)
+    }
+    val resolvedIcon by produceState<CachedAppIcon<Bitmap>?>(
+        initialValue = cachedInitial,
+        app.packageName,
+        app.activityName,
+        iconPackState.generation,
+        cacheNonce,
+    ) {
+        value = cachedInitial ?: iconPackRepository.resolveAppIcon(app.packageName, app.activityName)
+    }
+
+    val accentArgb = resolvedIcon?.accentColorArgb
+        ?: iconPackState.resolvedAccentsByPackage[app.packageName]
+    val accentHex = accentArgb?.let { String.format(Locale.US, "#%08X", it) } ?: noneLabel
+    val originLabel = resolvedIcon?.resolutionOrigin?.name ?: noneLabel
+    val statusText = when (existingOverride) {
+        null -> stringResource(R.string.icons_override_status_auto, originLabel)
+        AppIconOverride.ForceSystemDefault -> stringResource(R.string.icons_override_status_system)
+        is AppIconOverride.CustomPackDrawable -> stringResource(
+            R.string.icons_override_status_custom,
+            "${existingOverride.drawableName} (${existingOverride.packPackageName})",
+        )
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val iconBitmap = resolvedIcon?.bitmap
+                if (iconBitmap != null) {
+                    Image(
+                        bitmap = iconBitmap.asImageBitmap(),
+                        contentDescription = app.label,
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(10.dp)),
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primaryContainer),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = app.label.take(1).uppercase(),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = app.label,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (accentArgb != null) {
+                            Box(
+                                modifier = Modifier
+                                    .size(10.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(accentArgb)),
+                            )
+                        }
+                        Text(
+                            text = stringResource(R.string.icons_accent_hex, accentHex),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (resolvedIcon?.overrideFallbackActive == true) {
+                            Text(
+                                text = "• ${stringResource(R.string.icons_override_fallback_note)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.tertiary,
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { component?.let(onPickIcon) },
+                    enabled = component != null && iconPackState.activePackPackageName != null,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.icons_btn_pick),
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                    )
+                }
+                OutlinedButton(
+                    onClick = { component?.let(onForceSystem) },
+                    enabled = component != null,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.icons_btn_force_system),
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                    )
+                }
+                val clearTarget = existingOverrideKey ?: component
+                OutlinedButton(
+                    onClick = { clearTarget?.let(onClear) },
+                    enabled = existingOverride != null && clearTarget != null,
+                    modifier = Modifier.weight(0.8f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.icons_btn_clear),
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun IconOverridePickerDialog(
+    target: OverridePickerTarget,
+    activePackPackageName: String,
+    iconPackRepository: IconPackRepository<Bitmap>,
+    onSelectDrawable: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    var matches by remember { mutableStateOf<List<String>>(emptyList()) }
+
+    LaunchedEffect(query, activePackPackageName) {
+        matches = iconPackRepository.searchActivePackDrawables(query, limit = 60)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(stringResource(R.string.icons_picker_title, target.app.label))
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    label = { Text(stringResource(R.string.icons_picker_search)) },
+                    leadingIcon = {
+                        Icon(imageVector = SwitchrIcons.Search, contentDescription = null)
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                if (matches.isEmpty()) {
+                    Text(
+                        text = stringResource(R.string.icons_picker_empty),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 12.dp),
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(matches, key = { it }) { drawableName ->
+                            val previewBitmap by produceState<Bitmap?>(
+                                initialValue = null,
+                                drawableName,
+                                activePackPackageName,
+                            ) {
+                                value = iconPackRepository.loadActivePackDrawablePreview(drawableName)
+                            }
+                            Surface(
+                                onClick = { onSelectDrawable(drawableName) },
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    val bmp = previewBitmap
+                                    if (bmp != null) {
+                                        Image(
+                                            bitmap = bmp.asImageBitmap(),
+                                            contentDescription = drawableName,
+                                            modifier = Modifier
+                                                .size(36.dp)
+                                                .clip(RoundedCornerShape(8.dp)),
+                                        )
+                                    } else {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(36.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = drawableName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.icons_picker_close))
+            }
+        },
+    )
+}
+
+private fun resolveComponentForApp(
+    app: LaunchableAppInfo,
+    existingOverrides: Map<NormalizedComponent, AppIconOverride>,
+): NormalizedComponent? {
+    val exact = ComponentInfoParser.normalizeComponentOrNull(app.packageName, app.activityName)
+    if (exact != null) return exact
+    val existingKey = existingOverrides.keys.firstOrNull { it.packageName == app.packageName }
+    if (existingKey != null) return existingKey
+    return ComponentInfoParser.normalizeComponentOrNull(
+        app.packageName,
+        "${app.packageName}.MainActivity",
+    )
+}

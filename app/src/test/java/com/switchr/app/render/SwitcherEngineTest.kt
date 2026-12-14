@@ -2799,6 +2799,198 @@ class SwitcherEngineTest {
         assertEquals(SwitcherGesturePhase.IDLE, h.stateMachine.phase)
     }
 
+    @Test
+    fun switcherConfigExtensionsDefaultsValidationAndCodecRoundTrip() {
+        val defaultCfg = SwitcherConfig()
+        assertEquals(SlideVisualPreset.MATERIAL_YOU_TONAL, defaultCfg.slidePreset)
+        assertEquals(SlideVerticalAction.CANCEL, defaultCfg.swipeUpAction)
+        assertEquals(SlideVerticalAction.HOME, defaultCfg.swipeDownAction)
+        assertEquals(1.0f, defaultCfg.overlayOpacity, 0.0001f)
+        assertEquals(320L, defaultCfg.slidebarDwellMs)
+        assertTrue(defaultCfg.dynamicAppAccentEnabled)
+        assertTrue(defaultCfg.slidebarTransitionAnimationEnabled)
+        assertTrue(defaultCfg.slidebarHomeButtonEnabled)
+        assertTrue(defaultCfg.thumbAnchorEnabled)
+
+        assertThrowsIllegalArgument("overlayOpacity < 0.40") { SwitcherConfig(overlayOpacity = 0.39f) }
+        assertThrowsIllegalArgument("overlayOpacity > 1.0") { SwitcherConfig(overlayOpacity = 1.01f) }
+        assertThrowsIllegalArgument("overlayOpacity NaN") { SwitcherConfig(overlayOpacity = Float.NaN) }
+        assertThrowsIllegalArgument("slidebarDwellMs < 180") { SwitcherConfig(slidebarDwellMs = 179L) }
+        assertThrowsIllegalArgument("slidebarDwellMs > 800") { SwitcherConfig(slidebarDwellMs = 801L) }
+
+        val custom = SwitcherConfig(
+            slidePreset = SlideVisualPreset.PURE_ICON,
+            swipeDownAction = SlideVerticalAction.LOCK_SCREEN,
+            swipeUpAction = SlideVerticalAction.RECENTS,
+            liveSwitchingEnabled = true,
+            bottomUpOrder = true,
+            quickFlipEnabled = false,
+            overlayOpacity = 0.65f,
+            slidebarDwellMs = 540L,
+            dynamicAppAccentEnabled = false,
+            slidebarTransitionAnimationEnabled = false,
+            slidebarHomeButtonEnabled = false,
+            thumbAnchorEnabled = false,
+        )
+        val encoded = emptyPreferences().toMutablePreferences()
+        SwitcherPreferencesCodec.writeConfig(encoded, custom)
+        assertEquals(custom, SwitcherPreferencesCodec.decodeConfig(encoded))
+
+        // Counterexample: corrupt DataStore values fall back cleanly preserving CANCEL/HOME defaults
+        val corrupt = mutablePreferencesOf(
+            SwitcherPreferencesCodec.KEY_SLIDE_PRESET to "UNKNOWN_PRESET",
+            SwitcherPreferencesCodec.KEY_SWIPE_UP_ACTION to "BAD_UP",
+            SwitcherPreferencesCodec.KEY_SWIPE_DOWN_ACTION to "BAD_DOWN",
+            SwitcherPreferencesCodec.KEY_OVERLAY_OPACITY to Float.NaN,
+            SwitcherPreferencesCodec.KEY_SLIDEBAR_DWELL_MS to 9999L,
+        )
+        val decoded = SwitcherPreferencesCodec.decodeConfig(corrupt)
+        assertEquals(SlideVisualPreset.MATERIAL_YOU_TONAL, decoded.slidePreset)
+        assertEquals(SlideVerticalAction.CANCEL, decoded.swipeUpAction)
+        assertEquals(SlideVerticalAction.HOME, decoded.swipeDownAction)
+        assertEquals(SwitcherConfig.DEFAULT_OVERLAY_OPACITY, decoded.overlayOpacity, 0.0001f)
+        assertEquals(SwitcherConfig.MAX_SLIDEBAR_DWELL_MS, decoded.slidebarDwellMs)
+        assertTrue(decoded.dynamicAppAccentEnabled)
+        assertTrue(decoded.slidebarTransitionAnimationEnabled)
+        assertTrue(decoded.slidebarHomeButtonEnabled)
+        assertTrue(decoded.thumbAnchorEnabled)
+    }
+
+    @Test
+    fun customSlidebarDwellHomeButtonDisabledAndThumbAnchorDisabledPreserveGeometryAndLiveness() {
+        val items = sampleItems(6, pinnedCount = 1)
+        val snap = mruSnapshot(items)
+
+        // 1. slidebarDwellMs = 200 ms completes promptly without hanging
+        val fastHarness = Harness()
+        fastHarness.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 1000L, pixel9Screen, pixel9Density, snap, emptySet(),
+            SwitcherConfig(slidebarDwellMs = 200L),
+        )
+        fastHarness.advanceTo(1090L)
+        fastHarness.stateMachine.onEdgeTouchMove(dp(110f), 1200f, 1090L)
+        fastHarness.stateMachine.onEdgeTouchMove(dp(70f), 1200f, 1110L)
+        fastHarness.advanceTo(1110L + 200L)
+        assertEquals(SwitcherGesturePhase.SLIDEBAR_OPEN, fastHarness.stateMachine.phase)
+        assertEquals(SwitcherMode.SLIDEBAR, fastHarness.renderer.currentState.mode)
+        fastHarness.stateMachine.onEdgeTouchCancel()
+
+        // 2. slidebarDwellMs = 600 ms stays in EDGE_DWELL at +350 ms and wakes cleanly at +600 ms
+        val slowHarness = Harness()
+        slowHarness.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 2000L, pixel9Screen, pixel9Density, snap, emptySet(),
+            SwitcherConfig(slidebarDwellMs = 600L),
+        )
+        slowHarness.advanceTo(2090L)
+        slowHarness.stateMachine.onEdgeTouchMove(dp(110f), 1200f, 2090L)
+        slowHarness.stateMachine.onEdgeTouchMove(dp(70f), 1200f, 2110L)
+        slowHarness.advanceTo(2110L + 350L)
+        assertEquals(SwitcherGesturePhase.EDGE_DWELL, slowHarness.stateMachine.phase)
+        slowHarness.advanceTo(2110L + 600L)
+        assertEquals(SwitcherGesturePhase.SLIDEBAR_OPEN, slowHarness.stateMachine.phase)
+        slowHarness.stateMachine.onEdgeTouchCancel()
+
+        // 3. slidebarHomeButtonEnabled = false hides Home footer & blocks Home hit-test while keeping app launch & centering
+        val noHomeMetrics = SlidebarGeometryMath.computeMetrics(
+            edge = EdgeSide.LEFT,
+            items = items,
+            anchorY = 400f,
+            bottomUpOrder = false,
+            screenBounds = pixel9Screen,
+            density = pixel9Density,
+            mruAnchorItemIndex = 1,
+            showHomeFooter = false,
+            thumbAnchorEnabled = true,
+        )
+        assertEquals(0f, noHomeMetrics.homeFooterHeightPx, 0.001f)
+        assertEquals(
+            (pixel9Screen.top + pixel9Screen.bottom) * 0.5f,
+            (noHomeMetrics.capsuleTopPx + noHomeMetrics.capsuleBottomPx) * 0.5f,
+            1f,
+        )
+
+        val noHomeHarness = Harness()
+        val coordRenderer = NoOpSwitcherRenderer()
+        val noHomeCoord = SwitcherSessionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            renderer = coordRenderer,
+            actionCoordinator = noHomeHarness.actionCoordinator,
+            triggerRuntimeHub = noHomeHarness.triggerHub,
+            switcherRuntimeHub = noHomeHarness.switcherHub,
+            clock = noHomeHarness.clock,
+            timerScheduler = noHomeHarness.timers,
+            frameClockDriver = noHomeHarness.frames,
+            hapticPerformer = { cue -> noHomeHarness.haptics += cue },
+            scrollerPort = noHomeHarness.scroller,
+            onDelegatedBack = { true },
+            mruSnapshotProvider = { snap },
+            homePackagesProvider = { emptySet() },
+        )
+        val noHomeCfg = SwitcherConfig(slidebarHomeButtonEnabled = false)
+        noHomeHarness.switcherHub.publishConfig(noHomeCfg)
+        noHomeCoord.onSwitcherConfigUpdated(noHomeCfg)
+        val strip = ScreenRect(0, 500, 53, 1600)
+        assertTrue(
+            noHomeCoord.onEdgeTouch(
+                EdgeSide.LEFT, EdgeRole.SLIDEBAR, OverlayTouchListener.ACTION_DOWN,
+                10f, 1200f, 3000L, strip, emptyList(), pixel9Screen, pixel9Density,
+            ),
+        )
+        noHomeCoord.onEdgeTouch(
+            EdgeSide.LEFT, EdgeRole.SLIDEBAR, OverlayTouchListener.ACTION_MOVE,
+            10f + dp(20f), 1200f, 3020L, strip, emptyList(), pixel9Screen, pixel9Density,
+        )
+        noHomeCoord.onEdgeTouch(
+            EdgeSide.LEFT, EdgeRole.SLIDEBAR, OverlayTouchListener.ACTION_UP,
+            10f + dp(20f), 1200f, 3040L, strip, emptyList(), pixel9Screen, pixel9Density,
+        )
+        assertTrue(coordRenderer.isOverlayInteractive)
+        val vp = coordRenderer.lastViewportState
+        val listener = coordRenderer.overlayTouchListener!!
+        val capsuleX = (vp.capsuleLeftPx + vp.capsuleRightPx) * 0.5f
+        val bottomSlotY = vp.capsuleBottomPx - dp(12f)
+        assertTrue(listener.onOverlayTouch(OverlayTouchListener.ACTION_DOWN, capsuleX, bottomSlotY, 3100L))
+        assertTrue(listener.onOverlayTouch(OverlayTouchListener.ACTION_UP, capsuleX, bottomSlotY, 3120L))
+        // Must NOT trigger SystemGlobalAction.HOME when Home button is disabled; launches bottom slot cleanly!
+        assertTrue(noHomeHarness.globalActions.isEmpty())
+        assertEquals(1, noHomeHarness.launchedApps.size)
+
+        // 4. thumbAnchorEnabled = false keeps capsule vertically centered without midPos circular rotation
+        val unanchoredLinear = SlidebarGeometryMath.computeMetrics(
+            edge = EdgeSide.RIGHT,
+            items = items,
+            anchorY = 200f,
+            bottomUpOrder = false,
+            screenBounds = pixel9Screen,
+            density = pixel9Density,
+            mruAnchorItemIndex = 2,
+            showHomeFooter = true,
+            thumbAnchorEnabled = false,
+        )
+        assertEquals(
+            (pixel9Screen.top + pixel9Screen.bottom) * 0.5f,
+            (unanchoredLinear.capsuleTopPx + unanchoredLinear.capsuleBottomPx) * 0.5f,
+            1f,
+        )
+        assertEquals(listOf(1, 2, 3, 4, 5), unanchoredLinear.rotatedMruItemIndices.toList())
+        assertEquals(1, unanchoredLinear.midMruDisplayPos)
+
+        val unanchoredBottomUp = SlidebarGeometryMath.computeMetrics(
+            edge = EdgeSide.RIGHT,
+            items = items,
+            anchorY = 200f,
+            bottomUpOrder = true,
+            screenBounds = pixel9Screen,
+            density = pixel9Density,
+            mruAnchorItemIndex = 2,
+            showHomeFooter = true,
+            thumbAnchorEnabled = false,
+        )
+        assertEquals(listOf(5, 4, 3, 2, 1), unanchoredBottomUp.rotatedMruItemIndices.toList())
+        assertEquals(3, unanchoredBottomUp.midMruDisplayPos)
+    }
+
     private fun assertThrowsIllegalArgument(caseName: String, block: () -> Unit) {
         try {
             block()

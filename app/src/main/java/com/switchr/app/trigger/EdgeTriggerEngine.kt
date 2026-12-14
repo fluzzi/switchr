@@ -4,8 +4,16 @@ import com.switchr.app.model.EdgeSide
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 enum class WindowKind {
     APPLICATION,
@@ -790,7 +798,40 @@ internal class EdgeTriggerRuntimeHub(
     val configFlow: MutableStateFlow<EdgeTriggerConfig> = MutableStateFlow(EdgeTriggerConfig())
     val diagnosticsFlow: MutableStateFlow<EdgeTriggerDiagnosticsState> =
         MutableStateFlow(EdgeTriggerDiagnosticsState())
+    val persistenceFlow: MutableStateFlow<EdgeTriggerPersistenceSnapshot> =
+        MutableStateFlow(EdgeTriggerPersistenceSnapshot())
     private val swipeSequence = AtomicLong(0L)
+
+    fun publishPersistenceSnapshot(snapshot: EdgeTriggerPersistenceSnapshot) {
+        persistenceFlow.value = snapshot
+    }
+
+    fun applyTriggerSettings(persisted: EdgeTriggerPersistedState) {
+        configFlow.update { current ->
+            val next = persisted.applyToConfig(current)
+            if (next == current) current else next
+        }
+    }
+
+    fun syncMruOwnedFields(
+        appExclusions: Map<String, EdgeExclusionMode>,
+        pinnedSetBinding: PinnedSetBinding,
+    ) {
+        configFlow.update { current ->
+            if (current.appExclusions == appExclusions &&
+                current.leftEdge.pinnedSetBinding == pinnedSetBinding &&
+                current.rightEdge.pinnedSetBinding == pinnedSetBinding
+            ) {
+                current
+            } else {
+                current.copy(
+                    appExclusions = appExclusions,
+                    leftEdge = current.leftEdge.copy(pinnedSetBinding = pinnedSetBinding),
+                    rightEdge = current.rightEdge.copy(pinnedSetBinding = pinnedSetBinding),
+                )
+            }
+        }
+    }
 
     fun isCurrentActiveSession(sessionId: Long): Boolean {
         if (sessionId <= 0L) return false
@@ -1039,6 +1080,151 @@ internal class EdgeTriggerOverlayCoordinator(
             bridge.detachViews()
         } catch (e: Exception) {
             onErrorLogger("Failed to detach edge trigger overlay views during teardown", e)
+        }
+    }
+}
+
+/**
+ * Mutex-serialized repository for [EdgeTriggerPersistedState] enforcing hydration-before-write,
+ * disjoint ownership (never clobbering MRU-owned appExclusions or pinnedSetBinding), and atomic
+ * rollback on persistence errors.
+ */
+class EdgeTriggerConfigRepository(
+    private val persistence: EdgeTriggerConfigPersistenceStore,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val currentHubConfigProvider: () -> EdgeTriggerConfig = { EdgeTriggerConfig() },
+    private val onStatePublished: (EdgeTriggerPersistedState) -> Unit = {},
+    private val onPersistenceSnapshotPublished: (EdgeTriggerPersistenceSnapshot) -> Unit = {},
+    private val onErrorLogger: (String, Exception) -> Unit = { _, _ -> },
+) {
+    private val stateMutex = Mutex()
+    private val mutableState = MutableStateFlow(EdgeTriggerPersistedState())
+    val state: StateFlow<EdgeTriggerPersistedState> = mutableState.asStateFlow()
+
+    private var isHydrated: Boolean = false
+    private var isPersistenceDegraded: Boolean = false
+    private var committedState: EdgeTriggerPersistedState = EdgeTriggerPersistedState()
+    private var lastPersistenceError: String? = null
+
+    suspend fun hydrate(): EdgeTriggerPersistedState = withContext(ioDispatcher) {
+        stateMutex.withLock {
+            ensureHydratedLocked()
+            committedState
+        }
+    }
+
+    suspend fun updateTriggerSettings(
+        transform: (EdgeTriggerPersistedState) -> EdgeTriggerPersistedState,
+    ): EdgeTriggerMutationResult = withContext(ioDispatcher) {
+        stateMutex.withLock {
+            if (!ensureHydratedLocked()) {
+                return@withLock EdgeTriggerMutationResult.PersistenceFailed(
+                    lastPersistenceError ?: "hydration_read_failed",
+                )
+            }
+
+            val candidate = try {
+                transform(committedState)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IllegalArgumentException) {
+                return@withLock EdgeTriggerMutationResult.ValidationRejected(
+                    e.message ?: "validation_rejected",
+                )
+            }
+
+            if (candidate == committedState && !isPersistenceDegraded) {
+                onStatePublished(committedState)
+                onPersistenceSnapshotPublished(
+                    EdgeTriggerPersistenceSnapshot(
+                        isHydrated = true,
+                        isPersistenceDegraded = false,
+                        onboardingCompleted = committedState.onboardingCompleted,
+                    ),
+                )
+                return@withLock EdgeTriggerMutationResult.Committed
+            }
+
+            return@withLock try {
+                persistence.writeState(candidate)
+                committedState = candidate
+                mutableState.value = candidate
+                isPersistenceDegraded = false
+                lastPersistenceError = null
+                onStatePublished(candidate)
+                onPersistenceSnapshotPublished(
+                    EdgeTriggerPersistenceSnapshot(
+                        isHydrated = true,
+                        isPersistenceDegraded = false,
+                        onboardingCompleted = candidate.onboardingCompleted,
+                    ),
+                )
+                EdgeTriggerMutationResult.Committed
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val reason = e.message ?: e.javaClass.simpleName
+                onErrorLogger("EdgeTrigger persistence failed; rolled back in-memory state", e)
+                lastPersistenceError = reason
+                EdgeTriggerMutationResult.PersistenceFailed(reason)
+            }
+        }
+    }
+
+    suspend fun updateFromConfig(
+        transform: (EdgeTriggerConfig) -> EdgeTriggerConfig,
+    ): EdgeTriggerMutationResult = updateTriggerSettings { currentPersisted ->
+        val baseConfig = currentPersisted.applyToConfig(currentHubConfigProvider())
+        val updatedConfig = transform(baseConfig)
+        EdgeTriggerPersistedState.fromConfig(
+            config = updatedConfig,
+            onboardingCompleted = currentPersisted.onboardingCompleted,
+        )
+    }
+
+    suspend fun setOnboardingCompleted(completed: Boolean): EdgeTriggerMutationResult =
+        updateTriggerSettings { current ->
+            current.copy(onboardingCompleted = completed)
+        }
+
+    suspend fun resetTriggerSettings(): EdgeTriggerMutationResult =
+        updateTriggerSettings { current ->
+            EdgeTriggerPersistedState(onboardingCompleted = current.onboardingCompleted)
+        }
+
+    private suspend fun ensureHydratedLocked(): Boolean {
+        if (isHydrated) return true
+        return try {
+            val diskState = persistence.readState()
+            committedState = diskState
+            mutableState.value = diskState
+            isHydrated = true
+            isPersistenceDegraded = false
+            lastPersistenceError = null
+            onStatePublished(diskState)
+            onPersistenceSnapshotPublished(
+                EdgeTriggerPersistenceSnapshot(
+                    isHydrated = true,
+                    isPersistenceDegraded = false,
+                    onboardingCompleted = diskState.onboardingCompleted,
+                ),
+            )
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val reason = e.message ?: e.javaClass.simpleName
+            onErrorLogger("Failed reading EdgeTrigger DataStore", e)
+            isPersistenceDegraded = true
+            lastPersistenceError = reason
+            onPersistenceSnapshotPublished(
+                EdgeTriggerPersistenceSnapshot(
+                    isHydrated = false,
+                    isPersistenceDegraded = true,
+                    onboardingCompleted = committedState.onboardingCompleted,
+                ),
+            )
+            false
         }
     }
 }

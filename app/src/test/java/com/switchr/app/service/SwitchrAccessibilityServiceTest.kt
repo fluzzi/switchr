@@ -36,6 +36,7 @@ import com.switchr.app.mru.TriggerMruSyncCoordinator
 import com.switchr.app.mru.UsageResumeEvent
 import com.switchr.app.mru.UsageStatsGateway
 import com.switchr.app.mru.UsageStatsPermissionState
+import com.switchr.app.privileged.PrivilegedCapabilityState
 import com.switchr.app.render.DeterministicInertialScroller
 import com.switchr.app.render.FrameClockDriver
 import com.switchr.app.render.FrameTickCallback
@@ -58,7 +59,9 @@ import com.switchr.app.trigger.BackCoexistenceMode
 import com.switchr.app.trigger.EdgeExclusionMode
 import com.switchr.app.trigger.EdgeSwipeCapture
 import com.switchr.app.trigger.EdgeTriggerConfig
+import com.switchr.app.trigger.EdgeTriggerConfigRepository
 import com.switchr.app.trigger.EdgeTriggerOverlayCoordinator
+import com.switchr.app.trigger.EdgeTriggerPersistenceSnapshot
 import com.switchr.app.trigger.EdgeTriggerRuntimeHub
 import com.switchr.app.trigger.ExtendedBackDelegationMode
 import com.switchr.app.trigger.OverlayApplyOutcome
@@ -329,6 +332,13 @@ class SwitchrAccessibilityServiceTest {
                 generation = 7L,
             ),
         )
+        SwitchrAccessibilityService.runtimeHub.publishPersistenceSnapshot(
+            EdgeTriggerPersistenceSnapshot(
+                isHydrated = true,
+                isPersistenceDegraded = false,
+                onboardingCompleted = true,
+            ),
+        )
         SwitchrAccessibilityService.switcherRuntimeHub.publishConfig(
             SwitcherConfig(
                 slidePreset = SlideVisualPreset.FROSTED_GLASS,
@@ -337,7 +347,16 @@ class SwitchrAccessibilityServiceTest {
                 liveSwitchingEnabled = true,
                 bottomUpOrder = true,
                 quickFlipEnabled = true,
+                overlayOpacity = 0.85f,
+                slidebarDwellMs = 420L,
+                dynamicAppAccentEnabled = false,
+                slidebarTransitionAnimationEnabled = false,
+                slidebarHomeButtonEnabled = false,
+                thumbAnchorEnabled = false,
             ),
+        )
+        SwitchrAccessibilityService.switcherRuntimeHub.publishPrivilegedCapability(
+            PrivilegedCapabilityState.Degraded("shizuku_binder_died"),
         )
         SwitchrAccessibilityService.switcherRuntimeHub.publishTelemetry(
             SwitcherTelemetryState(
@@ -348,6 +367,10 @@ class SwitchrAccessibilityServiceTest {
                 slideCommits = 3,
                 lastActionSummary = "COMMIT -> com.android.chrome",
             ),
+        )
+        assertTrue(SwitchrAccessibilityService.triggerPersistenceState.value.onboardingCompleted)
+        assertTrue(
+            SwitchrAccessibilityService.privilegedCapabilityState.value is PrivilegedCapabilityState.Degraded,
         )
         assertTrue(
             SwitchrAccessibilityService.dispatchMruCommand(
@@ -366,6 +389,8 @@ class SwitchrAccessibilityServiceTest {
             WindowManager::class.java,
             MruEngine::class.java,
             IconPackRepository::class.java,
+            EdgeTriggerConfigRepository::class.java,
+            com.switchr.app.render.SwitcherConfigRepository::class.java,
             Bitmap::class.java,
             Drawable::class.java,
         )

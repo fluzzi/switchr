@@ -43,6 +43,8 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.switchr.app.iconpack.IconPackRepository
 import com.switchr.app.model.EdgeSide
@@ -265,6 +267,12 @@ object SwitcherPreferencesCodec {
     val KEY_LIVE_SWITCHING: Preferences.Key<Boolean> = booleanPreferencesKey("live_switching_enabled_v1")
     val KEY_BOTTOM_UP_ORDER: Preferences.Key<Boolean> = booleanPreferencesKey("bottom_up_order_v1")
     val KEY_QUICK_FLIP: Preferences.Key<Boolean> = booleanPreferencesKey("quick_flip_enabled_v1")
+    val KEY_OVERLAY_OPACITY: Preferences.Key<Float> = floatPreferencesKey("overlay_opacity_v1")
+    val KEY_SLIDEBAR_DWELL_MS: Preferences.Key<Long> = longPreferencesKey("slidebar_dwell_ms_v1")
+    val KEY_DYNAMIC_APP_ACCENT: Preferences.Key<Boolean> = booleanPreferencesKey("dynamic_app_accent_v1")
+    val KEY_SLIDEBAR_TRANSITION_ANIM: Preferences.Key<Boolean> = booleanPreferencesKey("slidebar_transition_anim_v1")
+    val KEY_SLIDEBAR_HOME_BUTTON: Preferences.Key<Boolean> = booleanPreferencesKey("slidebar_home_button_v1")
+    val KEY_THUMB_ANCHOR_ENABLED: Preferences.Key<Boolean> = booleanPreferencesKey("thumb_anchor_enabled_v1")
 
     fun decodeConfig(prefs: Preferences): SwitcherConfig {
         val presetToken = prefs[KEY_SLIDE_PRESET]?.trim().orEmpty()
@@ -279,6 +287,16 @@ object SwitcherPreferencesCodec {
         val upAction = SlideVerticalAction.entries.firstOrNull { it.name == upToken }
             ?: SlideVerticalAction.CANCEL
 
+        val rawOpacity = prefs[KEY_OVERLAY_OPACITY]
+        val overlayOpacity = if (rawOpacity != null && rawOpacity.isFinite()) {
+            rawOpacity.coerceIn(SwitcherConfig.MIN_OVERLAY_OPACITY, SwitcherConfig.MAX_OVERLAY_OPACITY)
+        } else {
+            SwitcherConfig.DEFAULT_OVERLAY_OPACITY
+        }
+
+        val slidebarDwellMs = (prefs[KEY_SLIDEBAR_DWELL_MS] ?: SwitcherConfig.DEFAULT_SLIDEBAR_DWELL_MS)
+            .coerceIn(SwitcherConfig.MIN_SLIDEBAR_DWELL_MS, SwitcherConfig.MAX_SLIDEBAR_DWELL_MS)
+
         return SwitcherConfig(
             slidePreset = preset,
             swipeDownAction = downAction,
@@ -286,6 +304,12 @@ object SwitcherPreferencesCodec {
             liveSwitchingEnabled = prefs[KEY_LIVE_SWITCHING] ?: false,
             bottomUpOrder = prefs[KEY_BOTTOM_UP_ORDER] ?: false,
             quickFlipEnabled = prefs[KEY_QUICK_FLIP] ?: true,
+            overlayOpacity = overlayOpacity,
+            slidebarDwellMs = slidebarDwellMs,
+            dynamicAppAccentEnabled = prefs[KEY_DYNAMIC_APP_ACCENT] ?: true,
+            slidebarTransitionAnimationEnabled = prefs[KEY_SLIDEBAR_TRANSITION_ANIM] ?: true,
+            slidebarHomeButtonEnabled = prefs[KEY_SLIDEBAR_HOME_BUTTON] ?: true,
+            thumbAnchorEnabled = prefs[KEY_THUMB_ANCHOR_ENABLED] ?: true,
         )
     }
 
@@ -296,6 +320,12 @@ object SwitcherPreferencesCodec {
         prefs[KEY_LIVE_SWITCHING] = config.liveSwitchingEnabled
         prefs[KEY_BOTTOM_UP_ORDER] = config.bottomUpOrder
         prefs[KEY_QUICK_FLIP] = config.quickFlipEnabled
+        prefs[KEY_OVERLAY_OPACITY] = config.overlayOpacity
+        prefs[KEY_SLIDEBAR_DWELL_MS] = config.slidebarDwellMs
+        prefs[KEY_DYNAMIC_APP_ACCENT] = config.dynamicAppAccentEnabled
+        prefs[KEY_SLIDEBAR_TRANSITION_ANIM] = config.slidebarTransitionAnimationEnabled
+        prefs[KEY_SLIDEBAR_HOME_BUTTON] = config.slidebarHomeButtonEnabled
+        prefs[KEY_THUMB_ANCHOR_ENABLED] = config.thumbAnchorEnabled
     }
 }
 
@@ -448,6 +478,8 @@ internal class SwitcherOverlayView(
     private var lastMetricsDensity: Float = -1f
     private var lastMetricsMruAnchorItemIndex: Int = -1
     private var lastMetricsLatched: Boolean = false
+    private var lastMetricsShowHomeFooter: Boolean = true
+    private var lastMetricsThumbAnchorEnabled: Boolean = true
     private val backWavePath = Path()
     private val chevronPath = Path()
     private val closeGlyphPath = Path()
@@ -614,8 +646,21 @@ internal class SwitcherOverlayView(
     }
 
     fun applyVisualConfig(config: SwitcherConfig) {
-        if (visualConfig != config) {
+        val prev = visualConfig
+        if (prev != config) {
             visualConfig = config
+            if (prev.dynamicAppAccentEnabled != config.dynamicAppAccentEnabled && renderState.items.isNotEmpty()) {
+                refreshMemoryIcons(renderState.items, minOf(renderState.items.size, MAX_RENDER_ITEMS))
+            }
+            if (prev.slidebarHomeButtonEnabled != config.slidebarHomeButtonEnabled ||
+                prev.thumbAnchorEnabled != config.thumbAnchorEnabled
+            ) {
+                recomputeCachedSlidebarMetricsIfNeeded(renderState)
+            }
+            if (!config.slidebarTransitionAnimationEnabled && renderState.mode == SwitcherMode.SLIDEBAR) {
+                slidebarEntranceSpring.snapTo(1f)
+                slidebarExpandSpring.snapTo(if (viewportState.isLatchedInteractive) 1f else 0f)
+            }
             syncFrostedHaloNodeIfNeeded()
             syncGlassSpecularShaderIfNeeded()
             invalidate()
@@ -719,9 +764,13 @@ internal class SwitcherOverlayView(
         }
 
         if (prevMode != SwitcherMode.SLIDEBAR && state.mode == SwitcherMode.SLIDEBAR) {
-            slidebarEntranceSpring.snapTo(0f)
-            slidebarEntranceSpring.animateTo(1f)
-            startLocalAnimations()
+            if (visualConfig.slidebarTransitionAnimationEnabled) {
+                slidebarEntranceSpring.snapTo(0f)
+                slidebarEntranceSpring.animateTo(1f)
+                startLocalAnimations()
+            } else {
+                slidebarEntranceSpring.snapTo(1f)
+            }
         } else if (state.mode == SwitcherMode.HIDDEN) {
             slidebarEntranceSpring.snapTo(0f)
             slidebarExpandSpring.snapTo(0f)
@@ -747,8 +796,13 @@ internal class SwitcherOverlayView(
             vpTop = m.mruViewportTopPx
             vpBottom = m.mruViewportBottomPx
         } else {
+            val footerH = if (visualConfig.slidebarHomeButtonEnabled) {
+                SlidebarGeometryMath.HOME_FOOTER_HEIGHT_DP * d
+            } else {
+                0f
+            }
             vpTop = viewport.capsuleTopPx + SlidebarGeometryMath.CAPSULE_PADDING_VERTICAL_DP * d
-            vpBottom = (viewport.capsuleBottomPx - SlidebarGeometryMath.HOME_FOOTER_HEIGHT_DP * d -
+            vpBottom = (viewport.capsuleBottomPx - footerH -
                 SlidebarGeometryMath.CAPSULE_PADDING_VERTICAL_DP * d).coerceAtLeast(vpTop)
         }
         val vpH = (vpBottom - vpTop).roundToInt().coerceAtLeast(1)
@@ -802,9 +856,14 @@ internal class SwitcherOverlayView(
         lastBottomOverscrollPull = viewport.bottomOverscrollPull
 
         if (renderState.mode == SwitcherMode.SLIDEBAR) {
-            slidebarExpandSpring.animateTo(if (viewport.isLatchedInteractive) 1f else 0f)
-            if (slidebarExpandSpring.isActive) {
-                startLocalAnimations()
+            val targetExpand = if (viewport.isLatchedInteractive) 1f else 0f
+            if (visualConfig.slidebarTransitionAnimationEnabled) {
+                slidebarExpandSpring.animateTo(targetExpand)
+                if (slidebarExpandSpring.isActive) {
+                    startLocalAnimations()
+                }
+            } else {
+                slidebarExpandSpring.snapTo(targetExpand)
             }
         } else if (renderState.mode == SwitcherMode.HIDDEN) {
             slidebarExpandSpring.snapTo(0f)
@@ -838,6 +897,8 @@ internal class SwitcherOverlayView(
         val d = density
         val mruAnchor = viewportState.mruAnchorItemIndex
         val isLatched = viewportState.isLatchedInteractive
+        val showHomeFooter = visualConfig.slidebarHomeButtonEnabled
+        val thumbAnchorEnabled = visualConfig.thumbAnchorEnabled
         val sameInputs = lastMetricsEdge == state.activeEdge &&
             lastMetricsItems === state.items &&
             lastMetricsAnchorY == state.anchorY &&
@@ -846,7 +907,9 @@ internal class SwitcherOverlayView(
             lastMetricsHeight == h &&
             lastMetricsDensity == d &&
             lastMetricsMruAnchorItemIndex == mruAnchor &&
-            lastMetricsLatched == isLatched
+            lastMetricsLatched == isLatched &&
+            lastMetricsShowHomeFooter == showHomeFooter &&
+            lastMetricsThumbAnchorEnabled == thumbAnchorEnabled
         if (sameInputs) return
 
         lastMetricsEdge = state.activeEdge
@@ -858,6 +921,8 @@ internal class SwitcherOverlayView(
         lastMetricsDensity = d
         lastMetricsMruAnchorItemIndex = mruAnchor
         lastMetricsLatched = isLatched
+        lastMetricsShowHomeFooter = showHomeFooter
+        lastMetricsThumbAnchorEnabled = thumbAnchorEnabled
 
         cachedSlidebarMetrics = SlidebarGeometryMath.computeMetrics(
             edge = state.activeEdge,
@@ -868,6 +933,8 @@ internal class SwitcherOverlayView(
             density = d,
             mruAnchorItemIndex = mruAnchor,
             isLatched = isLatched,
+            showHomeFooter = showHomeFooter,
+            thumbAnchorEnabled = thumbAnchorEnabled,
         )
     }
 
@@ -880,10 +947,14 @@ internal class SwitcherOverlayView(
         quickFlipFlashStartMs = SystemClock.uptimeMillis()
         quickFlipFlashEdge = edge
         quickFlipFlashAnchorY = if (height > 0) height * 0.45f else 900f
-        val cachedAccent = iconPackRepoProvider()
-            ?.peekMemoryIcon(targetItem.packageName, targetItem.activityName)
-            ?.accentColorArgb
-        quickFlipFlashAccent = targetItem.accentColorArgb ?: cachedAccent ?: sysPrimary
+        quickFlipFlashAccent = if (visualConfig.dynamicAppAccentEnabled) {
+            val cachedAccent = iconPackRepoProvider()
+                ?.peekMemoryIcon(targetItem.packageName, targetItem.activityName)
+                ?.accentColorArgb
+            targetItem.accentColorArgb ?: cachedAccent ?: sysPrimary
+        } else {
+            sysPrimary
+        }
         startLocalAnimations()
         invalidate()
     }
@@ -942,6 +1013,8 @@ internal class SwitcherOverlayView(
         lastMetricsDensity = -1f
         lastMetricsMruAnchorItemIndex = -1
         lastMetricsLatched = false
+        lastMetricsShowHomeFooter = true
+        lastMetricsThumbAnchorEnabled = true
         lastEdgeEffectWidth = -1
         topEdgeEffect.finish()
         bottomEdgeEffect.finish()
@@ -993,17 +1066,25 @@ internal class SwitcherOverlayView(
 
         // 3. Slide / Morphing / Slidebar
         val state = renderState
+        val configOpacity = visualConfig.overlayOpacity.coerceIn(
+            SwitcherConfig.MIN_OVERLAY_OPACITY,
+            SwitcherConfig.MAX_OVERLAY_OPACITY,
+        )
         when (state.mode) {
             SwitcherMode.HIDDEN -> Unit
             SwitcherMode.SLIDE -> drawSlideCard(canvas, w, h, d, state, morph = 0f)
             SwitcherMode.MORPHING_TO_SLIDEBAR -> drawMorphingTransition(canvas, w, h, d, state)
             SwitcherMode.SLIDEBAR -> {
-                val entrance = slidebarEntranceSpring.value.coerceIn(0f, 1f)
+                val entrance = if (visualConfig.slidebarTransitionAnimationEnabled) {
+                    slidebarEntranceSpring.value.coerceIn(0f, 1f)
+                } else {
+                    1f
+                }
                 val slideOffsetPx = (1f - entrance) * 20f * d *
                     (if (state.activeEdge == EdgeSide.LEFT) -1f else 1f)
                 val slideSave = canvas.save()
                 canvas.translate(slideOffsetPx, 0f)
-                drawSlidebarCapsule(canvas, w, h, d, state, alphaFraction = entrance)
+                drawSlidebarCapsule(canvas, w, h, d, state, alphaFraction = entrance * configOpacity)
                 canvas.restoreToCount(slideSave)
             }
         }
@@ -1127,10 +1208,21 @@ internal class SwitcherOverlayView(
         state: SwitcherRenderState,
     ) {
         val m = state.morphProgress.coerceIn(0f, 1f)
+        val op = visualConfig.overlayOpacity.coerceIn(
+            SwitcherConfig.MIN_OVERLAY_OPACITY,
+            SwitcherConfig.MAX_OVERLAY_OPACITY,
+        )
         if (m < 0.5f) {
             drawSlideCard(canvas, screenW, screenH, d, state, morph = m)
         } else {
-            drawSlidebarCapsule(canvas, screenW, screenH, d, state, alphaFraction = ((m - 0.35f) / 0.65f).coerceIn(0f, 1f))
+            drawSlidebarCapsule(
+                canvas,
+                screenW,
+                screenH,
+                d,
+                state,
+                alphaFraction = ((m - 0.35f) / 0.65f).coerceIn(0f, 1f) * op,
+            )
         }
     }
 
@@ -1156,6 +1248,10 @@ internal class SwitcherOverlayView(
             cardRectF.set(slideRectF)
         }
 
+        val op = visualConfig.overlayOpacity.coerceIn(
+            SwitcherConfig.MIN_OVERLAY_OPACITY,
+            SwitcherConfig.MAX_OVERLAY_OPACITY,
+        )
         val closeP = state.closeGestureProgress.coerceIn(0f, 1f)
         val idx = state.selectedIndex
         val item = state.items.getOrNull(idx)
@@ -1176,7 +1272,10 @@ internal class SwitcherOverlayView(
             val blendedBg = blendArgb(baseBg, sysErrorContainer, closeP)
             fillPaint.color = blendedBg
             if (preset == SlideVisualPreset.PURE_ICON) {
-                fillPaint.alpha = (maxOf(closeP, morph) * 235f).roundToInt().coerceIn(0, 255)
+                fillPaint.alpha = (maxOf(closeP, morph) * 235f * op).roundToInt().coerceIn(0, 255)
+            } else {
+                val baseAlpha = (blendedBg ushr 24) and 0xFF
+                fillPaint.alpha = (baseAlpha * op).roundToInt().coerceIn(0, 255)
             }
             canvas.drawRoundRect(cardRectF, cardRadius, cardRadius, fillPaint)
             fillPaint.alpha = 255
@@ -1189,13 +1288,14 @@ internal class SwitcherOverlayView(
                 if (canvas.isHardwareAccelerated && frostedHaloSizePx > 0) {
                     val hx = cardRectF.centerX() - frostedHaloSizePx * 0.5f
                     val hy = cardRectF.centerY() - frostedHaloSizePx * 0.5f
+                    frostedHaloNode.alpha = op
                     val haloSave = canvas.save()
                     canvas.translate(hx, hy)
                     canvas.drawRenderNode(frostedHaloNode)
                     canvas.restoreToCount(haloSave)
                 } else {
                     fillPaint.color = accent
-                    fillPaint.alpha = 46
+                    fillPaint.alpha = (46f * op).roundToInt().coerceIn(0, 255)
                     canvas.drawCircle(cardRectF.centerX(), cardRectF.centerY() - 10f * d, 52f * d, fillPaint)
                     fillPaint.alpha = 255
                 }
@@ -1211,13 +1311,15 @@ internal class SwitcherOverlayView(
                     glassSpecularMatrix.postTranslate(cardRectF.left, cardRectF.top)
                     specShader.setLocalMatrix(glassSpecularMatrix)
                     strokePaint.shader = specShader
+                    strokePaint.alpha = (255f * op).roundToInt().coerceIn(0, 255)
                     strokePaint.strokeWidth = 1.5f * d
                     canvas.drawRoundRect(cardRectF, cardRadius, cardRadius, strokePaint)
                     strokePaint.shader = null
+                    strokePaint.alpha = 255
                 }
             } else if (preset == SlideVisualPreset.MATERIAL_YOU_TONAL) {
                 strokePaint.color = blendArgb(accent, sysOnErrorContainer, closeP)
-                strokePaint.alpha = 110
+                strokePaint.alpha = (110f * op).roundToInt().coerceIn(0, 255)
                 strokePaint.strokeWidth = 1.25f * d
                 canvas.drawRoundRect(cardRectF, cardRadius, cardRadius, strokePaint)
                 strokePaint.alpha = 255
@@ -1225,12 +1327,12 @@ internal class SwitcherOverlayView(
         } else {
             // Pure Icon soft radial glow behind floating icon
             fillPaint.color = accent
-            fillPaint.alpha = 48
+            fillPaint.alpha = (48f * op).roundToInt().coerceIn(0, 255)
             canvas.drawCircle(cardRectF.centerX(), cardRectF.centerY() - 10f * d, 52f * d, fillPaint)
             fillPaint.alpha = 255
         }
 
-        val contentAlpha = (1f - morph * 0.85f).coerceIn(0f, 1f)
+        val contentAlpha = ((1f - morph * 0.85f) * op).coerceIn(0f, 1f)
         if (contentAlpha <= 0.02f) return
 
         // 4-dot MRU position indicator at top of Slide
@@ -1556,62 +1658,64 @@ internal class SwitcherOverlayView(
         }
 
         // Section C: Fixed Home anchor at bottom of Slidebar
-        val homeTop = metrics.homeFooterTopPx
-        dividerPaint.color = sysOutlineVariant
-        dividerPaint.strokeWidth = 1f * d
-        dividerPaint.alpha = (160f * alphaFraction).roundToInt()
-        canvas.drawLine(visualLeft + 12f * d, homeTop, visualRight - 12f * d, homeTop, dividerPaint)
-        dividerPaint.alpha = 255
+        if (metrics.homeFooterHeightPx > 0f) {
+            val homeTop = metrics.homeFooterTopPx
+            dividerPaint.color = sysOutlineVariant
+            dividerPaint.strokeWidth = 1f * d
+            dividerPaint.alpha = (160f * alphaFraction).roundToInt()
+            canvas.drawLine(visualLeft + 12f * d, homeTop, visualRight - 12f * d, homeTop, dividerPaint)
+            dividerPaint.alpha = 255
 
-        val homeCy = (homeTop + vp.capsuleBottomPx) * 0.5f
-        val homeSave = canvas.save()
-        clipRectF.set(visualLeft, homeTop, visualRight, vp.capsuleBottomPx)
-        canvas.clipRect(clipRectF)
-        if (vp.isHomeAnchorSelected) {
-            if (showRowLabels) {
-                pillRectF.set(visualLeft + 8f * d, homeCy - 21f * d, visualRight - 8f * d, homeCy + 21f * d)
+            val homeCy = (homeTop + vp.capsuleBottomPx) * 0.5f
+            val homeSave = canvas.save()
+            clipRectF.set(visualLeft, homeTop, visualRight, vp.capsuleBottomPx)
+            canvas.clipRect(clipRectF)
+            if (vp.isHomeAnchorSelected) {
+                if (showRowLabels) {
+                    pillRectF.set(visualLeft + 8f * d, homeCy - 21f * d, visualRight - 8f * d, homeCy + 21f * d)
+                    fillPaint.color = sysPrimaryContainer
+                    fillPaint.alpha = (180f * labelAlpha).roundToInt().coerceIn(0, 255)
+                    canvas.drawRoundRect(pillRectF, 14f * d, 14f * d, fillPaint)
+                    fillPaint.alpha = 255
+                }
                 fillPaint.color = sysPrimaryContainer
-                fillPaint.alpha = (180f * labelAlpha).roundToInt().coerceIn(0, 255)
-                canvas.drawRoundRect(pillRectF, 14f * d, 14f * d, fillPaint)
+                fillPaint.alpha = (220f * alphaFraction).roundToInt()
+                canvas.drawCircle(iconCx, homeCy, 21f * d, fillPaint)
                 fillPaint.alpha = 255
             }
-            fillPaint.color = sysPrimaryContainer
-            fillPaint.alpha = (220f * alphaFraction).roundToInt()
-            canvas.drawCircle(iconCx, homeCy, 21f * d, fillPaint)
-            fillPaint.alpha = 255
-        }
-        drawHomeIcon(
-            canvas = canvas,
-            cx = iconCx,
-            cy = homeCy,
-            radius = 10.5f * d,
-            color = if (vp.isHomeAnchorSelected) sysOnPrimaryContainer else sysOnSurface,
-            d = d,
-            alphaFraction = alphaFraction,
-        )
-        if (showRowLabels) {
-            drawSlidebarRowLabel(
+            drawHomeIcon(
                 canvas = canvas,
-                text = latchedHomeLabel,
-                textX = rowTextX,
-                baselineY = homeCy + rowTextBaselineOffset,
-                isSelected = vp.isHomeAnchorSelected,
-                labelAlpha = labelAlpha,
-            )
-        }
-        canvas.restoreToCount(homeSave)
-
-        if (vp.isHomeAnchorSelected && pillAlpha > 0.01f) {
-            drawLateralNamePill(
-                canvas = canvas,
-                edge = state.activeEdge,
-                capsuleLeft = visualLeft,
-                capsuleRight = visualRight,
-                centerY = homeCy,
-                text = LABEL_HOME,
+                cx = iconCx,
+                cy = homeCy,
+                radius = 10.5f * d,
+                color = if (vp.isHomeAnchorSelected) sysOnPrimaryContainer else sysOnSurface,
                 d = d,
-                alphaFraction = pillAlpha,
+                alphaFraction = alphaFraction,
             )
+            if (showRowLabels) {
+                drawSlidebarRowLabel(
+                    canvas = canvas,
+                    text = latchedHomeLabel,
+                    textX = rowTextX,
+                    baselineY = homeCy + rowTextBaselineOffset,
+                    isSelected = vp.isHomeAnchorSelected,
+                    labelAlpha = labelAlpha,
+                )
+            }
+            canvas.restoreToCount(homeSave)
+
+            if (vp.isHomeAnchorSelected && pillAlpha > 0.01f) {
+                drawLateralNamePill(
+                    canvas = canvas,
+                    edge = state.activeEdge,
+                    capsuleLeft = visualLeft,
+                    capsuleRight = visualRight,
+                    centerY = homeCy,
+                    text = LABEL_HOME,
+                    d = d,
+                    alphaFraction = pillAlpha,
+                )
+            }
         }
     }
 
@@ -1925,7 +2029,11 @@ internal class SwitcherOverlayView(
             val item = items[i]
             val cachedPrimary = repo?.peekMemoryIcon(item.packageName, item.activityName)
             primaryBitmaps[i] = cachedPrimary?.bitmap
-            itemAccentColors[i] = item.accentColorArgb ?: cachedPrimary?.accentColorArgb ?: sysPrimary
+            itemAccentColors[i] = if (visualConfig.dynamicAppAccentEnabled) {
+                item.accentColorArgb ?: cachedPrimary?.accentColorArgb ?: sysPrimary
+            } else {
+                sysPrimary
+            }
             if (cachedPrimary == null && repo != null && requestedPrewarmPackages.add(item.packageName)) {
                 coroutineScope.launch {
                     val resolved = runCatching { repo.resolveAppIcon(item.packageName, item.activityName) }.getOrNull()

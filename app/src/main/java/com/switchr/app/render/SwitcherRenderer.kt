@@ -46,7 +46,22 @@ class SwitcherConfig private constructor(
     val liveSwitchingEnabled: Boolean,
     val bottomUpOrder: Boolean,
     val quickFlipEnabled: Boolean,
+    val overlayOpacity: Float,
+    val slidebarDwellMs: Long,
+    val dynamicAppAccentEnabled: Boolean,
+    val slidebarTransitionAnimationEnabled: Boolean,
+    val slidebarHomeButtonEnabled: Boolean,
+    val thumbAnchorEnabled: Boolean,
 ) {
+    init {
+        require(overlayOpacity.isFinite() && overlayOpacity in MIN_OVERLAY_OPACITY..MAX_OVERLAY_OPACITY) {
+            "overlayOpacity ($overlayOpacity) must be finite and in $MIN_OVERLAY_OPACITY..$MAX_OVERLAY_OPACITY"
+        }
+        require(slidebarDwellMs in MIN_SLIDEBAR_DWELL_MS..MAX_SLIDEBAR_DWELL_MS) {
+            "slidebarDwellMs ($slidebarDwellMs) must be in $MIN_SLIDEBAR_DWELL_MS..$MAX_SLIDEBAR_DWELL_MS"
+        }
+    }
+
     fun copy(
         slidePreset: SlideVisualPreset = this.slidePreset,
         swipeDownAction: SlideVerticalAction = this.swipeDownAction,
@@ -54,6 +69,12 @@ class SwitcherConfig private constructor(
         liveSwitchingEnabled: Boolean = this.liveSwitchingEnabled,
         bottomUpOrder: Boolean = this.bottomUpOrder,
         quickFlipEnabled: Boolean = this.quickFlipEnabled,
+        overlayOpacity: Float = this.overlayOpacity,
+        slidebarDwellMs: Long = this.slidebarDwellMs,
+        dynamicAppAccentEnabled: Boolean = this.dynamicAppAccentEnabled,
+        slidebarTransitionAnimationEnabled: Boolean = this.slidebarTransitionAnimationEnabled,
+        slidebarHomeButtonEnabled: Boolean = this.slidebarHomeButtonEnabled,
+        thumbAnchorEnabled: Boolean = this.thumbAnchorEnabled,
     ): SwitcherConfig = invoke(
         slidePreset = slidePreset,
         swipeDownAction = swipeDownAction,
@@ -61,6 +82,12 @@ class SwitcherConfig private constructor(
         liveSwitchingEnabled = liveSwitchingEnabled,
         bottomUpOrder = bottomUpOrder,
         quickFlipEnabled = quickFlipEnabled,
+        overlayOpacity = overlayOpacity,
+        slidebarDwellMs = slidebarDwellMs,
+        dynamicAppAccentEnabled = dynamicAppAccentEnabled,
+        slidebarTransitionAnimationEnabled = slidebarTransitionAnimationEnabled,
+        slidebarHomeButtonEnabled = slidebarHomeButtonEnabled,
+        thumbAnchorEnabled = thumbAnchorEnabled,
     )
 
     override fun equals(other: Any?): Boolean {
@@ -71,7 +98,13 @@ class SwitcherConfig private constructor(
             swipeUpAction == other.swipeUpAction &&
             liveSwitchingEnabled == other.liveSwitchingEnabled &&
             bottomUpOrder == other.bottomUpOrder &&
-            quickFlipEnabled == other.quickFlipEnabled
+            quickFlipEnabled == other.quickFlipEnabled &&
+            overlayOpacity == other.overlayOpacity &&
+            slidebarDwellMs == other.slidebarDwellMs &&
+            dynamicAppAccentEnabled == other.dynamicAppAccentEnabled &&
+            slidebarTransitionAnimationEnabled == other.slidebarTransitionAnimationEnabled &&
+            slidebarHomeButtonEnabled == other.slidebarHomeButtonEnabled &&
+            thumbAnchorEnabled == other.thumbAnchorEnabled
     }
 
     override fun hashCode(): Int {
@@ -81,15 +114,33 @@ class SwitcherConfig private constructor(
         result = 31 * result + liveSwitchingEnabled.hashCode()
         result = 31 * result + bottomUpOrder.hashCode()
         result = 31 * result + quickFlipEnabled.hashCode()
+        result = 31 * result + overlayOpacity.hashCode()
+        result = 31 * result + slidebarDwellMs.hashCode()
+        result = 31 * result + dynamicAppAccentEnabled.hashCode()
+        result = 31 * result + slidebarTransitionAnimationEnabled.hashCode()
+        result = 31 * result + slidebarHomeButtonEnabled.hashCode()
+        result = 31 * result + thumbAnchorEnabled.hashCode()
         return result
     }
 
     override fun toString(): String =
         "SwitcherConfig(slidePreset=$slidePreset, swipeDownAction=$swipeDownAction, " +
             "swipeUpAction=$swipeUpAction, liveSwitchingEnabled=$liveSwitchingEnabled, " +
-            "bottomUpOrder=$bottomUpOrder, quickFlipEnabled=$quickFlipEnabled)"
+            "bottomUpOrder=$bottomUpOrder, quickFlipEnabled=$quickFlipEnabled, " +
+            "overlayOpacity=$overlayOpacity, slidebarDwellMs=$slidebarDwellMs, " +
+            "dynamicAppAccentEnabled=$dynamicAppAccentEnabled, " +
+            "slidebarTransitionAnimationEnabled=$slidebarTransitionAnimationEnabled, " +
+            "slidebarHomeButtonEnabled=$slidebarHomeButtonEnabled, " +
+            "thumbAnchorEnabled=$thumbAnchorEnabled)"
 
     companion object {
+        const val MIN_OVERLAY_OPACITY: Float = 0.40f
+        const val MAX_OVERLAY_OPACITY: Float = 1.0f
+        const val DEFAULT_OVERLAY_OPACITY: Float = 1.0f
+        const val MIN_SLIDEBAR_DWELL_MS: Long = 180L
+        const val MAX_SLIDEBAR_DWELL_MS: Long = 800L
+        const val DEFAULT_SLIDEBAR_DWELL_MS: Long = 320L
+
         operator fun invoke(
             slidePreset: SlideVisualPreset = SlideVisualPreset.MATERIAL_YOU_TONAL,
             swipeDownAction: SlideVerticalAction = SlideVerticalAction.HOME,
@@ -97,6 +148,12 @@ class SwitcherConfig private constructor(
             liveSwitchingEnabled: Boolean = false,
             bottomUpOrder: Boolean = false,
             quickFlipEnabled: Boolean = true,
+            overlayOpacity: Float = DEFAULT_OVERLAY_OPACITY,
+            slidebarDwellMs: Long = DEFAULT_SLIDEBAR_DWELL_MS,
+            dynamicAppAccentEnabled: Boolean = true,
+            slidebarTransitionAnimationEnabled: Boolean = true,
+            slidebarHomeButtonEnabled: Boolean = true,
+            thumbAnchorEnabled: Boolean = true,
         ): SwitcherConfig = SwitcherConfig(
             slidePreset = slidePreset,
             swipeDownAction = swipeDownAction,
@@ -104,6 +161,12 @@ class SwitcherConfig private constructor(
             liveSwitchingEnabled = liveSwitchingEnabled,
             bottomUpOrder = bottomUpOrder,
             quickFlipEnabled = quickFlipEnabled,
+            overlayOpacity = overlayOpacity,
+            slidebarDwellMs = slidebarDwellMs,
+            dynamicAppAccentEnabled = dynamicAppAccentEnabled,
+            slidebarTransitionAnimationEnabled = slidebarTransitionAnimationEnabled,
+            slidebarHomeButtonEnabled = slidebarHomeButtonEnabled,
+            thumbAnchorEnabled = thumbAnchorEnabled,
         )
     }
 }

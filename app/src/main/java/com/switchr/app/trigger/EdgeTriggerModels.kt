@@ -786,3 +786,185 @@ class EdgeTriggerDiagnosticsState private constructor(
         )
     }
 }
+
+/**
+ * Immutable persisted configuration owned by EdgeTriggerConfigRepository (disjoint from MRU-owned
+ * appExclusions and pinnedSetBinding).
+ */
+class EdgeTriggerPersistedState private constructor(
+    val leftEdgeRole: EdgeRole,
+    val rightEdgeRole: EdgeRole,
+    val portraitProfile: OrientationTriggerProfile,
+    val landscapeProfile: OrientationTriggerProfile,
+    val imeBehavior: ImeBehavior,
+    val imeBackGapDp: Int,
+    val autoHideInFullscreen: Boolean,
+    val autoPauseInLandscape: Boolean,
+    val coexistenceMode: BackCoexistenceMode,
+    val extendedBackDelegationMode: ExtendedBackDelegationMode,
+    val requestSystemGestureExclusion: Boolean,
+    val diagnosticOverlayVisible: Boolean,
+    val onboardingCompleted: Boolean,
+) {
+    init {
+        require(imeBackGapDp in 0..EdgeTriggerConfig.MAX_IME_BACK_GAP_DP) {
+            "imeBackGapDp ($imeBackGapDp) must be in 0..${EdgeTriggerConfig.MAX_IME_BACK_GAP_DP}"
+        }
+    }
+
+    fun applyToConfig(base: EdgeTriggerConfig): EdgeTriggerConfig = base.copy(
+        leftEdge = base.leftEdge.copy(role = leftEdgeRole),
+        rightEdge = base.rightEdge.copy(role = rightEdgeRole),
+        portraitProfile = portraitProfile,
+        landscapeProfile = landscapeProfile,
+        imeBehavior = imeBehavior,
+        imeBackGapDp = imeBackGapDp,
+        autoHideInFullscreen = autoHideInFullscreen,
+        autoPauseInLandscape = autoPauseInLandscape,
+        coexistenceMode = coexistenceMode,
+        extendedBackDelegationMode = extendedBackDelegationMode,
+        requestSystemGestureExclusion = requestSystemGestureExclusion,
+        diagnosticOverlayVisible = diagnosticOverlayVisible,
+    )
+
+    fun copy(
+        leftEdgeRole: EdgeRole = this.leftEdgeRole,
+        rightEdgeRole: EdgeRole = this.rightEdgeRole,
+        portraitProfile: OrientationTriggerProfile = this.portraitProfile,
+        landscapeProfile: OrientationTriggerProfile = this.landscapeProfile,
+        imeBehavior: ImeBehavior = this.imeBehavior,
+        imeBackGapDp: Int = this.imeBackGapDp,
+        autoHideInFullscreen: Boolean = this.autoHideInFullscreen,
+        autoPauseInLandscape: Boolean = this.autoPauseInLandscape,
+        coexistenceMode: BackCoexistenceMode = this.coexistenceMode,
+        extendedBackDelegationMode: ExtendedBackDelegationMode = this.extendedBackDelegationMode,
+        requestSystemGestureExclusion: Boolean = this.requestSystemGestureExclusion,
+        diagnosticOverlayVisible: Boolean = this.diagnosticOverlayVisible,
+        onboardingCompleted: Boolean = this.onboardingCompleted,
+    ): EdgeTriggerPersistedState = invoke(
+        leftEdgeRole = leftEdgeRole,
+        rightEdgeRole = rightEdgeRole,
+        portraitProfile = portraitProfile,
+        landscapeProfile = landscapeProfile,
+        imeBehavior = imeBehavior,
+        imeBackGapDp = imeBackGapDp,
+        autoHideInFullscreen = autoHideInFullscreen,
+        autoPauseInLandscape = autoPauseInLandscape,
+        coexistenceMode = coexistenceMode,
+        extendedBackDelegationMode = extendedBackDelegationMode,
+        requestSystemGestureExclusion = requestSystemGestureExclusion,
+        diagnosticOverlayVisible = diagnosticOverlayVisible,
+        onboardingCompleted = onboardingCompleted,
+    )
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is EdgeTriggerPersistedState) return false
+        return leftEdgeRole == other.leftEdgeRole &&
+            rightEdgeRole == other.rightEdgeRole &&
+            portraitProfile == other.portraitProfile &&
+            landscapeProfile == other.landscapeProfile &&
+            imeBehavior == other.imeBehavior &&
+            imeBackGapDp == other.imeBackGapDp &&
+            autoHideInFullscreen == other.autoHideInFullscreen &&
+            autoPauseInLandscape == other.autoPauseInLandscape &&
+            coexistenceMode == other.coexistenceMode &&
+            extendedBackDelegationMode == other.extendedBackDelegationMode &&
+            requestSystemGestureExclusion == other.requestSystemGestureExclusion &&
+            diagnosticOverlayVisible == other.diagnosticOverlayVisible &&
+            onboardingCompleted == other.onboardingCompleted
+    }
+
+    override fun hashCode(): Int {
+        var result = leftEdgeRole.hashCode()
+        result = 31 * result + rightEdgeRole.hashCode()
+        result = 31 * result + portraitProfile.hashCode()
+        result = 31 * result + landscapeProfile.hashCode()
+        result = 31 * result + imeBehavior.hashCode()
+        result = 31 * result + imeBackGapDp
+        result = 31 * result + autoHideInFullscreen.hashCode()
+        result = 31 * result + autoPauseInLandscape.hashCode()
+        result = 31 * result + coexistenceMode.hashCode()
+        result = 31 * result + extendedBackDelegationMode.hashCode()
+        result = 31 * result + requestSystemGestureExclusion.hashCode()
+        result = 31 * result + diagnosticOverlayVisible.hashCode()
+        result = 31 * result + onboardingCompleted.hashCode()
+        return result
+    }
+
+    override fun toString(): String =
+        "EdgeTriggerPersistedState(leftEdgeRole=$leftEdgeRole, rightEdgeRole=$rightEdgeRole, " +
+            "portraitProfile=$portraitProfile, landscapeProfile=$landscapeProfile, " +
+            "imeBehavior=$imeBehavior, imeBackGapDp=$imeBackGapDp, " +
+            "autoHideInFullscreen=$autoHideInFullscreen, autoPauseInLandscape=$autoPauseInLandscape, " +
+            "coexistenceMode=$coexistenceMode, extendedBackDelegationMode=$extendedBackDelegationMode, " +
+            "requestSystemGestureExclusion=$requestSystemGestureExclusion, " +
+            "diagnosticOverlayVisible=$diagnosticOverlayVisible, onboardingCompleted=$onboardingCompleted)"
+
+    companion object {
+        fun fromConfig(
+            config: EdgeTriggerConfig,
+            onboardingCompleted: Boolean = false,
+        ): EdgeTriggerPersistedState = invoke(
+            leftEdgeRole = config.leftEdge.role,
+            rightEdgeRole = config.rightEdge.role,
+            portraitProfile = config.portraitProfile,
+            landscapeProfile = config.landscapeProfile,
+            imeBehavior = config.imeBehavior,
+            imeBackGapDp = config.imeBackGapDp,
+            autoHideInFullscreen = config.autoHideInFullscreen,
+            autoPauseInLandscape = config.autoPauseInLandscape,
+            coexistenceMode = config.coexistenceMode,
+            extendedBackDelegationMode = config.extendedBackDelegationMode,
+            requestSystemGestureExclusion = config.requestSystemGestureExclusion,
+            diagnosticOverlayVisible = config.diagnosticOverlayVisible,
+            onboardingCompleted = onboardingCompleted,
+        )
+
+        operator fun invoke(
+            leftEdgeRole: EdgeRole = EdgeRole.SLIDE,
+            rightEdgeRole: EdgeRole = EdgeRole.SLIDE,
+            portraitProfile: OrientationTriggerProfile = OrientationTriggerProfile(
+                topOffsetFraction = OrientationTriggerProfile.DEFAULT_PORTRAIT_TOP_OFFSET_FRACTION,
+            ),
+            landscapeProfile: OrientationTriggerProfile = OrientationTriggerProfile(
+                topOffsetFraction = OrientationTriggerProfile.DEFAULT_LANDSCAPE_TOP_OFFSET_FRACTION,
+            ),
+            imeBehavior: ImeBehavior = ImeBehavior.TRIM_ABOVE_IME,
+            imeBackGapDp: Int = EdgeTriggerConfig.DEFAULT_IME_BACK_GAP_DP,
+            autoHideInFullscreen: Boolean = true,
+            autoPauseInLandscape: Boolean = false,
+            coexistenceMode: BackCoexistenceMode = BackCoexistenceMode.STANDARD_200DP_CAP,
+            extendedBackDelegationMode: ExtendedBackDelegationMode = ExtendedBackDelegationMode.BOTH_EDGES,
+            requestSystemGestureExclusion: Boolean = true,
+            diagnosticOverlayVisible: Boolean = false,
+            onboardingCompleted: Boolean = false,
+        ): EdgeTriggerPersistedState = EdgeTriggerPersistedState(
+            leftEdgeRole = leftEdgeRole,
+            rightEdgeRole = rightEdgeRole,
+            portraitProfile = portraitProfile,
+            landscapeProfile = landscapeProfile,
+            imeBehavior = imeBehavior,
+            imeBackGapDp = imeBackGapDp,
+            autoHideInFullscreen = autoHideInFullscreen,
+            autoPauseInLandscape = autoPauseInLandscape,
+            coexistenceMode = coexistenceMode,
+            extendedBackDelegationMode = extendedBackDelegationMode,
+            requestSystemGestureExclusion = requestSystemGestureExclusion,
+            diagnosticOverlayVisible = diagnosticOverlayVisible,
+            onboardingCompleted = onboardingCompleted,
+        )
+    }
+}
+
+data class EdgeTriggerPersistenceSnapshot(
+    val isHydrated: Boolean = false,
+    val isPersistenceDegraded: Boolean = false,
+    val onboardingCompleted: Boolean = false,
+)
+
+sealed interface EdgeTriggerMutationResult {
+    data object Committed : EdgeTriggerMutationResult
+    data class ValidationRejected(val reason: String) : EdgeTriggerMutationResult
+    data class PersistenceFailed(val reason: String) : EdgeTriggerMutationResult
+}

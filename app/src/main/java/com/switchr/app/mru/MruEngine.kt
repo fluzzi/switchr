@@ -8,6 +8,7 @@ import com.switchr.app.trigger.PinnedSetBinding
 import com.switchr.app.trigger.PinnedSetSlot
 import com.switchr.app.trigger.WindowKind
 import com.switchr.app.trigger.WindowSnapshotAnalyzer
+import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -369,6 +370,51 @@ class MruEngine(
                 current.copy(pinnedApps = pinnedApps)
             },
         )
+
+    suspend fun reorderPinnedSlot(
+        slot: PinnedSetSlot,
+        fromIndex: Int,
+        toIndex: Int,
+    ): MruMutationResult = commitConfigMutationLocked(
+        validateCandidate = {
+            val items = committedState.pinnedApps.itemsForSlot(slot)
+            if (fromIndex !in items.indices || toIndex !in items.indices) {
+                "pinned_index_out_of_bounds"
+            } else {
+                null
+            }
+        },
+        transform = { current ->
+            val items = current.pinnedApps.itemsForSlot(slot)
+            if (fromIndex == toIndex) {
+                current
+            } else {
+                val mutable = items.toMutableList()
+                val moved = mutable.removeAt(fromIndex)
+                mutable.add(toIndex, moved)
+                current.copy(pinnedApps = current.pinnedApps.withSlot(slot, mutable))
+            }
+        },
+    )
+
+    suspend fun replacePinnedSlot(
+        slot: PinnedSetSlot,
+        orderedItems: List<PinnedItemSpec>,
+    ): MruMutationResult {
+        val defensiveItems = java.util.List.copyOf(orderedItems)
+        return commitConfigMutationLocked(
+            validateCandidate = {
+                if (defensiveItems.any(::isExcludedFromPinning)) {
+                    "home_or_own_package_not_pinnable"
+                } else {
+                    null
+                }
+            },
+            transform = { current ->
+                current.copy(pinnedApps = current.pinnedApps.withSlot(slot, defensiveItems))
+            },
+        )
+    }
 
     suspend fun setPinnedSetBinding(binding: PinnedSetBinding): MruMutationResult =
         commitConfigMutationLocked { current ->
@@ -978,6 +1024,11 @@ class MruEngine(
             accentColorsByPackage = cachedAccentColorsByPackage,
         )
 
+        val sortedLaunchableApps = catalogMap.values.sortedWith(
+            compareBy<LaunchableAppInfo> { it.label.lowercase(Locale.ROOT) }
+                .thenBy { it.packageName },
+        )
+
         val snapshot = MruRuntimeSnapshot(
             isHydrated = isHydrated,
             isPersistenceDegraded = isPersistenceDegraded,
@@ -993,6 +1044,7 @@ class MruEngine(
             lastBootstrapMergedCount = lastBootstrapMergedCount,
             leftSwitcherItems = leftItems,
             rightSwitcherItems = rightItems,
+            launchableApps = sortedLaunchableApps,
         )
         mutableState.value = snapshot
         onSnapshotPublished(snapshot)

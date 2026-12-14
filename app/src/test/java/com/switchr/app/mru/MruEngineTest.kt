@@ -1114,4 +1114,113 @@ class MruEngineTest {
         assertNull(engine.state.value.leftSwitcherItems.first { it.packageName == telegram }.accentColorArgb)
         engine.close()
     }
+
+    @Test
+    fun launchableAppsSortedDeterministicallyAndExcludesLaunchersAndOwnPackage() = runTest {
+        val ownPkg = "com.switchr.app"
+        val homePkg = "com.teslacoilsw.launcher"
+        val zApp = appInfo("com.z.first", label = "alpha")
+        val aApp = appInfo("com.a.second", label = "alpha")
+        val bApp = appInfo("com.beta.app", label = "Beta")
+        val catalog = FakeCatalog(
+            CatalogSnapshot(
+                appsByPackage = mapOf(
+                    ownPkg to appInfo(ownPkg, label = "Switchr"),
+                    homePkg to appInfo(homePkg, label = "Nova Launcher"),
+                    zApp.packageName to zApp,
+                    aApp.packageName to aApp,
+                    bApp.packageName to bApp,
+                ),
+                isAuthoritative = true,
+            ),
+        )
+        val engine = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = catalog,
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(packages = setOf(homePkg)),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = FakePersistenceStore(),
+            engineScope = backgroundScope,
+        )
+        val hydrated = engine.hydrate()
+        assertEquals(
+            listOf(aApp.packageName, zApp.packageName, bApp.packageName),
+            hydrated.launchableApps.map { it.packageName },
+        )
+        assertFalse(hydrated.launchableApps.any { it.packageName == ownPkg || it.packageName == homePkg })
+        engine.close()
+    }
+
+    @Test
+    fun reorderAndReplacePinnedSlotPreserveAppPairsAndRollBackOnValidationOrIoError() = runTest {
+        val ownPkg = "com.switchr.app"
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val appA = "com.app.a"
+        val appB = "com.app.b"
+        val appC = "com.app.c"
+        val appD = "com.app.d"
+        val pairB = PinnedItemSpec(packageName = appB, secondaryPackageName = appC, activityName = "$appB.Split")
+
+        val store = FakePersistenceStore(
+            MruPersistedState(
+                pinnedApps = PinnedAppsConfig(
+                    leftPinned = listOf(PinnedItemSpec(appA), pairB, PinnedItemSpec(appD)),
+                    rightPinned = listOf(PinnedItemSpec(appD)),
+                ),
+                pinnedSetBinding = PinnedSetBinding.PER_EDGE,
+            ),
+        )
+        val engine = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(standardCatalog(appA, appB, appC, appD, homePkg)),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(packages = setOf(homePkg)),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = store,
+            engineScope = backgroundScope,
+        )
+        engine.hydrate()
+
+        // Reorder preserves AppPair metadata and leaves other slot intact
+        val moved = engine.reorderPinnedSlot(PinnedSetSlot.LEFT, fromIndex = 1, toIndex = 0)
+        assertTrue(moved is MruMutationResult.Committed)
+        assertEquals(
+            listOf(pairB, PinnedItemSpec(appA), PinnedItemSpec(appD)),
+            engine.state.value.pinnedApps.leftPinned,
+        )
+        assertEquals(listOf(PinnedItemSpec(appD)), engine.state.value.pinnedApps.rightPinned)
+
+        // Replace reorders whole slot atomically while keeping AppPair
+        val replaced = engine.replacePinnedSlot(
+            PinnedSetSlot.LEFT,
+            listOf(PinnedItemSpec(appD), pairB),
+        )
+        assertTrue(replaced is MruMutationResult.Committed)
+        assertEquals(
+            listOf(PinnedItemSpec(appD), pairB),
+            engine.state.value.pinnedApps.leftPinned,
+        )
+
+        // Counterexamples: out-of-bounds indices
+        assertTrue(engine.reorderPinnedSlot(PinnedSetSlot.LEFT, -1, 0) is MruMutationResult.ValidationRejected)
+        assertTrue(engine.reorderPinnedSlot(PinnedSetSlot.LEFT, 0, 99) is MruMutationResult.ValidationRejected)
+
+        // Counterexamples: CATEGORY_HOME launcher and own package rejected
+        val homeRejected = engine.replacePinnedSlot(PinnedSetSlot.LEFT, listOf(PinnedItemSpec(homePkg)))
+        assertTrue(homeRejected is MruMutationResult.ValidationRejected)
+        val ownRejected = engine.replacePinnedSlot(PinnedSetSlot.LEFT, listOf(PinnedItemSpec(ownPkg)))
+        assertTrue(ownRejected is MruMutationResult.ValidationRejected)
+
+        // Counterexample: IOException on write rolls back BOTH memory and disk
+        val beforeError = store.state.pinnedApps.leftPinned
+        store.writeStateError = IOException("disk_full")
+        val ioRes1 = engine.reorderPinnedSlot(PinnedSetSlot.LEFT, 0, 1)
+        val ioRes2 = engine.replacePinnedSlot(PinnedSetSlot.LEFT, listOf(PinnedItemSpec(appA)))
+        assertTrue(ioRes1 is MruMutationResult.PersistenceFailed)
+        assertTrue(ioRes2 is MruMutationResult.PersistenceFailed)
+        assertEquals(beforeError, engine.state.value.pinnedApps.leftPinned)
+        assertEquals(beforeError, store.state.pinnedApps.leftPinned)
+        engine.close()
+    }
 }

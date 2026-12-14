@@ -409,6 +409,7 @@ class MruRuntimeSnapshot private constructor(
     val lastBootstrapMergedCount: Int,
     val leftSwitcherItems: List<SwitcherItemModel>,
     val rightSwitcherItems: List<SwitcherItemModel>,
+    val launchableApps: List<LaunchableAppInfo>,
 ) {
     fun itemsForEdge(edge: EdgeSide): List<SwitcherItemModel> =
         if (edge == EdgeSide.LEFT) leftSwitcherItems else rightSwitcherItems
@@ -428,6 +429,7 @@ class MruRuntimeSnapshot private constructor(
         lastBootstrapMergedCount: Int = this.lastBootstrapMergedCount,
         leftSwitcherItems: List<SwitcherItemModel> = this.leftSwitcherItems,
         rightSwitcherItems: List<SwitcherItemModel> = this.rightSwitcherItems,
+        launchableApps: List<LaunchableAppInfo> = this.launchableApps,
     ): MruRuntimeSnapshot = invoke(
         isHydrated = isHydrated,
         isPersistenceDegraded = isPersistenceDegraded,
@@ -443,6 +445,7 @@ class MruRuntimeSnapshot private constructor(
         lastBootstrapMergedCount = lastBootstrapMergedCount,
         leftSwitcherItems = leftSwitcherItems,
         rightSwitcherItems = rightSwitcherItems,
+        launchableApps = launchableApps,
     )
 
     override fun equals(other: Any?): Boolean {
@@ -461,7 +464,8 @@ class MruRuntimeSnapshot private constructor(
             usageStatsPermission == other.usageStatsPermission &&
             lastBootstrapMergedCount == other.lastBootstrapMergedCount &&
             leftSwitcherItems == other.leftSwitcherItems &&
-            rightSwitcherItems == other.rightSwitcherItems
+            rightSwitcherItems == other.rightSwitcherItems &&
+            launchableApps == other.launchableApps
     }
 
     override fun hashCode(): Int {
@@ -479,6 +483,7 @@ class MruRuntimeSnapshot private constructor(
         result = 31 * result + lastBootstrapMergedCount
         result = 31 * result + leftSwitcherItems.hashCode()
         result = 31 * result + rightSwitcherItems.hashCode()
+        result = 31 * result + launchableApps.hashCode()
         return result
     }
 
@@ -490,7 +495,8 @@ class MruRuntimeSnapshot private constructor(
             "edgeExclusions=$edgeExclusions, installedLaunchableCount=$installedLaunchableCount, " +
             "usageStatsPermission=$usageStatsPermission, " +
             "lastBootstrapMergedCount=$lastBootstrapMergedCount, " +
-            "leftSwitcherItems=$leftSwitcherItems, rightSwitcherItems=$rightSwitcherItems)"
+            "leftSwitcherItems=$leftSwitcherItems, rightSwitcherItems=$rightSwitcherItems, " +
+            "launchableApps=$launchableApps)"
 
     companion object {
         operator fun invoke(
@@ -508,6 +514,7 @@ class MruRuntimeSnapshot private constructor(
             lastBootstrapMergedCount: Int = 0,
             leftSwitcherItems: List<SwitcherItemModel> = emptyList(),
             rightSwitcherItems: List<SwitcherItemModel> = emptyList(),
+            launchableApps: List<LaunchableAppInfo> = emptyList(),
         ): MruRuntimeSnapshot = MruRuntimeSnapshot(
             isHydrated = isHydrated,
             isPersistenceDegraded = isPersistenceDegraded,
@@ -523,6 +530,7 @@ class MruRuntimeSnapshot private constructor(
             lastBootstrapMergedCount = lastBootstrapMergedCount,
             leftSwitcherItems = java.util.List.copyOf(leftSwitcherItems),
             rightSwitcherItems = java.util.List.copyOf(rightSwitcherItems),
+            launchableApps = java.util.List.copyOf(launchableApps),
         )
     }
 }

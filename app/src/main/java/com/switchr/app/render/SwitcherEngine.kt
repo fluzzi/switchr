@@ -10,6 +10,7 @@ import com.switchr.app.mru.SystemActionResult
 import com.switchr.app.mru.SystemGlobalAction
 import com.switchr.app.privileged.CloseAppResult
 import com.switchr.app.privileged.LaunchAppResult
+import com.switchr.app.privileged.PrivilegedCapabilityState
 import com.switchr.app.trigger.EdgeRole
 import com.switchr.app.trigger.EdgeSwipeCapture
 import com.switchr.app.trigger.EdgeTriggerRuntimeHub
@@ -394,12 +395,14 @@ object SlidebarGeometryMath {
         density: Float,
         mruAnchorItemIndex: Int = -1,
         isLatched: Boolean = false,
+        showHomeFooter: Boolean = true,
+        thumbAnchorEnabled: Boolean = true,
     ): SlidebarLayoutMetrics {
         val safeDensity = if (density.isFinite() && density > 0f) density else 1f
         val itemSlotHeightPx = ITEM_SLOT_HEIGHT_DP * safeDensity
         val dividerHeightPx = SECTION_DIVIDER_HEIGHT_DP * safeDensity
         val paddingPx = CAPSULE_PADDING_VERTICAL_DP * safeDensity
-        val homeFooterHeightPx = HOME_FOOTER_HEIGHT_DP * safeDensity
+        val homeFooterHeightPx = if (showHomeFooter) HOME_FOOTER_HEIGHT_DP * safeDensity else 0f
         val narrowWidthPx = CAPSULE_WIDTH_DP * safeDensity
         val availableWidthPx = (screenBounds.width.toFloat() - 24f * safeDensity).coerceAtLeast(narrowWidthPx)
         val capsuleWidthPx = if (isLatched) {
@@ -456,16 +459,29 @@ object SlidebarGeometryMath {
             resolvedMruAnchorItemIndex = -1
         }
 
-        val midPos = if (mruCount > 0) (mruCount - 1) / 2 else 0
+        val midPos: Int
         val rotatedMruItemIndices = IntArray(mruCount)
-        for (pos in 0 until mruCount) {
-            val delta = pos - midPos
-            val logicalIdx = if (!bottomUpOrder) {
-                ((activeLogicalPos + delta) % mruCount + mruCount) % mruCount
-            } else {
-                ((activeLogicalPos - delta) % mruCount + mruCount) % mruCount
+        if (thumbAnchorEnabled) {
+            midPos = if (mruCount > 0) (mruCount - 1) / 2 else 0
+            for (pos in 0 until mruCount) {
+                val delta = pos - midPos
+                val logicalIdx = if (!bottomUpOrder) {
+                    ((activeLogicalPos + delta) % mruCount + mruCount) % mruCount
+                } else {
+                    ((activeLogicalPos - delta) % mruCount + mruCount) % mruCount
+                }
+                rotatedMruItemIndices[pos] = rawMruItemIndices[logicalIdx]
             }
-            rotatedMruItemIndices[pos] = rawMruItemIndices[logicalIdx]
+        } else {
+            midPos = if (mruCount > 0) {
+                if (!bottomUpOrder) activeLogicalPos else (mruCount - 1 - activeLogicalPos)
+            } else {
+                0
+            }
+            for (pos in 0 until mruCount) {
+                val logicalIdx = if (!bottomUpOrder) pos else (mruCount - 1 - pos)
+                rotatedMruItemIndices[pos] = rawMruItemIndices[logicalIdx]
+            }
         }
 
         val itemIndexToPinnedPos = IntArray(itemCount) { -1 }
@@ -481,7 +497,14 @@ object SlidebarGeometryMath {
         val dividerH = if (hasDivider) dividerHeightPx else 0f
 
         val safeMarginPx = SCREEN_VERTICAL_SAFE_MARGIN_DP * safeDensity
-        val minCapsuleHeightPx = homeFooterHeightPx + paddingPx * 2f
+        val minCapsuleHeightPx = if (showHomeFooter) {
+            homeFooterHeightPx + paddingPx * 2f
+        } else {
+            minOf(
+                itemSlotHeightPx + paddingPx * 2f,
+                (screenBounds.height * MAX_CAPSULE_SCREEN_HEIGHT_FRACTION).coerceAtLeast(paddingPx * 2f),
+            )
+        }
         val safeTop = (screenBounds.top + safeMarginPx).coerceAtMost(screenBounds.bottom.toFloat())
         val safeBottom = (screenBounds.bottom - safeMarginPx).coerceAtLeast(safeTop + minCapsuleHeightPx)
         val availableScreenH = (safeBottom - safeTop).coerceAtLeast(minCapsuleHeightPx)
@@ -516,8 +539,12 @@ object SlidebarGeometryMath {
         val mruViewportHeightPx = minOf(idealMruViewportH, maxMruViewportH)
         val maxScrollPx = if (mruCount > 0) (mruContentHeightPx - mruViewportHeightPx).coerceAtLeast(0f) else 0f
         val initialScrollOffsetPx = if (mruCount > 0) {
-            ((midPos * itemSlotHeightPx + itemSlotHeightPx * 0.5f) - mruViewportHeightPx * 0.5f)
-                .coerceIn(0f, maxScrollPx)
+            if (thumbAnchorEnabled) {
+                ((midPos * itemSlotHeightPx + itemSlotHeightPx * 0.5f) - mruViewportHeightPx * 0.5f)
+                    .coerceIn(0f, maxScrollPx)
+            } else {
+                if (!bottomUpOrder) 0f else maxScrollPx
+            }
         } else {
             0f
         }
@@ -775,6 +802,8 @@ internal class SlidebarScrollEngine(
         resetScroll: Boolean,
         mruAnchorItemIndex: Int = -1,
         isLatched: Boolean = isLatchedInteractive,
+        showHomeFooter: Boolean = true,
+        thumbAnchorEnabled: Boolean = true,
     ) {
         lastEdge = edge
         lastScreenBounds = screenBounds
@@ -787,6 +816,8 @@ internal class SlidebarScrollEngine(
             density = density,
             mruAnchorItemIndex = mruAnchorItemIndex,
             isLatched = isLatched,
+            showHomeFooter = showHomeFooter,
+            thumbAnchorEnabled = thumbAnchorEnabled,
         )
         metrics = next
         if (resetScroll) {
@@ -800,6 +831,9 @@ internal class SlidebarScrollEngine(
         } else {
             scrollOffsetPx = scrollOffsetPx.coerceIn(0f, next.maxScrollPx)
             overscrollPx = 0f
+            if (next.homeFooterHeightPx <= 0f) {
+                isHomeAnchorSelected = false
+            }
             if (next.maxScrollPx <= 0f) {
                 scrollerPort.forceFinished(true)
                 topOverscrollPull = 0f
@@ -868,7 +902,7 @@ internal class SlidebarScrollEngine(
             isHomeAnchorSelected = false
             return ContinuousSlidebarHit(selectedIndex = -1, isHomeAnchorSelected = false)
         }
-        if (rawY >= m.homeFooterTopPx) {
+        if (m.homeFooterHeightPx > 0f && rawY >= m.homeFooterTopPx) {
             isHomeAnchorSelected = true
             return ContinuousSlidebarHit(selectedIndex = -1, isHomeAnchorSelected = true)
         }
@@ -1004,7 +1038,7 @@ internal class SlidebarScrollEngine(
                 overscrollPx = 0f
                 topOverscrollPull = 0f
                 bottomOverscrollPull = 0f
-                isHomeAnchorSelected = rawY >= m.homeFooterTopPx
+                isHomeAnchorSelected = m.homeFooterHeightPx > 0f && rawY >= m.homeFooterTopPx
                 LatchedSlidebarTouchOutcome.ScrollOrFlingUpdated
             }
 
@@ -1057,7 +1091,9 @@ internal class SlidebarScrollEngine(
                     }
                     LatchedSlidebarTouchOutcome.ScrollOrFlingUpdated
                 } else {
-                    isHomeAnchorSelected = rawY >= m.homeFooterTopPx && rawY <= m.capsuleBottomPx
+                    isHomeAnchorSelected = m.homeFooterHeightPx > 0f &&
+                        rawY >= m.homeFooterTopPx &&
+                        rawY <= m.capsuleBottomPx
                     LatchedSlidebarTouchOutcome.None
                 }
             }
@@ -1088,7 +1124,7 @@ internal class SlidebarScrollEngine(
                 if (!insideCapsule) {
                     return LatchedSlidebarTouchOutcome.DismissOutside
                 }
-                if (rawY >= m.homeFooterTopPx) {
+                if (m.homeFooterHeightPx > 0f && rawY >= m.homeFooterTopPx) {
                     isHomeAnchorSelected = true
                     return LatchedSlidebarTouchOutcome.CommitHome
                 }
@@ -2099,6 +2135,8 @@ class SwitcherStateMachine(
             resetScroll = false,
             mruAnchorItemIndex = remappedMruAnchor,
             isLatched = slidebarScrollEngine.isLatchedInteractive,
+            showHomeFooter = activeConfig.slidebarHomeButtonEnabled,
+            thumbAnchorEnabled = activeConfig.thumbAnchorEnabled,
         )
         publishRenderAndTelemetry(counter = null)
     }
@@ -2106,6 +2144,7 @@ class SwitcherStateMachine(
     fun onConfigUpdated(config: SwitcherConfig) {
         val wasLiveEnabled = activeConfig.liveSwitchingEnabled
         val prevBottomUp = activeConfig.bottomUpOrder
+        val prevThumbAnchor = activeConfig.thumbAnchorEnabled
         activeConfig = config
         if (wasLiveEnabled && !config.liveSwitchingEnabled) {
             timerScheduler.cancel(TimerToken.LIVE_SWITCH_DEBOUNCE)
@@ -2122,6 +2161,8 @@ class SwitcherStateMachine(
             scheduleLiveSwitchIfEligible(clock.nowUptimeMs())
         }
         if (phase == SwitcherGesturePhase.SLIDEBAR_OPEN) {
+            val layoutOrderChanged = prevBottomUp != config.bottomUpOrder ||
+                prevThumbAnchor != config.thumbAnchorEnabled
             slidebarScrollEngine.recomputeLayout(
                 edge = activeEdge,
                 items = gestureItems,
@@ -2129,9 +2170,11 @@ class SwitcherStateMachine(
                 bottomUpOrder = config.bottomUpOrder,
                 screenBounds = screenBounds,
                 density = density,
-                resetScroll = prevBottomUp != config.bottomUpOrder,
+                resetScroll = layoutOrderChanged,
                 mruAnchorItemIndex = slidebarScrollEngine.metrics.mruAnchorItemIndex,
                 isLatched = slidebarScrollEngine.isLatchedInteractive,
+                showHomeFooter = config.slidebarHomeButtonEnabled,
+                thumbAnchorEnabled = config.thumbAnchorEnabled,
             )
             publishRenderAndTelemetry(counter = null)
         }
@@ -2243,6 +2286,8 @@ class SwitcherStateMachine(
             resetScroll = true,
             mruAnchorItemIndex = resolveMruAnchorItemIndex(gestureItems, selectedIndex),
             isLatched = latched,
+            showHomeFooter = activeConfig.slidebarHomeButtonEnabled,
+            thumbAnchorEnabled = activeConfig.thumbAnchorEnabled,
         )
         slidebarScrollEngine.setLatchedInteractive(latched)
         stopFrameClock()
@@ -2303,8 +2348,10 @@ class SwitcherStateMachine(
     }
 
     private fun scheduleDwellTimers(baseUptimeMs: Long) {
-        timerScheduler.scheduleAt(TimerToken.EDGE_DWELL_START, baseUptimeMs + DWELL_START_MS)
-        timerScheduler.scheduleAt(TimerToken.EDGE_DWELL_COMPLETE, baseUptimeMs + DWELL_COMPLETE_MS)
+        val completeMs = activeConfig.slidebarDwellMs
+        val startMs = minOf(DWELL_START_MS, completeMs - 40L).coerceAtLeast(40L)
+        timerScheduler.scheduleAt(TimerToken.EDGE_DWELL_START, baseUptimeMs + startMs)
+        timerScheduler.scheduleAt(TimerToken.EDGE_DWELL_COMPLETE, baseUptimeMs + completeMs)
     }
 
     private fun scheduleLiveSwitchIfEligible(baseUptimeMs: Long) {
@@ -2513,9 +2560,15 @@ class SwitcherStateMachine(
 open class SwitcherRuntimeHub {
     val configFlow: MutableStateFlow<SwitcherConfig> = MutableStateFlow(SwitcherConfig())
     val telemetryFlow: MutableStateFlow<SwitcherTelemetryState> = MutableStateFlow(SwitcherTelemetryState())
+    val privilegedCapabilityFlow: MutableStateFlow<PrivilegedCapabilityState> =
+        MutableStateFlow(PrivilegedCapabilityState.StandardOnly)
 
     fun publishConfig(config: SwitcherConfig) {
         configFlow.value = config
+    }
+
+    fun publishPrivilegedCapability(state: PrivilegedCapabilityState) {
+        privilegedCapabilityFlow.value = state
     }
 
     fun publishPersistenceHealth(isHydrated: Boolean, isPersistenceDegraded: Boolean) {

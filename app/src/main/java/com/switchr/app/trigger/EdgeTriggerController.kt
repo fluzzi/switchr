@@ -7,13 +7,70 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.util.Log
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
 import com.switchr.app.model.EdgeSide
 import com.switchr.app.render.OverlayTouchListener
+import com.switchr.app.service.SwitchrAccessibilityService
+import java.io.File
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+
+/**
+ * Process-wide singleton providing the single EdgeTrigger DataStore and [EdgeTriggerConfigRepository].
+ * Publishes unidirectionally to [SwitchrAccessibilityService.runtimeHub] without retaining Context
+ * or View references in the service companion.
+ */
+object SwitchrEdgeTriggerStoreProvider {
+    private const val TAG = "SwitchrEdgeTriggerStore"
+    private const val DATASTORE_DIR = "datastore"
+    private const val DATASTORE_FILE_NAME = "switchr_edge_triggers.preferences_pb"
+
+    private val repoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    private var sharedDataStore: DataStore<Preferences>? = null
+
+    @Volatile
+    private var sharedRepository: EdgeTriggerConfigRepository? = null
+
+    fun getOrCreateRepository(context: Context): EdgeTriggerConfigRepository {
+        sharedRepository?.let { return it }
+        return synchronized(this) {
+            sharedRepository?.let { return it }
+            val appContext = context.applicationContext ?: context
+            val file = File(File(appContext.filesDir, DATASTORE_DIR), DATASTORE_FILE_NAME)
+            val dataStore = sharedDataStore ?: createFileBackedEdgeTriggerDataStore(
+                file = file,
+                scope = repoScope,
+            ).also { sharedDataStore = it }
+
+            val repository = EdgeTriggerConfigRepository(
+                persistence = DataStoreEdgeTriggerPersistence(dataStore),
+                ioDispatcher = Dispatchers.IO,
+                currentHubConfigProvider = { SwitchrAccessibilityService.runtimeHub.configFlow.value },
+                onStatePublished = { persisted ->
+                    SwitchrAccessibilityService.runtimeHub.applyTriggerSettings(persisted)
+                },
+                onPersistenceSnapshotPublished = { snapshot ->
+                    SwitchrAccessibilityService.runtimeHub.publishPersistenceSnapshot(snapshot)
+                },
+                onErrorLogger = { message, error ->
+                    Log.e(TAG, message, error)
+                },
+            )
+            sharedRepository = repository
+            repository
+        }
+    }
+}
 
 /**
  * Zero-boxing high-frequency touch stream callback for 120 Hz edge trigger windows.

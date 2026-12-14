@@ -661,6 +661,18 @@ class IconPackRepository<TBitmap>(
         }
     }
 
+    suspend fun loadActivePackDrawablePreview(drawableName: String): TBitmap? {
+        val normalized = ComponentInfoParser.normalizeDrawableIdentifier(drawableName) ?: return null
+        return withContext(ioDispatcher) {
+            recordIoThreadCheck()
+            val activePack = stateMutex.withLock {
+                ensureHydratedLocked()
+                committedConfig.activePackPackageName
+            } ?: return@withContext null
+            safeLoadPackDrawable(activePack, normalized)?.bitmap
+        }
+    }
+
     suspend fun resolveAppIcon(
         packageName: String,
         activityName: String? = null,

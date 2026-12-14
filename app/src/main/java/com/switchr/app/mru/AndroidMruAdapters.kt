@@ -62,6 +62,12 @@ object SwitchrMruStoreProvider {
                 engineScope = engineScope,
                 onSnapshotPublished = { snapshot ->
                     SwitchrAccessibilityService.mruRuntimeHub.publishSnapshot(snapshot)
+                    if (snapshot.isHydrated) {
+                        SwitchrAccessibilityService.runtimeHub.syncMruOwnedFields(
+                            appExclusions = snapshot.edgeExclusions,
+                            pinnedSetBinding = snapshot.pinnedSetBinding,
+                        )
+                    }
                 },
                 onErrorLogger = { message, error -> Log.e(TAG, message, error) },
             )

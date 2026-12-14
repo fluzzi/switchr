@@ -1,0 +1,863 @@
+package com.switchr.app.ui
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.switchr.app.R
+import com.switchr.app.trigger.BackCoexistenceMode
+import com.switchr.app.trigger.EdgeRole
+import com.switchr.app.trigger.EdgeStripEvaluation
+import com.switchr.app.trigger.EdgeTriggerConfig
+import com.switchr.app.trigger.EdgeTriggerGeometryCalculator
+import com.switchr.app.trigger.ExtendedBackDelegationMode
+import com.switchr.app.trigger.ImeBehavior
+import com.switchr.app.trigger.OrientationTriggerProfile
+import com.switchr.app.trigger.PinnedSetBinding
+import com.switchr.app.trigger.ScreenOrientation
+import com.switchr.app.trigger.ScreenRect
+import kotlin.math.roundToInt
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun TriggerEditorScreen(
+    triggerConfig: EdgeTriggerConfig,
+    pinnedSetBinding: PinnedSetBinding,
+    onApplyLivePreviewConfig: (EdgeTriggerConfig) -> Unit,
+    onCommitTriggerConfig: ((EdgeTriggerConfig) -> EdgeTriggerConfig) -> Unit,
+    onSetPinnedSetBinding: (PinnedSetBinding) -> Unit,
+    onResetTriggers: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var selectedOrientation by remember { mutableStateOf(ScreenOrientation.PORTRAIT) }
+    var simulateIme by remember { mutableStateOf(false) }
+    var draftConfig by remember { mutableStateOf<EdgeTriggerConfig?>(null) }
+
+    val effectiveConfig = draftConfig ?: triggerConfig
+    val activeProfile = effectiveConfig.profileFor(selectedOrientation)
+    val latestConfig by rememberUpdatedState(effectiveConfig)
+    val latestOrientation by rememberUpdatedState(selectedOrientation)
+    val latestBaseConfig by rememberUpdatedState(triggerConfig)
+    val latestApplyPreview by rememberUpdatedState(onApplyLivePreviewConfig)
+    val latestCommitConfig by rememberUpdatedState(onCommitTriggerConfig)
+
+    val (previewEnv, previewEval) = remember(effectiveConfig, selectedOrientation, simulateIme) {
+        TriggerEditorDragMath.evaluatePreview(
+            config = effectiveConfig,
+            orientation = selectedOrientation,
+            simulateIme = simulateIme,
+        )
+    }
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        // 1. 5B Orientation profile selector & auto-pause
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.trigger_orientation_section),
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        SegmentedButton(
+                            selected = selectedOrientation == ScreenOrientation.PORTRAIT,
+                            onClick = {
+                                draftConfig = null
+                                selectedOrientation = ScreenOrientation.PORTRAIT
+                            },
+                            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                        ) {
+                            Text(stringResource(R.string.trigger_profile_portrait))
+                        }
+                        SegmentedButton(
+                            selected = selectedOrientation == ScreenOrientation.LANDSCAPE,
+                            onClick = {
+                                draftConfig = null
+                                selectedOrientation = ScreenOrientation.LANDSCAPE
+                            },
+                            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                        ) {
+                            Text(stringResource(R.string.trigger_profile_landscape))
+                        }
+                    }
+
+                    val orientationLabel = if (selectedOrientation == ScreenOrientation.PORTRAIT) {
+                        stringResource(R.string.trigger_profile_portrait)
+                    } else {
+                        stringResource(R.string.trigger_profile_landscape)
+                    }
+                    SwitchRow(
+                        label = stringResource(R.string.trigger_profile_enabled, orientationLabel),
+                        checked = activeProfile.enabled,
+                        onCheckedChange = { enabled ->
+                            draftConfig = null
+                            onCommitTriggerConfig { current ->
+                                updateProfile(current, selectedOrientation) { it.copy(enabled = enabled) }
+                            }
+                        },
+                    )
+                    SwitchRow(
+                        label = stringResource(R.string.trigger_auto_pause_landscape),
+                        checked = effectiveConfig.autoPauseInLandscape,
+                        onCheckedChange = { paused ->
+                            draftConfig = null
+                            onCommitTriggerConfig { it.copy(autoPauseInLandscape = paused) }
+                        },
+                    )
+                }
+            }
+        }
+
+        // 2. Interactive Visual Canvas Preview
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.trigger_preview_title),
+                            style = MaterialTheme.typography.titleMedium,
+                            modifier = Modifier.weight(1f),
+                        )
+                        FilterChip(
+                            selected = simulateIme,
+                            onClick = { simulateIme = !simulateIme },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = SwitchrIcons.Keyboard,
+                                    contentDescription = null,
+                                )
+                            },
+                            label = { Text(stringResource(R.string.trigger_preview_simulate_ime)) },
+                        )
+                    }
+                    Text(
+                        text = stringResource(R.string.trigger_preview_drag_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    val surfaceVarColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                    val outlineColor = MaterialTheme.colorScheme.outline
+                    val primaryColor = MaterialTheme.colorScheme.primary
+                    val tertiaryColor = MaterialTheme.colorScheme.tertiary
+                    val secondaryColor = MaterialTheme.colorScheme.secondary
+                    val imeColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.24f)
+                    val corridorColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.45f)
+
+                    var dragStartTopOffset by remember { mutableFloatStateOf(0f) }
+                    var accumulatedDragY by remember { mutableFloatStateOf(0f) }
+
+                    val canvasModifier = if (selectedOrientation == ScreenOrientation.PORTRAIT) {
+                        Modifier
+                            .width(172.dp)
+                            .aspectRatio(1080f / 2424f)
+                    } else {
+                        Modifier
+                            .fillMaxWidth(0.92f)
+                            .aspectRatio(2424f / 1080f)
+                    }
+
+                    Box(
+                        modifier = Modifier.fillMaxWidth(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Canvas(
+                            modifier = canvasModifier.pointerInput(Unit) {
+                                detectVerticalDragGestures(
+                                    onDragStart = {
+                                        dragStartTopOffset = latestConfig.profileFor(latestOrientation).topOffsetFraction
+                                        accumulatedDragY = 0f
+                                    },
+                                    onVerticalDrag = { change, dragAmount ->
+                                        change.consume()
+                                        accumulatedDragY += dragAmount
+                                        val nextTop = TriggerEditorDragMath.computeDraggedTopOffsetFraction(
+                                            startTopOffsetFraction = dragStartTopOffset,
+                                            deltaYPx = accumulatedDragY,
+                                            previewScreenHeightPx = size.height.toFloat(),
+                                        )
+                                        val nextConfig = updateProfile(latestConfig, latestOrientation) { profile ->
+                                            profile.copy(topOffsetFraction = nextTop)
+                                        }
+                                        draftConfig = nextConfig
+                                        latestApplyPreview(nextConfig)
+                                    },
+                                    onDragEnd = {
+                                        val committedTop = TriggerEditorDragMath.computeDraggedTopOffsetFraction(
+                                            startTopOffsetFraction = dragStartTopOffset,
+                                            deltaYPx = accumulatedDragY,
+                                            previewScreenHeightPx = size.height.toFloat(),
+                                        )
+                                        draftConfig = null
+                                        latestCommitConfig { current ->
+                                            updateProfile(current, latestOrientation) { profile ->
+                                                profile.copy(topOffsetFraction = committedTop)
+                                            }
+                                        }
+                                    },
+                                    onDragCancel = {
+                                        draftConfig = null
+                                        latestApplyPreview(latestBaseConfig)
+                                    },
+                                )
+                            },
+                        ) {
+                            val sw = previewEnv.screenBounds.width.toFloat().coerceAtLeast(1f)
+                            val sh = previewEnv.screenBounds.height.toFloat().coerceAtLeast(1f)
+                            val scaleX = size.width / sw
+                            val scaleY = size.height / sh
+
+                            // Phone body
+                            drawRoundRect(
+                                color = surfaceVarColor,
+                                topLeft = Offset.Zero,
+                                size = size,
+                                cornerRadius = CornerRadius(14.dp.toPx(), 14.dp.toPx()),
+                            )
+                            drawRoundRect(
+                                color = outlineColor,
+                                topLeft = Offset.Zero,
+                                size = size,
+                                cornerRadius = CornerRadius(14.dp.toPx(), 14.dp.toPx()),
+                                style = Stroke(width = 1.5.dp.toPx()),
+                            )
+
+                            // Simulated IME and 1B Back gap corridor
+                            val imeRect = previewEnv.imeBounds
+                            if (simulateIme && imeRect != null) {
+                                val imeTopPx = imeRect.top * scaleY
+                                val imeHeightPx = imeRect.height * scaleY
+                                drawRect(
+                                    color = imeColor,
+                                    topLeft = Offset(2f, imeTopPx),
+                                    size = Size(size.width - 4f, imeHeightPx.coerceAtLeast(1f)),
+                                )
+                                if (effectiveConfig.imeBehavior == ImeBehavior.TRIM_ABOVE_IME &&
+                                    effectiveConfig.imeBackGapDp > 0
+                                ) {
+                                    val gapPx = EdgeTriggerGeometryCalculator.dpToPx(
+                                        effectiveConfig.imeBackGapDp,
+                                        previewEnv.density,
+                                    ) * scaleY
+                                    val corridorTop = (imeTopPx - gapPx).coerceAtLeast(0f)
+                                    drawRect(
+                                        color = corridorColor,
+                                        topLeft = Offset(2f, corridorTop),
+                                        size = Size(size.width - 4f, (imeTopPx - corridorTop).coerceAtLeast(0f)),
+                                    )
+                                }
+                            }
+
+                            fun drawStripEvaluation(strip: EdgeStripEvaluation, isLeft: Boolean) {
+                                // Delegated Back zones first
+                                for (backZone in strip.delegatedBackZones) {
+                                    drawScreenRect(
+                                        rect = backZone,
+                                        scaleX = scaleX,
+                                        scaleY = scaleY,
+                                        canvasWidth = size.width,
+                                        isLeft = isLeft,
+                                        minVisualWidthPx = 6.dp.toPx(),
+                                        color = secondaryColor.copy(alpha = 0.45f),
+                                    )
+                                }
+                                // Switcher active zone
+                                if (strip.isVisible && strip.isSwitcherActive && !strip.bounds.isEmpty) {
+                                    val stripColor = if (strip.role == EdgeRole.SLIDEBAR) {
+                                        tertiaryColor
+                                    } else {
+                                        primaryColor
+                                    }
+                                    drawScreenRect(
+                                        rect = strip.bounds,
+                                        scaleX = scaleX,
+                                        scaleY = scaleY,
+                                        canvasWidth = size.width,
+                                        isLeft = isLeft,
+                                        minVisualWidthPx = 9.dp.toPx(),
+                                        color = stripColor.copy(alpha = 0.85f),
+                                    )
+                                }
+                            }
+
+                            drawStripEvaluation(previewEval.leftStrip, isLeft = true)
+                            drawStripEvaluation(previewEval.rightStrip, isLeft = false)
+                        }
+                    }
+
+                    StripStatusLine(
+                        edgeLabel = stringResource(R.string.trigger_left_edge_label),
+                        strip = previewEval.leftStrip,
+                    )
+                    StripStatusLine(
+                        edgeLabel = stringResource(R.string.trigger_right_edge_label),
+                        strip = previewEval.rightStrip,
+                    )
+
+                    SwitchRow(
+                        label = stringResource(R.string.trigger_preview_diag_overlay),
+                        checked = effectiveConfig.diagnosticOverlayVisible,
+                        onCheckedChange = { visible ->
+                            draftConfig = null
+                            onCommitTriggerConfig { it.copy(diagnosticOverlayVisible = visible) }
+                        },
+                    )
+                }
+            }
+        }
+
+        // 3. 1C Independent edge roles & pinned set binding
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.trigger_roles_section),
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    EdgeRoleSelector(
+                        label = stringResource(R.string.trigger_left_edge_label),
+                        selected = effectiveConfig.leftEdge.role,
+                        onSelected = { role ->
+                            draftConfig = null
+                            onCommitTriggerConfig { current ->
+                                current.copy(leftEdge = current.leftEdge.copy(role = role))
+                            }
+                        },
+                    )
+                    EdgeRoleSelector(
+                        label = stringResource(R.string.trigger_right_edge_label),
+                        selected = effectiveConfig.rightEdge.role,
+                        onSelected = { role ->
+                            draftConfig = null
+                            onCommitTriggerConfig { current ->
+                                current.copy(rightEdge = current.rightEdge.copy(role = role))
+                            }
+                        },
+                    )
+                    HorizontalDivider()
+                    SwitchRow(
+                        label = stringResource(R.string.trigger_pinned_per_edge),
+                        checked = pinnedSetBinding == PinnedSetBinding.PER_EDGE,
+                        onCheckedChange = { perEdge ->
+                            onSetPinnedSetBinding(
+                                if (perEdge) PinnedSetBinding.PER_EDGE else PinnedSetBinding.SHARED,
+                            )
+                        },
+                    )
+                }
+            }
+        }
+
+        // 4. Coexistence with System Back & Geometry Controls
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.trigger_coexistence_section),
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        SegmentedButton(
+                            selected = effectiveConfig.coexistenceMode == BackCoexistenceMode.STANDARD_200DP_CAP,
+                            onClick = {
+                                draftConfig = null
+                                onCommitTriggerConfig {
+                                    it.copy(coexistenceMode = BackCoexistenceMode.STANDARD_200DP_CAP)
+                                }
+                            },
+                            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                        ) {
+                            Text(stringResource(R.string.trigger_mode_standard))
+                        }
+                        SegmentedButton(
+                            selected = effectiveConfig.coexistenceMode == BackCoexistenceMode.EXTENDED_ABOVE_200DP,
+                            onClick = {
+                                draftConfig = null
+                                onCommitTriggerConfig {
+                                    it.copy(coexistenceMode = BackCoexistenceMode.EXTENDED_ABOVE_200DP)
+                                }
+                            },
+                            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                        ) {
+                            Text(stringResource(R.string.trigger_mode_extended))
+                        }
+                    }
+
+                    // Top Offset Slider
+                    val topPct = (activeProfile.topOffsetFraction * 100f).roundToInt()
+                    Text(
+                        text = stringResource(R.string.trigger_slider_top_offset, topPct),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Slider(
+                        value = activeProfile.topOffsetFraction,
+                        onValueChange = { fraction ->
+                            val clamped = fraction.coerceIn(0f, OrientationTriggerProfile.MAX_TOP_OFFSET_FRACTION)
+                            val next = updateProfile(effectiveConfig, selectedOrientation) {
+                                it.copy(topOffsetFraction = clamped)
+                            }
+                            draftConfig = next
+                            onApplyLivePreviewConfig(next)
+                        },
+                        onValueChangeFinished = {
+                            val committed = activeProfile.topOffsetFraction
+                            draftConfig = null
+                            onCommitTriggerConfig { current ->
+                                updateProfile(current, selectedOrientation) {
+                                    it.copy(topOffsetFraction = committed)
+                                }
+                            }
+                        },
+                        valueRange = 0f..OrientationTriggerProfile.MAX_TOP_OFFSET_FRACTION,
+                    )
+
+                    if (effectiveConfig.coexistenceMode == BackCoexistenceMode.STANDARD_200DP_CAP) {
+                        Text(
+                            text = stringResource(
+                                R.string.trigger_slider_std_height,
+                                activeProfile.standardHeightDp,
+                            ),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Slider(
+                            value = activeProfile.standardHeightDp.toFloat(),
+                            onValueChange = { dpVal ->
+                                val rounded = dpVal.roundToInt().coerceIn(
+                                    OrientationTriggerProfile.MIN_STANDARD_HEIGHT_DP,
+                                    OrientationTriggerProfile.MAX_STANDARD_HEIGHT_DP,
+                                )
+                                val next = updateProfile(effectiveConfig, selectedOrientation) {
+                                    it.copy(standardHeightDp = rounded)
+                                }
+                                draftConfig = next
+                                onApplyLivePreviewConfig(next)
+                            },
+                            onValueChangeFinished = {
+                                val committed = activeProfile.standardHeightDp
+                                draftConfig = null
+                                onCommitTriggerConfig { current ->
+                                    updateProfile(current, selectedOrientation) {
+                                        it.copy(standardHeightDp = committed)
+                                    }
+                                }
+                            },
+                            valueRange = OrientationTriggerProfile.MIN_STANDARD_HEIGHT_DP.toFloat()..
+                                OrientationTriggerProfile.MAX_STANDARD_HEIGHT_DP.toFloat(),
+                        )
+                    } else {
+                        Card(
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            ),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.trigger_extended_adb_guide),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.padding(12.dp),
+                            )
+                        }
+
+                        Text(
+                            text = stringResource(R.string.trigger_extended_presets_label),
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            val presetLabels = listOf(
+                                stringResource(R.string.trigger_preset_one_third),
+                                stringResource(R.string.trigger_preset_half),
+                                stringResource(R.string.trigger_preset_two_thirds),
+                                stringResource(R.string.trigger_preset_full),
+                            )
+                            TriggerEditorDragMath.EXTENDED_PRESETS.forEachIndexed { idx, presetFraction ->
+                                val selected = kotlin.math.abs(activeProfile.extendedHeightFraction - presetFraction) < 0.02f
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = {
+                                        draftConfig = null
+                                        onCommitTriggerConfig { current ->
+                                            updateProfile(current, selectedOrientation) {
+                                                it.copy(extendedHeightFraction = presetFraction)
+                                            }
+                                        }
+                                    },
+                                    label = { Text(presetLabels[idx]) },
+                                )
+                            }
+                        }
+
+                        val extPct = (activeProfile.extendedHeightFraction * 100f).roundToInt()
+                        Text(
+                            text = stringResource(R.string.trigger_slider_ext_height, extPct),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Slider(
+                            value = activeProfile.extendedHeightFraction,
+                            onValueChange = { fraction ->
+                                val clamped = fraction.coerceIn(
+                                    OrientationTriggerProfile.MIN_EXTENDED_HEIGHT_FRACTION,
+                                    1.0f,
+                                )
+                                val next = updateProfile(effectiveConfig, selectedOrientation) {
+                                    it.copy(extendedHeightFraction = clamped)
+                                }
+                                draftConfig = next
+                                onApplyLivePreviewConfig(next)
+                            },
+                            onValueChangeFinished = {
+                                val committed = activeProfile.extendedHeightFraction
+                                draftConfig = null
+                                onCommitTriggerConfig { current ->
+                                    updateProfile(current, selectedOrientation) {
+                                        it.copy(extendedHeightFraction = committed)
+                                    }
+                                }
+                            },
+                            valueRange = OrientationTriggerProfile.MIN_EXTENDED_HEIGHT_FRACTION..1.0f,
+                        )
+
+                        Text(
+                            text = stringResource(R.string.trigger_extended_delegation_section),
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            val delegationOptions = listOf(
+                                ExtendedBackDelegationMode.OFF to stringResource(R.string.trigger_delegation_off),
+                                ExtendedBackDelegationMode.LEFT_ONLY to stringResource(R.string.trigger_delegation_left),
+                                ExtendedBackDelegationMode.RIGHT_ONLY to stringResource(R.string.trigger_delegation_right),
+                                ExtendedBackDelegationMode.BOTH_EDGES to stringResource(R.string.trigger_delegation_both),
+                            )
+                            delegationOptions.forEach { (mode, label) ->
+                                FilterChip(
+                                    selected = effectiveConfig.extendedBackDelegationMode == mode,
+                                    onClick = {
+                                        draftConfig = null
+                                        onCommitTriggerConfig { it.copy(extendedBackDelegationMode = mode) }
+                                    },
+                                    label = { Text(label) },
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = stringResource(R.string.trigger_slider_thickness, activeProfile.thicknessDp),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Slider(
+                        value = activeProfile.thicknessDp.toFloat(),
+                        onValueChange = { dpVal ->
+                            val rounded = dpVal.roundToInt().coerceIn(
+                                OrientationTriggerProfile.MIN_THICKNESS_DP,
+                                OrientationTriggerProfile.MAX_THICKNESS_DP,
+                            )
+                            val next = updateProfile(effectiveConfig, selectedOrientation) {
+                                it.copy(thicknessDp = rounded)
+                            }
+                            draftConfig = next
+                            onApplyLivePreviewConfig(next)
+                        },
+                        onValueChangeFinished = {
+                            val committed = activeProfile.thicknessDp
+                            draftConfig = null
+                            onCommitTriggerConfig { current ->
+                                updateProfile(current, selectedOrientation) {
+                                    it.copy(thicknessDp = committed)
+                                }
+                            }
+                        },
+                        valueRange = OrientationTriggerProfile.MIN_THICKNESS_DP.toFloat()..
+                            OrientationTriggerProfile.MAX_THICKNESS_DP.toFloat(),
+                    )
+
+                    SwitchRow(
+                        label = stringResource(R.string.trigger_auto_hide_fullscreen),
+                        checked = effectiveConfig.autoHideInFullscreen,
+                        onCheckedChange = { hide ->
+                            draftConfig = null
+                            onCommitTriggerConfig { it.copy(autoHideInFullscreen = hide) }
+                        },
+                    )
+                    SwitchRow(
+                        label = stringResource(R.string.trigger_system_gesture_exclusion),
+                        checked = effectiveConfig.requestSystemGestureExclusion,
+                        onCheckedChange = { enabled ->
+                            draftConfig = null
+                            onCommitTriggerConfig { it.copy(requestSystemGestureExclusion = enabled) }
+                        },
+                    )
+                }
+            }
+        }
+
+        // 5. 1B IME Policy & Back Gap
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.trigger_ime_section),
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        val imeOptions = listOf(
+                            ImeBehavior.TRIM_ABOVE_IME to stringResource(R.string.trigger_ime_trim),
+                            ImeBehavior.HIDE to stringResource(R.string.trigger_ime_hide),
+                            ImeBehavior.DISABLED to stringResource(R.string.trigger_ime_disabled),
+                        )
+                        imeOptions.forEach { (behavior, label) ->
+                            FilterChip(
+                                selected = effectiveConfig.imeBehavior == behavior,
+                                onClick = {
+                                    draftConfig = null
+                                    onCommitTriggerConfig { it.copy(imeBehavior = behavior) }
+                                },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+
+                    if (effectiveConfig.imeBehavior == ImeBehavior.TRIM_ABOVE_IME) {
+                        Text(
+                            text = stringResource(R.string.trigger_slider_ime_gap, effectiveConfig.imeBackGapDp),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Slider(
+                            value = effectiveConfig.imeBackGapDp.toFloat(),
+                            onValueChange = { gap ->
+                                val rounded = gap.roundToInt().coerceIn(0, EdgeTriggerConfig.MAX_IME_BACK_GAP_DP)
+                                val next = effectiveConfig.copy(imeBackGapDp = rounded)
+                                draftConfig = next
+                                onApplyLivePreviewConfig(next)
+                            },
+                            onValueChangeFinished = {
+                                val committed = effectiveConfig.imeBackGapDp
+                                draftConfig = null
+                                onCommitTriggerConfig { it.copy(imeBackGapDp = committed) }
+                            },
+                            valueRange = 0f..EdgeTriggerConfig.MAX_IME_BACK_GAP_DP.toFloat(),
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
+            OutlinedButton(
+                onClick = {
+                    draftConfig = null
+                    onResetTriggers()
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(stringResource(R.string.trigger_reset_btn))
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+    }
+}
+
+@Composable
+private fun EdgeRoleSelector(
+    label: String,
+    selected: EdgeRole,
+    onSelected: (EdgeRole) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+        )
+        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+            val roles = listOf(
+                EdgeRole.SLIDE to stringResource(R.string.trigger_role_slide),
+                EdgeRole.SLIDEBAR to stringResource(R.string.trigger_role_slidebar),
+                EdgeRole.DISABLED to stringResource(R.string.trigger_role_disabled),
+            )
+            roles.forEachIndexed { index, (role, roleLabel) ->
+                SegmentedButton(
+                    selected = selected == role,
+                    onClick = { onSelected(role) },
+                    shape = SegmentedButtonDefaults.itemShape(index = index, count = roles.size),
+                ) {
+                    Text(roleLabel, maxLines = 1)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StripStatusLine(
+    edgeLabel: String,
+    strip: EdgeStripEvaluation,
+) {
+    val roleName = when (strip.role) {
+        EdgeRole.SLIDE -> stringResource(R.string.trigger_role_slide)
+        EdgeRole.SLIDEBAR -> stringResource(R.string.trigger_role_slidebar)
+        EdgeRole.DISABLED -> stringResource(R.string.trigger_role_disabled)
+    }
+    val statusDetail = when {
+        strip.isVisible && strip.isSwitcherActive -> {
+            val backSuffix = if (strip.delegatedBackZones.isNotEmpty()) {
+                stringResource(R.string.trigger_preview_back_zones_suffix, strip.delegatedBackZones.size)
+            } else {
+                ""
+            }
+            stringResource(R.string.trigger_preview_status_active, strip.effectiveHeightDp, backSuffix)
+        }
+        strip.isVisible -> {
+            stringResource(R.string.trigger_preview_status_back_only, strip.suppressionReason.name)
+        }
+        else -> {
+            stringResource(R.string.trigger_preview_status_suppressed, strip.suppressionReason.name)
+        }
+    }
+
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            text = stringResource(R.string.trigger_preview_strip_status, edgeLabel, roleName, statusDetail),
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.Medium,
+        )
+        if (strip.isShiftedByIme) {
+            Text(
+                text = stringResource(R.string.trigger_preview_ime_shifted),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.tertiary,
+            )
+        }
+    }
+}
+
+@Composable
+private fun SwitchRow(
+    label: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 12.dp),
+        )
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+        )
+    }
+}
+
+private fun updateProfile(
+    config: EdgeTriggerConfig,
+    orientation: ScreenOrientation,
+    transform: (OrientationTriggerProfile) -> OrientationTriggerProfile,
+): EdgeTriggerConfig = if (orientation == ScreenOrientation.PORTRAIT) {
+    config.copy(portraitProfile = transform(config.portraitProfile))
+} else {
+    config.copy(landscapeProfile = transform(config.landscapeProfile))
+}
+
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawScreenRect(
+    rect: ScreenRect,
+    scaleX: Float,
+    scaleY: Float,
+    canvasWidth: Float,
+    isLeft: Boolean,
+    minVisualWidthPx: Float,
+    color: Color,
+) {
+    if (rect.isEmpty) return
+    val top = (rect.top * scaleY).coerceIn(0f, size.height)
+    val height = (rect.height * scaleY).coerceAtLeast(2f)
+    val scaledWidth = (rect.width * scaleX).coerceAtLeast(minVisualWidthPx)
+    val left = if (isLeft) 0f else (canvasWidth - scaledWidth).coerceAtLeast(0f)
+    drawRoundRect(
+        color = color,
+        topLeft = Offset(left, top),
+        size = Size(scaledWidth, height.coerceAtMost(size.height - top)),
+        cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
+    )
+}

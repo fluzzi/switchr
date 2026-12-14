@@ -1152,4 +1152,52 @@ class IconPackRepositoryTest {
         assertEquals("mono_${pkg}_${lightA.cacheToken}", repo.peekMemoryIcon(pkg, act)?.bitmap?.label)
         assertEquals(resolved.accentColorArgb, repo.state.value.resolvedAccentsByPackage[pkg])
     }
+
+    @Test
+    fun loadActivePackDrawablePreviewResolvesSafelyWithZeroUiIoAndHandlesCounterexamples() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val packPkg = "com.pack.delta"
+        val codec = FakeBitmapCodec()
+        val packGateway = FakePackGateway().apply {
+            packs = listOf(IconPackInfo(packPkg, "Delta", versionCode = 5L))
+            drawablesByKey[packPkg to "ic_chrome"] = solidBitmapData("pack_chrome", 0xFF4285F4.toInt())
+        }
+        val persistence = FakePersistence(IconPackPersistedConfig(activePackPackageName = null))
+        val repo = IconPackRepository(
+            packGateway = packGateway,
+            systemGateway = FakeSystemGateway(),
+            bitmapCodec = codec,
+            iconCompositor = PureJvmArgbIconCompositor { w, h, px -> FakeBitmap("c", w, h, px) },
+            persistence = persistence,
+            diskCache = FileIconDiskCache(File(tempFolder.root, "preview_cache"), codec),
+            repositoryScope = backgroundScope,
+            ioDispatcher = dispatcher,
+            computeDispatcher = dispatcher,
+        )
+
+        // Counterexample 1: no active pack -> returns null without querying pack drawables
+        assertNull(repo.loadActivePackDrawablePreview("ic_chrome"))
+        assertEquals(0, packGateway.loadPackDrawableCalls.get())
+
+        // Activate pack -> resolves valid & @drawable/-prefixed drawables with 0 UI-thread I/O violations
+        assertTrue(repo.setActiveIconPack(packPkg) is IconPackMutationResult.Committed)
+        val preview = repo.loadActivePackDrawablePreview("ic_chrome")
+        assertNotNull(preview)
+        assertEquals("pack_chrome", preview!!.label)
+        assertEquals("pack_chrome", repo.loadActivePackDrawablePreview("@drawable/ic_chrome")?.label)
+        assertEquals(0L, repo.state.value.cacheMetrics.uiThreadIoViolations)
+
+        // Counterexample 2: invalid / traversal identifiers rejected cleanly before gateway I/O
+        val callsBeforeInvalid = packGateway.loadPackDrawableCalls.get()
+        assertNull(repo.loadActivePackDrawablePreview("../bad"))
+        assertNull(repo.loadActivePackDrawablePreview(""))
+        assertNull(repo.loadActivePackDrawablePreview("sub/dir"))
+        assertEquals(callsBeforeInvalid, packGateway.loadPackDrawableCalls.get())
+
+        // Counterexample 3: missing drawable in active pack or pack uninstalled -> returns null safely
+        assertNull(repo.loadActivePackDrawablePreview("ic_nonexistent"))
+        packGateway.packs = emptyList()
+        packGateway.drawablesByKey.clear()
+        assertNull(repo.loadActivePackDrawablePreview("ic_chrome"))
+    }
 }
