@@ -171,6 +171,13 @@ class SwitchrAccessibilityService : AccessibilityService() {
             (activeWindowRenderer ?: fallbackRenderer).render(state)
         }
 
+        override fun renderFrame(
+            state: SwitcherRenderState,
+            viewport: SlidebarViewportSnapshot,
+        ) {
+            (activeWindowRenderer ?: fallbackRenderer).renderFrame(state, viewport)
+        }
+
         override fun triggerQuickFlipFeedback(edge: EdgeSide, targetItem: SwitcherItemModel) {
             (activeWindowRenderer ?: fallbackRenderer).triggerQuickFlipFeedback(edge, targetItem)
         }

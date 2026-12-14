@@ -138,8 +138,9 @@
     <string name="switcher_preset_frosted">Frosted Glass</string>
     <string name="switcher_preset_pure">Pure Icon</string>
     <string name="switcher_swipe_down_section">Swipe Down Action (Default: HOME)</string>
-    <string name="switcher_swipe_up_section">Swipe Up Action (Default: NONE)</string>
+    <string name="switcher_swipe_up_section">Swipe Up Action (Default: CANCEL)</string>
     <string name="switcher_action_none">NONE</string>
+    <string name="switcher_action_cancel">CANCEL</string>
     <string name="switcher_action_home">HOME</string>
     <string name="switcher_action_back">BACK</string>
     <string name="switcher_action_recents">RECENTS</string>

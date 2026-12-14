@@ -87,17 +87,19 @@
 
 1. **Máquina de Estados Pura y Contrato `SwitcherRenderer` (`TKT-005`):**
    - Estados determinísticos: `IDLE → EDGE_TRACKING → SLIDE_ACTIVE ↔ SHUFFLE_BUMP → EDGE_DWELL → SLIDEBAR_OPEN → COMMIT / CANCEL`.
+   - Seguimiento exclusivamente horizontal del cuadrado `Slide` con bloqueo vertical estricto en `anchorY = downRawY`; rebote *Alt-Tab* (`SHUFFLE_BUMP`, re-entrando al borde de origen `<= 24 dp` y saliendo `>= 40 dp`) y *dwell* hacia `Slidebar` (`140 ms` / `320 ms` en `<= 24 dp`) operan exclusivamente en el borde de origen (cancelando limpiamente al soltar rápido en `<= 24 dp`), sin disparos espurios en aire libre.
    - `Live Switching` con debounce de `110 ms` y rollback automático a `App_0` ante `CANCEL`.
    - 3 presets visuales de `Slide`: `Material You Tonal`, `Frosted Glass` y `Pure Icon`.
-   - Contrato desacoplado `SwitcherRenderer` operando sobre modelos inmutables (`SwitcherRenderState` con copia defensiva de `items` y validación estricta de `anchorY`, `morphProgress`, `closeGestureProgress` y `selectedIndex`, más `SwitcherItemModel` con validación de `packageName`, `unreadBadgeCount`, `AppPair` no degenerado y `taskId`).
+   - Contrato desacoplado `SwitcherRenderer` con pase coalescido `renderFrame(state, viewport)` y telemetría *throttled* a 120 Hz operando sobre modelos inmutables (`SwitcherRenderState` con copia defensiva de `items` y validación estricta de `anchorY`, `morphProgress`, `closeGestureProgress` y `selectedIndex`, más `SwitcherItemModel` con validación de `packageName`, `unreadBadgeCount`, `AppPair` no degenerado y `taskId`).
 2. **Reglas de Gestos Direccionales en `Slide`:**
-   - **Cruzar al borde opuesto (`Swipe to opposite edge`):** **SIEMPRE fijo = `CLOSE_APP`** vía `PrivilegedController` (degradación limpia sin crashes ni bloqueo cuando Shizuku no está activo).
-   - **Deslizar hacia abajo (`Swipe Down`):** Configurable; default = **`HOME`**.
-   - **Deslizar hacia arriba (`Swipe Up`):** Configurable; default = **`NONE`**.
-   - **Catálogo configurable para Arriba/Abajo:** `NONE`, `HOME`, `BACK`, `RECENTS`, `OPEN_SLIDEBAR`, `LOCK_SCREEN`.
+   - **Cruzar al borde opuesto (`Swipe to opposite edge`):** **SIEMPRE fijo = `CLOSE_APP`** (rampa `2C` desde `78%` y armado exclusivo al tocar `<= 28 dp` del borde opuesto) vía `PrivilegedController` (degradación limpia sin crashes ni bloqueo cuando Shizuku no está activo).
+   - **Deslizar hacia abajo (`Swipe Down`):** Configurable (zona espacial estricta `rawY > cardBottom` del cuadrado `Slide` bloqueado en `anchorY`); default = **`HOME`**.
+   - **Deslizar hacia arriba (`Swipe Up`):** Configurable (zona espacial estricta `rawY < cardTop` del cuadrado `Slide` bloqueado en `anchorY`); default = **`CANCEL`**.
+   - **Soltar sobre el cuadrado (`cardTop..cardBottom`) fuera del borde de origen y sin tocar el borde opuesto:** Conmuta a la app seleccionada.
+   - **Catálogo configurable para Arriba/Abajo (7 opciones):** `NONE`, `CANCEL`, `HOME`, `BACK`, `RECENTS`, `OPEN_SLIDEBAR`, `LOCK_SCREEN`.
 3. **Mejoras de Renderizado y Experiencia (`1A`, `1D`, `2B`, `2C`, `2E`, `3A`–`3C`):**
    - **`1A` (`Quick Flip` `<100 ms`):** Flick rápido (`<~80 ms`) sin shuffle conmuta directo a `App_1` con micro-destello y `PRIMITIVE_TICK` (`triggerQuickFlipFeedback`).
-   - **`1D` (`Slidebar` Scrollable Anclada al Pulgar + *Bottom-Up*):** Cápsula alineada a `downY` clampada en pantalla, orden *bottom-up* opcional, scroll inercial 120 Hz (`OverScroller` + stretch overscroll + *fading edges*), auto-scroll continuo a `~48 dp` de los extremos, zoom `1.18x`, píldora lateral con nombre y ancla `Home` fija.
+   - **`1D` (`Slidebar` Carrusel Circular Infinito Anclada al Centro + *Bottom-Up*):** Cápsula centrando el ítem activo en `downY` clampada en pantalla, carrusel circular infinito para `N >= 2` (`N <= 1` sin duplicación), orden *bottom-up* opcional, scroll inercial 120 Hz (`OverScroller` + *fading edges*), auto-scroll continuo a `~48 dp` de los extremos, zoom `1.18x`, píldora lateral con nombre y ancla `Home` fija al pie.
    - **`2B` (*Morphing* `Slide → Slidebar`):** Transición física continua Shared-Bounds (`SpringAnimation` 120 Hz, `morphProgress` en `0f..1f`).
    - **`2C` (Feedback Progresivo de Cierre):** Interpolación continua (`closeGestureProgress` en `0f..1f`) hacia `errorContainer` + ícono `✕` + pulso háptico `PRIMITIVE_THUD`.
    - **`2E` (Micro-Badges Locales):** `SwitchrNotificationListenerService` opcional (estrictamente `0` `INTERNET`) exponiendo `StateFlow<Map<String, Int>>` para `unreadBadgeCount`.

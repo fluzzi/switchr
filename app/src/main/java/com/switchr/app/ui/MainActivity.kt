@@ -2100,6 +2100,7 @@ private fun VerticalActionSelectorGrid(
 ) {
     val firstRow = listOf(
         SlideVerticalAction.NONE to R.string.switcher_action_none,
+        SlideVerticalAction.CANCEL to R.string.switcher_action_cancel,
         SlideVerticalAction.HOME to R.string.switcher_action_home,
         SlideVerticalAction.BACK to R.string.switcher_action_back,
     )

@@ -14,6 +14,7 @@ enum class SlideVisualPreset {
 
 enum class SlideVerticalAction {
     NONE,
+    CANCEL,
     HOME,
     BACK,
     RECENTS,
@@ -23,6 +24,7 @@ enum class SlideVerticalAction {
 
     fun toSystemGlobalActionOrNull(): SystemGlobalAction? = when (this) {
         NONE,
+        CANCEL,
         OPEN_SLIDEBAR,
         -> null
         HOME -> SystemGlobalAction.HOME
@@ -91,7 +93,7 @@ class SwitcherConfig private constructor(
         operator fun invoke(
             slidePreset: SlideVisualPreset = SlideVisualPreset.MATERIAL_YOU_TONAL,
             swipeDownAction: SlideVerticalAction = SlideVerticalAction.HOME,
-            swipeUpAction: SlideVerticalAction = SlideVerticalAction.NONE,
+            swipeUpAction: SlideVerticalAction = SlideVerticalAction.CANCEL,
             liveSwitchingEnabled: Boolean = false,
             bottomUpOrder: Boolean = false,
             quickFlipEnabled: Boolean = true,
@@ -178,6 +180,12 @@ data class SlidebarViewportSnapshot(
     val isLatchedInteractive: Boolean = false,
     val activeVerticalActionPreview: SlideVerticalAction = SlideVerticalAction.NONE,
     val isForceCloseSupported: Boolean = false,
+    val slideCardLeftPx: Float = 0f,
+    val slideCardTopPx: Float = 0f,
+    val slideCardRightPx: Float = 0f,
+    val slideCardBottomPx: Float = 0f,
+    val cycleHeightPx: Float = 0f,
+    val isCircularCarousel: Boolean = false,
 ) {
     init {
         require(capsuleLeftPx.isFinite()) { "capsuleLeftPx must be finite" }
@@ -205,6 +213,17 @@ data class SlidebarViewportSnapshot(
         }
         require(bottomOverscrollPull.isFinite() && bottomOverscrollPull in 0f..1f) {
             "bottomOverscrollPull ($bottomOverscrollPull) must be in 0f..1f"
+        }
+        require(slideCardLeftPx.isFinite()) { "slideCardLeftPx must be finite" }
+        require(slideCardTopPx.isFinite()) { "slideCardTopPx must be finite" }
+        require(slideCardRightPx.isFinite() && slideCardRightPx >= slideCardLeftPx) {
+            "slideCardRightPx ($slideCardRightPx) must be >= slideCardLeftPx ($slideCardLeftPx)"
+        }
+        require(slideCardBottomPx.isFinite() && slideCardBottomPx >= slideCardTopPx) {
+            "slideCardBottomPx ($slideCardBottomPx) must be >= slideCardTopPx ($slideCardTopPx)"
+        }
+        require(cycleHeightPx.isFinite() && cycleHeightPx >= 0f) {
+            "cycleHeightPx ($cycleHeightPx) must be finite and >= 0f"
         }
     }
 }
@@ -302,6 +321,14 @@ interface SwitcherRenderer {
 
     fun render(state: SwitcherRenderState)
 
+    fun renderFrame(
+        state: SwitcherRenderState,
+        viewport: SlidebarViewportSnapshot,
+    ) {
+        setSlidebarViewportState(viewport)
+        render(state)
+    }
+
     fun triggerQuickFlipFeedback(edge: EdgeSide, targetItem: SwitcherItemModel)
 
     fun dismiss()
@@ -353,6 +380,14 @@ class NoOpSwitcherRenderer : SwitcherRenderer {
         private set
 
     override fun render(state: SwitcherRenderState) {
+        currentState = state
+    }
+
+    override fun renderFrame(
+        state: SwitcherRenderState,
+        viewport: SlidebarViewportSnapshot,
+    ) {
+        lastViewportState = viewport
         currentState = state
     }
 

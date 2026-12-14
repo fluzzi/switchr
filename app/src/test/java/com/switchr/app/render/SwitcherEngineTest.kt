@@ -22,7 +22,9 @@ import com.switchr.app.trigger.EdgeRole
 import com.switchr.app.trigger.EdgeTriggerRuntimeHub
 import com.switchr.app.trigger.ScreenRect
 import java.io.IOException
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -289,7 +291,7 @@ class SwitcherEngineTest {
         val defaultCfg = SwitcherConfig()
         assertEquals(SlideVisualPreset.MATERIAL_YOU_TONAL, defaultCfg.slidePreset)
         assertEquals(SlideVerticalAction.HOME, defaultCfg.swipeDownAction)
-        assertEquals(SlideVerticalAction.NONE, defaultCfg.swipeUpAction)
+        assertEquals(SlideVerticalAction.CANCEL, defaultCfg.swipeUpAction)
         assertFalse(defaultCfg.liveSwitchingEnabled)
         assertFalse(defaultCfg.bottomUpOrder)
         assertTrue(defaultCfg.quickFlipEnabled)
@@ -310,6 +312,18 @@ class SwitcherEngineTest {
         assertThrowsIllegalArgument("SlidebarViewportSnapshot negative maxScrollPx") {
             SlidebarViewportSnapshot(maxScrollPx = -1f)
         }
+        assertThrowsIllegalArgument("SlidebarViewportSnapshot slideCardRightPx < slideCardLeftPx") {
+            SlidebarViewportSnapshot(slideCardLeftPx = 100f, slideCardRightPx = 50f)
+        }
+        assertThrowsIllegalArgument("SlidebarViewportSnapshot slideCardBottomPx < slideCardTopPx") {
+            SlidebarViewportSnapshot(slideCardTopPx = 100f, slideCardBottomPx = 50f)
+        }
+        assertThrowsIllegalArgument("SlidebarViewportSnapshot negative cycleHeightPx") {
+            SlidebarViewportSnapshot(cycleHeightPx = -1f)
+        }
+        assertThrowsIllegalArgument("SlidebarViewportSnapshot NaN slideCardLeftPx") {
+            SlidebarViewportSnapshot(slideCardLeftPx = Float.NaN)
+        }
         assertThrowsIllegalArgument("SwitcherTelemetryState negative closeAttempts") {
             SwitcherTelemetryState(closeAttempts = -1)
         }
@@ -320,10 +334,15 @@ class SwitcherEngineTest {
         renderer.setOverlayInteractive(true)
         renderer.renderDelegatedBack(DelegatedBackVisualState(isActive = true, progress = 0.5f))
         renderer.triggerCloseUnsupportedFeedback(EdgeSide.LEFT, sample)
-        renderer.setSlidebarViewportState(SlidebarViewportSnapshot(isLatchedInteractive = true))
+        renderer.renderFrame(
+            SwitcherRenderState(mode = SwitcherMode.SLIDE, items = listOf(sample), selectedIndex = 0),
+            SlidebarViewportSnapshot(isLatchedInteractive = true),
+        )
         assertTrue(renderer.isOverlayInteractive)
         assertTrue(renderer.lastDelegatedBackState.isActive)
         assertNotNull(renderer.lastCloseUnsupportedItem)
+        assertEquals(SwitcherMode.SLIDE, renderer.currentState.mode)
+        assertTrue(renderer.lastViewportState.isLatchedInteractive)
 
         renderer.dismiss()
         assertFalse(renderer.isOverlayInteractive)
@@ -441,49 +460,46 @@ class SwitcherEngineTest {
         assertEquals(SwitcherGesturePhase.SLIDE_ACTIVE, h.stateMachine.phase)
         assertEquals(1, h.stateMachine.selectedIndex) // App_1
 
-        // 4 Alt-Tab Shuffle cycles: 1 -> 2 -> 3 -> 0 -> 1
+        // 4 Alt-Tab Shuffle cycles via origin-edge return (<= 24 dp) and bounce (>= 40 dp): 1 -> 2 -> 3 -> 0 -> 1
         val expectedOrder = listOf(2, 3, 0, 1)
         for (expectedIdx in expectedOrder) {
             h.clock.nowMs += 20L
-            // Retreat by >= 24 dp
-            h.stateMachine.onEdgeTouchMove(10f + dp(70f), 1000f, h.clock.nowMs)
+            h.stateMachine.onEdgeTouchMove(dp(16f), 1000f, h.clock.nowMs)
             h.clock.nowMs += 20L
-            // Re-advance by >= 18 dp -> SHUFFLE_BUMP
-            h.stateMachine.onEdgeTouchMove(10f + dp(100f), 1000f, h.clock.nowMs)
+            h.stateMachine.onEdgeTouchMove(dp(60f), 1000f, h.clock.nowMs)
             assertEquals(SwitcherGesturePhase.SHUFFLE_BUMP, h.stateMachine.phase)
             assertEquals(expectedIdx, h.stateMachine.selectedIndex)
         }
         assertEquals(4, h.haptics.count { it == SwitcherHapticCue.SHUFFLE_LOW_TICK })
 
-        // Anti-false-bump counterexample: drag into close ramp (55% width -> closeGestureProgress > 0) and retreat back to Slide zone
+        // Anti-false-bump counterexample: drag to opposite edge close zone and retreat back to Slide zone
         h.clock.nowMs += 20L
-        h.stateMachine.onEdgeTouchMove(pixel9Screen.width * 0.62f, 1000f, h.clock.nowMs)
-        assertTrue(h.renderer.currentState.closeGestureProgress > 0.5f)
+        h.stateMachine.onEdgeTouchMove(pixel9Screen.width - dp(20f), 1000f, h.clock.nowMs)
+        assertEquals(1f, h.renderer.currentState.closeGestureProgress, 0.001f)
         h.clock.nowMs += 20L
-        h.stateMachine.onEdgeTouchMove(10f + dp(60f), 1000f, h.clock.nowMs)
+        h.stateMachine.onEdgeTouchMove(dp(60f), 1000f, h.clock.nowMs)
         assertEquals(0f, h.renderer.currentState.closeGestureProgress, 0.001f)
         assertEquals(1, h.stateMachine.selectedIndex) // Must NOT shuffle!
 
-        h.stateMachine.onEdgeTouchUp(10f + dp(60f), 1000f, h.clock.nowMs)
+        h.stateMachine.onEdgeTouchUp(dp(60f), 1000f, h.clock.nowMs)
         assertEquals(listOf("com.app.item1"), h.launchedApps)
 
-        // Counterexample: empty MRU list never throws on shuffle, Swipe Down executes HOME
+        // Counterexample: empty MRU list never throws on origin-edge shuffle; neutral release cancels cleanly
         val emptySnap = mruSnapshot(emptyList(), foreground = null, quickSwitchTarget = null)
         h.stateMachine.onEdgeTouchDown(
             EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1000f, h.clock.nowMs, pixel9Screen, pixel9Density, emptySnap, emptySet(),
             SwitcherConfig(),
         )
         h.clock.nowMs += 100L
-        h.stateMachine.onEdgeTouchMove(10f + dp(100f), 1000f, h.clock.nowMs)
+        h.stateMachine.onEdgeTouchMove(dp(100f), 1000f, h.clock.nowMs)
         assertEquals(-1, h.stateMachine.selectedIndex)
-        h.stateMachine.onEdgeTouchMove(10f + dp(60f), 1000f, h.clock.nowMs + 20L)
-        h.stateMachine.onEdgeTouchMove(10f + dp(100f), 1000f, h.clock.nowMs + 40L)
+        h.stateMachine.onEdgeTouchMove(dp(16f), 1000f, h.clock.nowMs + 20L)
+        h.stateMachine.onEdgeTouchMove(dp(60f), 1000f, h.clock.nowMs + 40L)
         assertEquals(-1, h.stateMachine.selectedIndex)
-        // Neutral release cancels cleanly
-        h.stateMachine.onEdgeTouchUp(10f + dp(100f), 1000f, h.clock.nowMs + 50L)
+        h.stateMachine.onEdgeTouchUp(dp(60f), 1000f, h.clock.nowMs + 50L)
         assertEquals(SwitcherGesturePhase.IDLE, h.stateMachine.phase)
 
-        // Single-item MRU stays at index 0 after shuffle attempt
+        // Single-item MRU stays at index 0 after origin-edge shuffle bounce
         val singleSnap = mruSnapshot(sampleItems(1), foreground = "com.app.other", quickSwitchTarget = null)
         h.stateMachine.onEdgeTouchDown(
             EdgeSide.RIGHT, EdgeRole.SLIDE, 1070f, 1000f, h.clock.nowMs, pixel9Screen, pixel9Density, singleSnap, emptySet(),
@@ -492,8 +508,8 @@ class SwitcherEngineTest {
         h.clock.nowMs += 100L
         h.stateMachine.onEdgeTouchMove(1070f - dp(100f), 1000f, h.clock.nowMs)
         assertEquals(0, h.stateMachine.selectedIndex)
-        h.stateMachine.onEdgeTouchMove(1070f - dp(60f), 1000f, h.clock.nowMs + 20L)
-        h.stateMachine.onEdgeTouchMove(1070f - dp(100f), 1000f, h.clock.nowMs + 40L)
+        h.stateMachine.onEdgeTouchMove(1080f - dp(16f), 1000f, h.clock.nowMs + 20L)
+        h.stateMachine.onEdgeTouchMove(1080f - dp(60f), 1000f, h.clock.nowMs + 40L)
         assertEquals(0, h.stateMachine.selectedIndex)
         h.stateMachine.onEdgeTouchCancel()
     }
@@ -509,25 +525,27 @@ class SwitcherEngineTest {
             SwitcherConfig(),
         )
         h.advanceTo(1090L)
-        h.stateMachine.onEdgeTouchMove(10f + dp(50f), 1200f, 1090L)
+        h.stateMachine.onEdgeTouchMove(dp(50f), 1200f, 1090L)
         assertEquals(SwitcherGesturePhase.SLIDE_ACTIVE, h.stateMachine.phase)
 
-        // Hold still -> 140 ms -> EDGE_DWELL (MORPHING_TO_SLIDEBAR with morphProgress > 0)
-        h.advanceTo(1090L + SwitcherStateMachine.DWELL_START_MS)
+        // Return to origin edge zone (<= 24 dp) and hold still -> 140 ms -> EDGE_DWELL (MORPHING_TO_SLIDEBAR)
+        h.advanceTo(1110L)
+        h.stateMachine.onEdgeTouchMove(dp(16f), 1200f, 1110L)
+        h.advanceTo(1110L + SwitcherStateMachine.DWELL_START_MS)
         assertEquals(SwitcherGesturePhase.EDGE_DWELL, h.stateMachine.phase)
         assertEquals(SwitcherMode.MORPHING_TO_SLIDEBAR, h.renderer.currentState.mode)
         assertTrue(h.renderer.currentState.morphProgress > 0f)
 
-        // Move > 12 dp at +200 ms -> abort dwell back to SLIDE_ACTIVE
-        h.advanceTo(1090L + 200L)
-        h.stateMachine.onEdgeTouchMove(10f + dp(68f), 1200f, 1290L)
+        // Move > 12 dp inside origin zone at +200 ms -> abort dwell back to SLIDE_ACTIVE
+        h.advanceTo(1110L + 200L)
+        h.stateMachine.onEdgeTouchMove(dp(16f), 1200f + dp(18f), 1310L)
         assertEquals(SwitcherGesturePhase.SLIDE_ACTIVE, h.stateMachine.phase)
         assertEquals(SwitcherMode.SLIDE, h.renderer.currentState.mode)
 
-        // Hold still at new position -> 140 ms EDGE_DWELL, 320 ms SLIDEBAR_OPEN
-        h.advanceTo(1290L + SwitcherStateMachine.DWELL_START_MS)
+        // Hold still at new position inside origin zone -> 140 ms EDGE_DWELL, 320 ms SLIDEBAR_OPEN
+        h.advanceTo(1310L + SwitcherStateMachine.DWELL_START_MS)
         assertEquals(SwitcherGesturePhase.EDGE_DWELL, h.stateMachine.phase)
-        h.advanceTo(1290L + SwitcherStateMachine.DWELL_COMPLETE_MS)
+        h.advanceTo(1310L + SwitcherStateMachine.DWELL_COMPLETE_MS)
         assertEquals(SwitcherGesturePhase.SLIDEBAR_OPEN, h.stateMachine.phase)
         assertEquals(SwitcherMode.SLIDEBAR, h.renderer.currentState.mode)
         assertEquals(1f, h.renderer.currentState.morphProgress, 0.001f)
@@ -636,16 +654,16 @@ class SwitcherEngineTest {
         h.advanceTo(1080L) // +60ms (< 110ms)
         assertTrue(h.liveSwitches.isEmpty())
 
-        // Shuffle -> item 2 at 1080ms
-        h.stateMachine.onEdgeTouchMove(10f + dp(70f), 1000f, 1080L)
-        h.stateMachine.onEdgeTouchMove(10f + dp(100f), 1000f, 1090L)
+        // Shuffle -> item 2 at 1080ms via origin-edge return + bounce
+        h.stateMachine.onEdgeTouchMove(dp(16f), 1000f, 1080L)
+        h.stateMachine.onEdgeTouchMove(dp(60f), 1000f, 1090L)
         assertEquals(2, h.stateMachine.selectedIndex)
         h.advanceTo(1150L) // +60ms (< 110ms)
         assertTrue(h.liveSwitches.isEmpty())
 
-        // Shuffle -> item 3 at 1150ms
-        h.stateMachine.onEdgeTouchMove(10f + dp(70f), 1000f, 1150L)
-        h.stateMachine.onEdgeTouchMove(10f + dp(100f), 1000f, 1160L)
+        // Shuffle -> item 3 at 1150ms via origin-edge return + bounce
+        h.stateMachine.onEdgeTouchMove(dp(16f), 1000f, 1150L)
+        h.stateMachine.onEdgeTouchMove(dp(60f), 1000f, 1160L)
         assertEquals(3, h.stateMachine.selectedIndex)
 
         // Pause 110ms -> launches item 3
@@ -659,11 +677,11 @@ class SwitcherEngineTest {
         assertEquals(items, h.stateMachine.gestureItems)
 
         // Release on item 3 -> COMMIT must NOT launch item 3 a second time!
-        h.stateMachine.onEdgeTouchUp(10f + dp(100f), 1000f, 1300L)
+        h.stateMachine.onEdgeTouchUp(dp(60f), 1000f, 1300L)
         assertEquals(listOf("com.app.item3"), h.launchedApps)
         assertTrue((h.commits.last() as SwitcherCommitAction.LaunchItem).alreadyLiveSwitched)
 
-        // 2. Rollback to regular App_0 on CANCEL after Live Switch
+        // 2. Rollback to regular App_0 on CANCEL (quick release in origin edge <= 24 dp) after Live Switch
         h.launchedApps.clear()
         h.liveSwitches.clear()
         h.stateMachine.onEdgeTouchDown(
@@ -674,8 +692,9 @@ class SwitcherEngineTest {
         h.advanceTo(2130L)
         assertEquals(listOf("com.app.item1"), h.launchedApps)
 
-        // Retreat to bezel <= 4 dp -> CANCEL -> restores App_0 (com.app.item0)
-        h.stateMachine.onEdgeTouchMove(dp(3f), 1000f, 2150L)
+        // Return to origin edge <= 24 dp and release -> CANCEL -> restores App_0 (com.app.item0)
+        h.stateMachine.onEdgeTouchMove(dp(16f), 1000f, 2150L)
+        h.stateMachine.onEdgeTouchUp(dp(16f), 1000f, 2160L)
         assertEquals(listOf("com.app.item1", "com.app.item0"), h.launchedApps)
 
         // 3. Rollback to CATEGORY_HOME launcher via GLOBAL_ACTION_HOME (0 startActivity to launcher!)
@@ -786,43 +805,49 @@ class SwitcherEngineTest {
 
     @Test
     fun directionalGestures2CCloseHysteresisAndSwipeUpDownConfigurable() {
-        // 1. 2C close progress, PRIMITIVE_THUD hysteresis (0.85f), and clean StandardController degradation
+        // 1. 2C close progress (78% -> <= 28 dp opposite edge), PRIMITIVE_THUD hysteresis (0.85f), and clean StandardController degradation
         val stdHarness = Harness(forceCloseSupported = false)
         val items = sampleItems(4)
         val snap = mruSnapshot(items)
+
+        val commitInward = (pixel9Screen.width - dp(SwitcherStateMachine.OPPOSITE_EDGE_CLOSE_ZONE_DP))
+            .coerceAtLeast(pixel9Screen.width * SwitcherStateMachine.CLOSE_COMMIT_FRACTION)
+        val rampStart = pixel9Screen.width * SwitcherStateMachine.CLOSE_RAMP_START_FRACTION
+        val rampSpan = commitInward - rampStart
 
         stdHarness.stateMachine.onEdgeTouchDown(
             EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1000f, 1000L, pixel9Screen, pixel9Density, snap, emptySet(),
             SwitcherConfig(),
         )
         stdHarness.stateMachine.onEdgeTouchMove(10f + dp(100f), 1000f, 1090L)
-        // Progress across 38%..72%
-        stdHarness.stateMachine.onEdgeTouchMove(pixel9Screen.width * 0.55f, 1000f, 1120L)
+        // Progress across 50% of close ramp (between 78% and <=28 dp opposite edge)
+        stdHarness.stateMachine.onEdgeTouchMove(rampStart + 0.50f * rampSpan, 1000f, 1120L)
         val midProgress = stdHarness.renderer.currentState.closeGestureProgress
         assertTrue(midProgress in 0.4f..0.6f)
 
-        // Cross 72% -> 1.0f + single PRIMITIVE_THUD
-        stdHarness.stateMachine.onEdgeTouchMove(pixel9Screen.width * 0.75f, 1000f, 1140L)
+        // Hit opposite edge (<= 28 dp from right edge) -> 1.0f + single PRIMITIVE_THUD
+        val oppositeEdgeHitX = pixel9Screen.width - dp(16f)
+        stdHarness.stateMachine.onEdgeTouchMove(oppositeEdgeHitX, 1000f, 1140L)
         assertEquals(1f, stdHarness.renderer.currentState.closeGestureProgress, 0.001f)
-        stdHarness.stateMachine.onEdgeTouchMove(pixel9Screen.width * 0.78f, 1000f, 1150L)
+        stdHarness.stateMachine.onEdgeTouchMove(oppositeEdgeHitX + dp(4f), 1000f, 1150L)
         assertEquals(1, stdHarness.haptics.count { it == SwitcherHapticCue.CLOSE_THRESHOLD_THUD })
 
         // Retreat slightly to 0.88 (>= 0.85 hysteresis) -> stays armed, no second THUD on return
-        stdHarness.stateMachine.onEdgeTouchMove(pixel9Screen.width * 0.68f, 1000f, 1160L)
-        stdHarness.stateMachine.onEdgeTouchMove(pixel9Screen.width * 0.75f, 1000f, 1170L)
+        stdHarness.stateMachine.onEdgeTouchMove(rampStart + 0.88f * rampSpan, 1000f, 1160L)
+        stdHarness.stateMachine.onEdgeTouchMove(oppositeEdgeHitX, 1000f, 1170L)
         assertEquals(1, stdHarness.haptics.count { it == SwitcherHapticCue.CLOSE_THRESHOLD_THUD })
 
-        // Retreat below 0.85 (to 0.60) -> disarms; crossing 1.0f again emits second THUD
-        stdHarness.stateMachine.onEdgeTouchMove(pixel9Screen.width * 0.58f, 1000f, 1180L)
-        stdHarness.stateMachine.onEdgeTouchMove(pixel9Screen.width * 0.75f, 1000f, 1190L)
+        // Retreat below 0.85 (to 0.60) -> disarms; crossing opposite edge again emits second THUD
+        stdHarness.stateMachine.onEdgeTouchMove(rampStart + 0.60f * rampSpan, 1000f, 1180L)
+        stdHarness.stateMachine.onEdgeTouchMove(oppositeEdgeHitX, 1000f, 1190L)
         assertEquals(2, stdHarness.haptics.count { it == SwitcherHapticCue.CLOSE_THRESHOLD_THUD })
 
         // Release at opposite edge -> executes CLOSE_APP, degrades cleanly under StandardController
-        stdHarness.stateMachine.onEdgeTouchUp(pixel9Screen.width * 0.75f, 1000f, 1200L)
+        stdHarness.stateMachine.onEdgeTouchUp(oppositeEdgeHitX, 1000f, 1200L)
         assertTrue(stdHarness.commits.single() is SwitcherCommitAction.CloseItem)
         assertNotNull(stdHarness.renderer.lastCloseUnsupportedItem)
 
-        // 2. Configurable Swipe Down (default HOME) and Swipe Up (default NONE, plus all 6 options)
+        // 2. Configurable Swipe Down and Swipe Up across all 7 options outside locked Slide square
         for (action in SlideVerticalAction.entries) {
             val h = Harness()
             val cfg = SwitcherConfig(swipeDownAction = action, swipeUpAction = action)
@@ -831,13 +856,17 @@ class SwitcherEngineTest {
                 cfg,
             )
             h.stateMachine.onEdgeTouchMove(10f + dp(100f), 1200f, 1090L)
-            h.stateMachine.onEdgeTouchMove(10f + dp(100f), 1200f + dp(80f), 1120L)
-            h.stateMachine.onEdgeTouchUp(10f + dp(100f), 1200f + dp(80f), 1140L)
+            h.stateMachine.onEdgeTouchMove(10f + dp(100f), 1200f + dp(95f), 1120L)
+            h.stateMachine.onEdgeTouchUp(10f + dp(100f), 1200f + dp(95f), 1140L)
 
             when (action) {
                 SlideVerticalAction.NONE -> {
-                    // NONE does not override normal release -> launches selected item
                     assertEquals(listOf("com.app.item1"), h.launchedApps)
+                }
+                SlideVerticalAction.CANCEL -> {
+                    assertTrue(h.launchedApps.isEmpty())
+                    assertTrue(h.globalActions.isEmpty())
+                    assertEquals(SwitcherGesturePhase.IDLE, h.stateMachine.phase)
                 }
                 SlideVerticalAction.OPEN_SLIDEBAR -> {
                     assertEquals(SwitcherGesturePhase.SLIDEBAR_OPEN, h.stateMachine.phase)
@@ -853,10 +882,27 @@ class SwitcherEngineTest {
 
     @Test
     fun slidebar1DThumbAnchoredBottomUpClampingInertialScrollAutoScrollAndLiveUninstall() {
-        // 1. Short list (4 items): maxScrollPx == 0f, fadingEdges == 0f
+        // 1. N=1 non-circular vs N=4 circular carousel
         val shortClock = FakeClock(1000L)
-        val shortScroll = SlidebarScrollEngine(DeterministicInertialScroller(shortClock))
-        shortScroll.recomputeLayout(
+        val singleScroll = SlidebarScrollEngine(DeterministicInertialScroller(shortClock))
+        singleScroll.recomputeLayout(
+            edge = EdgeSide.LEFT,
+            items = sampleItems(1),
+            anchorY = 1200f,
+            bottomUpOrder = false,
+            screenBounds = pixel9Screen,
+            density = pixel9Density,
+            resetScroll = true,
+            initialSelectedIndex = 0,
+        )
+        assertFalse(singleScroll.metrics.isCircular)
+        assertEquals(0f, singleScroll.maxScrollPx, 0.001f)
+        val singleSnap = singleScroll.snapshot(SlideVerticalAction.NONE, false)
+        assertEquals(0f, singleSnap.topFadeStrength, 0.001f)
+        assertEquals(0f, singleSnap.bottomFadeStrength, 0.001f)
+
+        val fourScroll = SlidebarScrollEngine(DeterministicInertialScroller(shortClock))
+        fourScroll.recomputeLayout(
             edge = EdgeSide.LEFT,
             items = sampleItems(4),
             anchorY = 1200f,
@@ -864,13 +910,15 @@ class SwitcherEngineTest {
             screenBounds = pixel9Screen,
             density = pixel9Density,
             resetScroll = true,
+            initialSelectedIndex = 1,
         )
-        assertEquals(0f, shortScroll.maxScrollPx, 0.001f)
-        val shortSnap = shortScroll.snapshot(SlideVerticalAction.NONE, false)
-        assertEquals(0f, shortSnap.topFadeStrength, 0.001f)
-        assertEquals(0f, shortSnap.bottomFadeStrength, 0.001f)
+        assertTrue(fourScroll.metrics.isCircular)
+        assertEquals(0f, fourScroll.maxScrollPx, 0.001f)
+        val fourSnap = fourScroll.snapshot(SlideVerticalAction.NONE, false)
+        assertEquals(0.55f, fourSnap.topFadeStrength, 0.001f)
+        assertEquals(0.55f, fourSnap.bottomFadeStrength, 0.001f)
 
-        // 2. Clamping at extreme downY = 0f and downY = 2424f + bottomUpOrder positioning
+        // 2. Clamping at extreme downY = 0f and downY = 2424f + bottomUpOrder circular positioning
         val longItems = sampleItems(25, pinnedCount = 3)
         val safeMarginPx = SlidebarGeometryMath.SCREEN_VERTICAL_SAFE_MARGIN_DP * pixel9Density
         for (bottomUp in listOf(false, true)) {
@@ -883,19 +931,20 @@ class SwitcherEngineTest {
                     screenBounds = pixel9Screen,
                     density = pixel9Density,
                 )
+                assertTrue(m.isCircular)
                 assertTrue(m.hasDivider)
+                assertEquals(25 * m.itemSlotHeightPx + 2 * m.dividerHeightPx, m.cycleHeightPx, 0.5f)
                 assertTrue(m.capsuleTopPx >= pixel9Screen.top + safeMarginPx - 0.5f)
                 assertTrue(m.capsuleBottomPx <= pixel9Screen.bottom - safeMarginPx + 0.5f)
                 assertTrue(m.maxScrollPx > 0f)
                 if (bottomUp) {
-                    // Item 0 sits in the lowest content slot right above Home footer
-                    val item0Bottom = m.slotTopInContentPx(0) + m.itemSlotHeightPx
-                    assertEquals(m.appsContentHeightPx, item0Bottom, 0.5f)
+                    val item0Bottom = m.slotTopInCyclePx(0) + m.itemSlotHeightPx
+                    assertEquals(m.cycleHeightPx - m.dividerHeightPx, item0Bottom, 0.5f)
                 }
             }
         }
 
-        // 3. Fling inertia, overscroll pull, and 48 dp continuous auto-scroll via StateMachine
+        // 3. Middle-anchored initial offset, circular 48 dp continuous auto-scroll, and circular fling inertia
         val h = Harness()
         val longSnap = mruSnapshot(longItems)
         h.stateMachine.onEdgeTouchDown(
@@ -905,66 +954,58 @@ class SwitcherEngineTest {
         h.stateMachine.onEdgeTouchMove(10f + dp(24f), 1200f, 1020L)
         assertEquals(SwitcherGesturePhase.SLIDEBAR_OPEN, h.stateMachine.phase)
         val initialVp = h.viewportHistory.last()
-        assertEquals(0f, initialVp.scrollOffsetPx, 0.5f)
+        assertTrue(initialVp.isCircularCarousel)
         assertTrue(initialVp.maxScrollPx > 0f)
-        assertEquals(0f, initialVp.topFadeStrength, 0.01f)
+        assertEquals(1f, initialVp.topFadeStrength, 0.01f)
         assertEquals(1f, initialVp.bottomFadeStrength, 0.01f)
 
-        // Move thumb into bottom 48 dp auto-scroll zone -> FrameClock runs and scrolls down continuously
+        // Move thumb into bottom 48 dp auto-scroll zone -> FrameClock runs and scrolls continuously
         val bottomAutoScrollY = initialVp.capsuleBottomPx - dp(SlidebarGeometryMath.HOME_FOOTER_HEIGHT_DP) - dp(20f)
         h.stateMachine.onEdgeTouchMove(10f + dp(24f), bottomAutoScrollY, 1040L)
         assertTrue(h.frames.isRunning)
-        h.frames.stepFrames(25, stepNanos = 16_000_000L) // ~400ms
-        val afterAutoScrollVp = h.viewportHistory.last()
+        var cumulativeAutoDelta = 0f
+        var prevScroll = h.viewportHistory.last().scrollOffsetPx
+        repeat(25) {
+            h.frames.stepFrames(1, stepNanos = 16_000_000L)
+            val nextScroll = h.viewportHistory.last().scrollOffsetPx
+            val delta = SlidebarGeometryMath.positiveMod(nextScroll - prevScroll, initialVp.cycleHeightPx)
+            cumulativeAutoDelta += delta
+            prevScroll = nextScroll
+        }
         assertTrue(
-            "Expected continuous 48dp auto-scroll to advance scrollOffsetPx (${afterAutoScrollVp.scrollOffsetPx})",
-            afterAutoScrollVp.scrollOffsetPx > 100f,
+            "Expected continuous 48dp auto-scroll to advance scrollOffsetPx ($cumulativeAutoDelta)",
+            cumulativeAutoDelta > 100f,
         )
-        assertTrue(afterAutoScrollVp.topFadeStrength > 0f)
 
-        // Release without scrub -> latched mode; fling upward + overscroll clamping
+        // Release without scrub -> latched mode; drag & fling smoothly wrap around circular ring
         h.stateMachine.onEdgeTouchUp(10f + dp(200f), bottomAutoScrollY, 1500L)
         assertTrue(h.stateMachine.isLatchedInteractive)
-        val capCx = (afterAutoScrollVp.capsuleLeftPx + afterAutoScrollVp.capsuleRightPx) * 0.5f
-        val capCy = (afterAutoScrollVp.capsuleTopPx + afterAutoScrollVp.capsuleBottomPx) * 0.5f
+        val capCx = (initialVp.capsuleLeftPx + initialVp.capsuleRightPx) * 0.5f
+        val capCy = (initialVp.capsuleTopPx + initialVp.capsuleBottomPx) * 0.5f
 
-        // Drag downward past scroll=0 to trigger topOverscrollPull
         h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, capCx, capCy, 1600L)
         h.clock.nowMs = 1620L
-        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_MOVE, capCx, capCy + dp(350f), 1620L)
-        assertEquals(0f, h.viewportHistory.last().scrollOffsetPx, 0.001f)
-        assertTrue(h.viewportHistory.last().topOverscrollPull > 0f)
-
-        // Fling upward quickly after reversing from top overscroll (finger moves up -> content scrolls down)
+        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_MOVE, capCx, capCy + dp(120f), 1620L)
         h.clock.nowMs = 1630L
-        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_MOVE, capCx, capCy + dp(330f), 1630L)
+        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_MOVE, capCx, capCy + dp(80f), 1630L)
         val preFlingOffset = h.viewportHistory.last().scrollOffsetPx
         h.clock.nowMs = 1640L
-        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_UP, capCx, capCy + dp(330f), 1640L)
+        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_UP, capCx, capCy + dp(80f), 1640L)
         assertFalse(h.scroller.isFinished)
         h.clock.nowMs = 1750L
         h.frames.stepFrames(10, stepNanos = 16_000_000L)
         val flungOffset = h.viewportHistory.last().scrollOffsetPx
-        assertTrue(
-            "Expected fling inertia to advance scroll beyond $preFlingOffset ($flungOffset)",
-            flungOffset > preFlingOffset && flungOffset <= afterAutoScrollVp.maxScrollPx,
-        )
+        assertTrue(flungOffset != preFlingOffset && flungOffset in 0f..<initialVp.cycleHeightPx)
 
-        // Drag upward past maxScrollPx to trigger bottomOverscrollPull clamped strictly to maxScrollPx
-        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, capCx, capCy, 1800L)
-        h.clock.nowMs = 1820L
-        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_MOVE, capCx, capCy - dp(1200f), 1820L)
-        assertEquals(afterAutoScrollVp.maxScrollPx, h.viewportHistory.last().scrollOffsetPx, 0.001f)
-        assertTrue(h.viewportHistory.last().bottomOverscrollPull > 0f)
-        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_UP, capCx, capCy - dp(1200f), 1850L)
-
-        // 4. Counterexample: Live uninstall removing selected item and shrinking list 25 -> 0 while latched never throws
+        // 4. Counterexample: Live uninstall removing selected item and shrinking list 25 -> 1 -> 0 while latched never throws
         val currentIdx = h.stateMachine.selectedIndex.coerceIn(0, longItems.lastIndex)
         val withoutSelected = longItems.filterIndexed { i, _ -> i != currentIdx }
         h.stateMachine.onMruSnapshotUpdated(mruSnapshot(withoutSelected, foreground = "com.app.item0"))
         assertTrue(h.stateMachine.selectedIndex in withoutSelected.indices)
         h.stateMachine.onMruSnapshotUpdated(mruSnapshot(sampleItems(1), foreground = "com.app.item0"))
         assertEquals(0, h.stateMachine.selectedIndex)
+        assertFalse(h.viewportHistory.last().isCircularCarousel)
+        assertEquals(0f, h.viewportHistory.last().scrollOffsetPx, 0.001f)
         h.stateMachine.onMruSnapshotUpdated(mruSnapshot(emptyList(), foreground = null, quickSwitchTarget = null))
         assertEquals(-1, h.stateMachine.selectedIndex)
         assertEquals(0f, h.viewportHistory.last().scrollOffsetPx, 0.001f)
@@ -1290,8 +1331,12 @@ class SwitcherEngineTest {
         )
         assertEquals(SwitcherMode.SLIDE, coordRenderer.currentState.mode)
 
-        // 3. Dwell to EDGE_DWELL morph -> FrameClock advances morphProgress smoothly to completion
-        h.clock.nowMs = 1150L + SwitcherStateMachine.DWELL_START_MS
+        // 3. Return to origin edge <= 24 dp and dwell -> FrameClock advances morphProgress smoothly to completion
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            dp(16f), 1000f, 1160L, switchrZone, backZone, pixel9Screen, pixel9Density,
+        )
+        h.clock.nowMs = 1160L + SwitcherStateMachine.DWELL_START_MS
         h.timers.advanceAndFireDue(h.clock) { token, at -> coord.onTimerTick(token, at) }
         assertEquals(SwitcherMode.MORPHING_TO_SLIDEBAR, coordRenderer.currentState.mode)
         assertTrue(h.frames.isRunning)
@@ -1306,13 +1351,13 @@ class SwitcherEngineTest {
         assertEquals(1f, coordRenderer.currentState.morphProgress, 0.002f)
         assertFalse(h.frames.isRunning)
 
-        // 4. Complete dwell into SLIDEBAR_OPEN and verify 120 Hz auto-scroll also advances to maxScrollPx
-        h.clock.nowMs = 1150L + SwitcherStateMachine.DWELL_COMPLETE_MS
+        // 4. Complete dwell into SLIDEBAR_OPEN and verify 120 Hz circular auto-scroll continues smoothly
+        h.clock.nowMs = 1160L + SwitcherStateMachine.DWELL_COMPLETE_MS
         h.timers.advanceAndFireDue(h.clock) { token, at -> coord.onTimerTick(token, at) }
         assertEquals(SwitcherMode.SLIDEBAR, coordRenderer.currentState.mode)
 
         val vpStart = coordRenderer.lastViewportState
-        assertTrue(vpStart.maxScrollPx > 0f)
+        assertTrue(vpStart.isCircularCarousel)
         val bottomAutoScrollY = vpStart.capsuleBottomPx - dp(SlidebarGeometryMath.HOME_FOOTER_HEIGHT_DP) - dp(20f)
         coord.onEdgeTouch(
             EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
@@ -1320,16 +1365,19 @@ class SwitcherEngineTest {
         )
         assertTrue(h.frames.isRunning)
 
-        h.frames.stepFrames(15, stepNanos = 8_333_333L)
-        val midScroll = coordRenderer.lastViewportState.scrollOffsetPx
-        assertTrue("Expected auto-scroll progress (> 100 px), got $midScroll", midScroll > 100f)
+        var totalAutoDelta = 0f
+        var prevOffset = coordRenderer.lastViewportState.scrollOffsetPx
+        repeat(15) {
+            h.frames.stepFrames(1, stepNanos = 8_333_333L)
+            val nextOffset = coordRenderer.lastViewportState.scrollOffsetPx
+            totalAutoDelta += SlidebarGeometryMath.positiveMod(nextOffset - prevOffset, vpStart.cycleHeightPx)
+            prevOffset = nextOffset
+        }
+        assertTrue("Expected auto-scroll progress (> 40 px), got $totalAutoDelta", totalAutoDelta > 40f)
         assertTrue(h.frames.isRunning)
 
-        h.frames.stepFrames(160, stepNanos = 8_333_333L)
-        assertEquals(vpStart.maxScrollPx, coordRenderer.lastViewportState.scrollOffsetPx, 0.5f)
-        assertFalse(h.frames.isRunning)
-
         coord.cancelAllActive()
+        assertFalse(h.frames.isRunning)
     }
 
     @Test
@@ -1352,15 +1400,15 @@ class SwitcherEngineTest {
         assertTrue(h.timers.isScheduled(TimerToken.LIVE_SWITCH_DEBOUNCE))
 
         // (a) Aborted close ramp cancels LIVE_SWITCH_DEBOUNCE and reschedules on retreat back to Slide zone
-        h.stateMachine.onEdgeTouchMove(pixel9Screen.width * 0.60f, 1200f, 1060L)
-        assertTrue(h.renderer.currentState.closeGestureProgress > 0.5f)
+        h.stateMachine.onEdgeTouchMove(pixel9Screen.width * 0.86f, 1200f, 1060L)
+        assertTrue(h.renderer.currentState.closeGestureProgress > 0.4f)
         assertFalse(h.timers.isScheduled(TimerToken.LIVE_SWITCH_DEBOUNCE))
 
         h.advanceTo(1260L) // +200ms inside close ramp -> 0 live switches
         assertTrue(h.liveSwitches.isEmpty())
         assertTrue(h.launchedApps.isEmpty())
 
-        h.stateMachine.onEdgeTouchMove(10f + dp(60f), 1200f, 1280L)
+        h.stateMachine.onEdgeTouchMove(dp(60f), 1200f, 1280L)
         assertEquals(0f, h.renderer.currentState.closeGestureProgress, 0.001f)
         assertEquals(1, h.stateMachine.selectedIndex)
         assertEquals(
@@ -1375,12 +1423,12 @@ class SwitcherEngineTest {
         assertEquals(listOf("com.app.item1"), h.liveSwitches.map { it.packageName })
 
         // (b) Armed vertical action (Swipe Down = HOME) cancels LIVE_SWITCH_DEBOUNCE and reschedules when disarmed
-        h.stateMachine.onEdgeTouchMove(10f + dp(30f), 1200f, 1410L)
-        h.stateMachine.onEdgeTouchMove(10f + dp(80f), 1200f, 1430L)
+        h.stateMachine.onEdgeTouchMove(dp(16f), 1200f, 1410L)
+        h.stateMachine.onEdgeTouchMove(dp(80f), 1200f, 1430L)
         assertEquals(2, h.stateMachine.selectedIndex)
         assertTrue(h.timers.isScheduled(TimerToken.LIVE_SWITCH_DEBOUNCE))
 
-        h.stateMachine.onEdgeTouchMove(10f + dp(80f), 1200f + dp(70f), 1470L)
+        h.stateMachine.onEdgeTouchMove(dp(80f), 1200f + dp(95f), 1470L)
         assertEquals(SlideVerticalAction.HOME, h.viewportHistory.last().activeVerticalActionPreview)
         assertFalse(h.timers.isScheduled(TimerToken.LIVE_SWITCH_DEBOUNCE))
 
@@ -1388,7 +1436,7 @@ class SwitcherEngineTest {
         assertEquals(listOf("com.app.item1"), h.launchedApps)
         assertTrue(h.globalActions.isEmpty())
 
-        h.stateMachine.onEdgeTouchMove(10f + dp(80f), 1200f, 1690L)
+        h.stateMachine.onEdgeTouchMove(dp(80f), 1200f, 1690L)
         assertEquals(SlideVerticalAction.NONE, h.viewportHistory.last().activeVerticalActionPreview)
         assertEquals(
             1690L + SwitcherStateMachine.LIVE_SWITCH_DEBOUNCE_MS,
@@ -1402,8 +1450,8 @@ class SwitcherEngineTest {
         assertEquals(listOf("com.app.item1", "com.app.item2"), h.liveSwitches.map { it.packageName })
 
         // Dynamic config toggle mid-gesture cancels and reschedules LIVE_SWITCH_DEBOUNCE properly
-        h.stateMachine.onEdgeTouchMove(10f + dp(40f), 1200f, 1820L)
-        h.stateMachine.onEdgeTouchMove(10f + dp(80f), 1200f, 1840L)
+        h.stateMachine.onEdgeTouchMove(dp(16f), 1200f, 1820L)
+        h.stateMachine.onEdgeTouchMove(dp(80f), 1200f, 1840L)
         assertEquals(3, h.stateMachine.selectedIndex)
         assertTrue(h.timers.isScheduled(TimerToken.LIVE_SWITCH_DEBOUNCE))
         h.clock.nowMs = 1860L
@@ -1418,8 +1466,432 @@ class SwitcherEngineTest {
         h.advanceTo(1900L + SwitcherStateMachine.LIVE_SWITCH_DEBOUNCE_MS)
         assertEquals(listOf("com.app.item1", "com.app.item2", "com.app.item3"), h.launchedApps)
 
-        h.stateMachine.onEdgeTouchUp(10f + dp(80f), 1200f, 2030L)
+        h.stateMachine.onEdgeTouchUp(dp(80f), 1200f, 2030L)
         assertEquals(listOf("com.app.item1", "com.app.item2", "com.app.item3"), h.launchedApps)
+    }
+
+    @Test
+    fun slideCardTracksHorizontallyWithFingerWhileStayingLockedVerticallyAtAnchorY() {
+        val h = Harness()
+        val snap = mruSnapshot(sampleItems(4))
+        val anchorY = 1200f
+
+        h.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, anchorY, 1000L, pixel9Screen, pixel9Density, snap, emptySet(),
+            SwitcherConfig(quickFlipEnabled = false),
+        )
+        h.stateMachine.onEdgeTouchMove(dp(120f), anchorY, 1020L)
+        val firstVp = h.viewportHistory.last()
+        val lockedTop = firstVp.slideCardTopPx
+        val lockedBottom = firstVp.slideCardBottomPx
+        assertEquals(anchorY, (lockedTop + lockedBottom) * 0.5f, 0.5f)
+        assertEquals(dp(120f), (firstVp.slideCardLeftPx + firstVp.slideCardRightPx) * 0.5f, 0.5f)
+
+        // Move finger wildly in Y and across X -> card X tracks finger while Y remains strictly locked at anchorY
+        for ((x, y) in listOf(dp(220f) to 700f, dp(310f) to 1750f, dp(90f) to 300f)) {
+            h.stateMachine.onEdgeTouchMove(x, y, 1040L)
+            val vp = h.viewportHistory.last()
+            assertEquals(lockedTop, vp.slideCardTopPx, 0.001f)
+            assertEquals(lockedBottom, vp.slideCardBottomPx, 0.001f)
+            assertEquals(x, (vp.slideCardLeftPx + vp.slideCardRightPx) * 0.5f, 0.5f)
+        }
+
+        // Clamping counterexample near screen top/bottom/horizontal edges
+        h.stateMachine.onEdgeTouchMove(dp(30f), 1200f, 1050L)
+        val leftClamped = h.viewportHistory.last()
+        assertEquals(dp(SlideCardGeometryMath.CARD_HORIZONTAL_MARGIN_DP), leftClamped.slideCardLeftPx, 0.5f)
+        assertEquals(lockedTop, leftClamped.slideCardTopPx, 0.001f)
+
+        h.stateMachine.onEdgeTouchMove(pixel9Screen.right.toFloat(), 1200f, 1060L)
+        val rightClamped = h.viewportHistory.last()
+        assertTrue(rightClamped.slideCardRightPx <= pixel9Screen.right - dp(SlideCardGeometryMath.CARD_HORIZONTAL_MARGIN_DP) + 0.5f)
+        assertEquals(lockedTop, rightClamped.slideCardTopPx, 0.001f)
+        h.stateMachine.onEdgeTouchCancel()
+
+        // Extreme top downY clamps within vertical safe margin and stays locked
+        h.stateMachine.onEdgeTouchDown(
+            EdgeSide.RIGHT, EdgeRole.SLIDE, 1070f, 10f, 2000L, pixel9Screen, pixel9Density, snap, emptySet(),
+            SwitcherConfig(quickFlipEnabled = false),
+        )
+        h.stateMachine.onEdgeTouchMove(1070f - dp(100f), 10f, 2020L)
+        val extremeTopVp = h.viewportHistory.last()
+        assertEquals(dp(SlideCardGeometryMath.CARD_VERTICAL_SAFE_MARGIN_DP), extremeTopVp.slideCardTopPx, 0.5f)
+        h.stateMachine.onEdgeTouchMove(1070f - dp(150f), 1900f, 2040L)
+        assertEquals(extremeTopVp.slideCardTopPx, h.viewportHistory.last().slideCardTopPx, 0.001f)
+        h.stateMachine.onEdgeTouchCancel()
+    }
+
+    @Test
+    fun midAirWiggleAndMidScreenHoldNeverShuffleOrOpenSlidebar() {
+        val h = Harness()
+        val snap = mruSnapshot(sampleItems(4), foreground = "com.app.item0")
+
+        h.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 1000L, pixel9Screen, pixel9Density, snap, emptySet(),
+            SwitcherConfig(quickFlipEnabled = false),
+        )
+        h.stateMachine.onEdgeTouchMove(dp(120f), 1200f, 1020L)
+        assertEquals(SwitcherGesturePhase.SLIDE_ACTIVE, h.stateMachine.phase)
+        assertEquals(1, h.stateMachine.selectedIndex)
+
+        // Multiple back-and-forth wiggles in mid-air (never entering <= 24 dp) produce ZERO shuffles
+        var t = 1040L
+        repeat(5) {
+            t += 20L
+            h.stateMachine.onEdgeTouchMove(dp(45f), 1200f, t)
+            t += 20L
+            h.stateMachine.onEdgeTouchMove(dp(120f), 1200f, t)
+            assertEquals(1, h.stateMachine.selectedIndex)
+            assertEquals(SwitcherGesturePhase.SLIDE_ACTIVE, h.stateMachine.phase)
+        }
+        assertEquals(0, h.haptics.count { it == SwitcherHapticCue.SHUFFLE_LOW_TICK })
+
+        // Hold still at 80 dp for 2000 ms -> NEVER triggers EDGE_DWELL or SLIDEBAR_OPEN
+        h.stateMachine.onEdgeTouchMove(dp(80f), 1200f, t + 20L)
+        h.advanceTo(t + 2020L)
+        assertEquals(SwitcherGesturePhase.SLIDE_ACTIVE, h.stateMachine.phase)
+        assertEquals(SwitcherMode.SLIDE, h.renderer.currentState.mode)
+        assertEquals(0f, h.renderer.currentState.morphProgress, 0.001f)
+
+        // Entering origin edge (<= 24 dp) and bouncing out (>= 40 dp) shuffles 1 -> 2
+        h.stateMachine.onEdgeTouchMove(dp(16f), 1200f, t + 2040L)
+        h.stateMachine.onEdgeTouchMove(dp(60f), 1200f, t + 2060L)
+        assertEquals(SwitcherGesturePhase.SHUFFLE_BUMP, h.stateMachine.phase)
+        assertEquals(2, h.stateMachine.selectedIndex)
+        assertEquals(1, h.haptics.count { it == SwitcherHapticCue.SHUFFLE_LOW_TICK })
+        h.stateMachine.onEdgeTouchCancel()
+    }
+
+    @Test
+    fun originEdgeQuickReleaseCancelsCleanlyAndRollsBackLiveSwitchWhileHoldOpensSlidebar() {
+        val h = Harness()
+        val items = sampleItems(4)
+        val snap = mruSnapshot(items, foreground = "com.app.item0", quickSwitchTarget = items[1])
+        val liveCfg = SwitcherConfig(liveSwitchingEnabled = true, quickFlipEnabled = false)
+
+        // 1. Live switch to App_1, return to origin edge (<= 24 dp) -> cancels debounce; release < 320 ms -> cancels & rolls back
+        h.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 1000L, pixel9Screen, pixel9Density, snap, emptySet(), liveCfg,
+        )
+        h.stateMachine.onEdgeTouchMove(dp(100f), 1200f, 1020L)
+        h.advanceTo(1130L)
+        assertEquals(listOf("com.app.item1"), h.launchedApps)
+
+        h.stateMachine.onEdgeTouchMove(dp(16f), 1200f, 1150L)
+        assertFalse(h.timers.isScheduled(TimerToken.LIVE_SWITCH_DEBOUNCE))
+        assertTrue(h.timers.isScheduled(TimerToken.EDGE_DWELL_START))
+        assertTrue(h.timers.isScheduled(TimerToken.EDGE_DWELL_COMPLETE))
+
+        h.advanceTo(1250L) // +100ms < 320ms
+        h.stateMachine.onEdgeTouchUp(dp(16f), 1200f, 1250L)
+        assertEquals(SwitcherGesturePhase.IDLE, h.stateMachine.phase)
+        assertTrue(h.commits.isEmpty())
+        assertEquals(listOf("com.app.item1", "com.app.item0"), h.launchedApps)
+
+        // 2. Holding in origin edge (<= 24 dp) for 140 ms -> EDGE_DWELL, 320 ms -> SLIDEBAR_OPEN
+        h.launchedApps.clear()
+        h.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 2000L, pixel9Screen, pixel9Density, snap, emptySet(), liveCfg,
+        )
+        h.stateMachine.onEdgeTouchMove(dp(100f), 1200f, 2020L)
+        h.stateMachine.onEdgeTouchMove(dp(16f), 1200f, 2050L)
+        h.advanceTo(2050L + SwitcherStateMachine.DWELL_START_MS)
+        assertEquals(SwitcherGesturePhase.EDGE_DWELL, h.stateMachine.phase)
+        h.advanceTo(2050L + SwitcherStateMachine.DWELL_COMPLETE_MS)
+        assertEquals(SwitcherGesturePhase.SLIDEBAR_OPEN, h.stateMachine.phase)
+        assertEquals(SwitcherMode.SLIDEBAR, h.renderer.currentState.mode)
+        h.stateMachine.onEdgeTouchCancel()
+    }
+
+    @Test
+    fun slidebarMiddleAnchoredCircularCarouselCentersActiveAppAndWrapsInfinitelyInBothDirections() {
+        val h = Harness()
+        val items25 = sampleItems(25, pinnedCount = 3)
+        val snap25 = mruSnapshot(items25, foreground = "com.app.item0", quickSwitchTarget = items25[2])
+
+        // Open Slide -> bounce once (2 -> 3) -> dwell at origin edge to open Slidebar centered on item 3
+        h.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 1000L, pixel9Screen, pixel9Density, snap25, emptySet(),
+            SwitcherConfig(quickFlipEnabled = false),
+        )
+        h.stateMachine.onEdgeTouchMove(dp(100f), 1200f, 1020L)
+        assertEquals(2, h.stateMachine.selectedIndex)
+        h.stateMachine.onEdgeTouchMove(dp(16f), 1200f, 1040L)
+        h.advanceTo(1040L + SwitcherStateMachine.DWELL_COMPLETE_MS)
+        assertEquals(SwitcherGesturePhase.SLIDEBAR_OPEN, h.stateMachine.phase)
+        assertEquals(2, h.stateMachine.selectedIndex)
+
+        val vp = h.viewportHistory.last()
+        assertTrue(vp.isCircularCarousel)
+        val metrics = SlidebarGeometryMath.computeMetrics(
+            EdgeSide.LEFT, items25, 1200f, false, pixel9Screen, pixel9Density,
+        )
+        val vpCenterY = (metrics.viewportTopPx + metrics.viewportBottomPx) * 0.5f
+        assertEquals(1200f, vpCenterY, 1f)
+
+        // Verify circular hit-testing down (+1, +2) and up across 0 into N-1, N-2
+        val slotH = metrics.itemSlotHeightPx
+        val downOneHit = SlidebarGeometryMath.positiveMod(
+            vpCenterY + slotH - metrics.viewportTopPx + vp.scrollOffsetPx, metrics.cycleHeightPx,
+        )
+        assertEquals(3, metrics.indexAtCycleY(downOneHit))
+        val upThreeHits = SlidebarGeometryMath.positiveMod(
+            vpCenterY - 3f * slotH - metrics.viewportTopPx + vp.scrollOffsetPx, metrics.cycleHeightPx,
+        )
+        assertEquals(24, metrics.indexAtCycleY(upThreeHits))
+
+        // Auto-scroll in top 48 dp zone wraps infinitely through multiple full revolutions
+        val topAutoY = metrics.viewportTopPx + dp(4f)
+        h.stateMachine.onEdgeTouchMove(dp(32f), topAutoY, 1400L)
+        assertTrue(h.frames.isRunning)
+        var cumulativeDelta = 0f
+        var prev = h.viewportHistory.last().scrollOffsetPx
+        repeat(240) {
+            h.frames.stepFrames(1, stepNanos = 16_000_000L)
+            val cur = h.viewportHistory.last().scrollOffsetPx
+            cumulativeDelta += SlidebarGeometryMath.positiveMod(prev - cur, metrics.cycleHeightPx)
+            prev = cur
+        }
+        assertTrue(
+            "Expected multiple circular revolutions (> ${metrics.cycleHeightPx * 1.5f}), got $cumulativeDelta",
+            cumulativeDelta > metrics.cycleHeightPx * 1.5f,
+        )
+
+        // Latch interactive and fling continuously without hitting artificial min/max walls; Home footer stays fixed
+        h.stateMachine.onEdgeTouchUp(dp(200f), topAutoY, 4000L)
+        assertTrue(h.stateMachine.isLatchedInteractive)
+        val capCx = (vp.capsuleLeftPx + vp.capsuleRightPx) * 0.5f
+        val capCy = (vp.capsuleTopPx + vp.capsuleBottomPx) * 0.5f
+        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, capCx, capCy, 4100L)
+        h.clock.nowMs = 4120L
+        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_MOVE, capCx, capCy - dp(120f), 4120L)
+        h.clock.nowMs = 4140L
+        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_UP, capCx, capCy - dp(120f), 4140L)
+        assertFalse(h.scroller.isFinished)
+        h.clock.nowMs = 4400L
+        h.frames.stepFrames(20, stepNanos = 16_000_000L)
+        assertEquals(metrics.homeFooterTopPx, metrics.capsuleBottomPx - dp(SlidebarGeometryMath.HOME_FOOTER_HEIGHT_DP), 0.5f)
+
+        // Live shrink 25 -> 1 -> 0 while latched stays bounded
+        h.stateMachine.onMruSnapshotUpdated(mruSnapshot(sampleItems(1), foreground = "com.app.item0"))
+        assertEquals(0, h.stateMachine.selectedIndex)
+        assertFalse(h.viewportHistory.last().isCircularCarousel)
+        h.stateMachine.onMruSnapshotUpdated(mruSnapshot(emptyList(), foreground = null, quickSwitchTarget = null))
+        assertEquals(-1, h.stateMachine.selectedIndex)
+        h.stateMachine.onEdgeTouchCancel()
+    }
+
+    @Test
+    fun spatialVerticalGesturesTriggerStrictlyOutsideLockedSquareWithCancelDefaultOnSwipeUp() {
+        assertEquals(SlideVerticalAction.CANCEL, SwitcherConfig().swipeUpAction)
+        assertEquals(SlideVerticalAction.CANCEL, SwitcherPreferencesCodec.decodeConfig(emptyPreferences()).swipeUpAction)
+
+        val h = Harness()
+        val items = sampleItems(4)
+        val snap = mruSnapshot(items, foreground = "com.app.item0", quickSwitchTarget = items[1])
+        val liveDefaultCfg = SwitcherConfig(liveSwitchingEnabled = true, quickFlipEnabled = false)
+
+        // 1. Inside locked square [cardTop .. cardBottom] -> activeVerticalActionPreview == NONE and release commits App_1
+        h.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 1000L, pixel9Screen, pixel9Density, snap, emptySet(), liveDefaultCfg,
+        )
+        h.stateMachine.onEdgeTouchMove(dp(100f), 1200f, 1020L)
+        val vp = h.viewportHistory.last()
+        val cardTop = vp.slideCardTopPx
+        val cardBottom = vp.slideCardBottomPx
+        assertEquals(dp(160f), cardBottom - cardTop, 0.5f)
+
+        h.stateMachine.onEdgeTouchMove(dp(100f), cardTop + dp(2f), 1030L)
+        assertEquals(SlideVerticalAction.NONE, h.viewportHistory.last().activeVerticalActionPreview)
+        h.stateMachine.onEdgeTouchMove(dp(100f), cardBottom - dp(2f), 1040L)
+        assertEquals(SlideVerticalAction.NONE, h.viewportHistory.last().activeVerticalActionPreview)
+        h.stateMachine.onEdgeTouchUp(dp(100f), cardBottom - dp(2f), 1050L)
+        assertEquals(listOf("com.app.item1"), h.launchedApps)
+
+        // 2. Above cardTop arms CANCEL, cancels LIVE_SWITCH_DEBOUNCE, throttles haptic jitter, and rolls back on release
+        h.launchedApps.clear()
+        h.haptics.clear()
+        h.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 2000L, pixel9Screen, pixel9Density, snap, emptySet(), liveDefaultCfg,
+        )
+        h.stateMachine.onEdgeTouchMove(dp(100f), 1200f, 2020L)
+        h.advanceTo(2130L) // Live switch App_1 executed
+        assertEquals(listOf("com.app.item1"), h.launchedApps)
+
+        h.stateMachine.onEdgeTouchMove(dp(100f), cardTop - dp(5f), 2150L)
+        assertEquals(SlideVerticalAction.CANCEL, h.viewportHistory.last().activeVerticalActionPreview)
+        assertFalse(h.timers.isScheduled(TimerToken.LIVE_SWITCH_DEBOUNCE))
+        assertEquals(1, h.haptics.count { it == SwitcherHapticCue.DIRECTIONAL_ARM_TICK })
+
+        // Micro-jitter inside < 6 dp of cardTop does NOT re-emit DIRECTIONAL_ARM_TICK
+        h.stateMachine.onEdgeTouchMove(dp(100f), cardTop + dp(2f), 2160L)
+        assertEquals(SlideVerticalAction.NONE, h.viewportHistory.last().activeVerticalActionPreview)
+        h.stateMachine.onEdgeTouchMove(dp(100f), cardTop - dp(5f), 2170L)
+        assertEquals(1, h.haptics.count { it == SwitcherHapticCue.DIRECTIONAL_ARM_TICK })
+
+        // Release above cardTop -> CANCEL + rollback to App_0
+        h.stateMachine.onEdgeTouchUp(dp(100f), cardTop - dp(5f), 2180L)
+        assertEquals(listOf("com.app.item1", "com.app.item0"), h.launchedApps)
+
+        // 3. Below cardBottom arms HOME and commits SystemGlobalAction.HOME on release
+        h.globalActions.clear()
+        h.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 3000L, pixel9Screen, pixel9Density, snap, emptySet(), SwitcherConfig(),
+        )
+        h.stateMachine.onEdgeTouchMove(dp(100f), 1200f, 3020L)
+        h.stateMachine.onEdgeTouchMove(dp(100f), cardBottom + dp(5f), 3040L)
+        assertEquals(SlideVerticalAction.HOME, h.viewportHistory.last().activeVerticalActionPreview)
+        h.stateMachine.onEdgeTouchUp(dp(100f), cardBottom + dp(5f), 3060L)
+        assertEquals(listOf(SystemGlobalAction.HOME), h.globalActions)
+    }
+
+    @Test
+    fun oppositeEdgeCloseNeverArmsMidScreenAndCommitsOnlyAtOppositeEdgeHit() {
+        val h = Harness(
+            forceCloseSupported = true,
+            closeOverrides = { _, _ -> CloseAppResult.Closed(removedFromRecents = true) },
+        )
+        val snap = mruSnapshot(sampleItems(4), foreground = "com.app.item0")
+
+        // 50%, 65%, 75% width inside SLIDE_ACTIVE must keep closeGestureProgress == 0f and release commits App_1 (NOT close!)
+        for (fraction in listOf(0.50f, 0.65f, 0.75f)) {
+            h.launchedApps.clear()
+            h.closedCalls.clear()
+            h.stateMachine.onEdgeTouchDown(
+                EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 1000L, pixel9Screen, pixel9Density, snap, emptySet(),
+                SwitcherConfig(quickFlipEnabled = false),
+            )
+            h.stateMachine.onEdgeTouchMove(dp(60f), 1200f, 1020L)
+            h.stateMachine.onEdgeTouchMove(pixel9Screen.width * fraction, 1200f, 1050L)
+            assertEquals(0f, h.renderer.currentState.closeGestureProgress, 0.001f)
+            h.stateMachine.onEdgeTouchUp(pixel9Screen.width * fraction, 1200f, 1070L)
+            assertEquals(listOf("com.app.item1"), h.launchedApps)
+            assertTrue(h.closedCalls.isEmpty())
+        }
+
+        // Ramp rises past 78%, hits 1.0f + THUD only at <= 28 dp from opposite edge, retreats cleanly, and commits CloseItem
+        h.launchedApps.clear()
+        h.haptics.clear()
+        h.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 2000L, pixel9Screen, pixel9Density, snap, emptySet(),
+            SwitcherConfig(quickFlipEnabled = false),
+        )
+        h.stateMachine.onEdgeTouchMove(dp(60f), 1200f, 2015L)
+        h.stateMachine.onEdgeTouchMove(pixel9Screen.width * 0.86f, 1200f, 2030L)
+        assertTrue(h.renderer.currentState.closeGestureProgress in 0.1f..0.9f)
+        assertEquals(0, h.haptics.count { it == SwitcherHapticCue.CLOSE_THRESHOLD_THUD })
+
+        val oppositeHitX = pixel9Screen.width - dp(20f)
+        h.stateMachine.onEdgeTouchMove(oppositeHitX, 1200f, 2060L)
+        assertEquals(1f, h.renderer.currentState.closeGestureProgress, 0.001f)
+        assertEquals(1, h.haptics.count { it == SwitcherHapticCue.CLOSE_THRESHOLD_THUD })
+
+        // Retreat back to 50% disarms close without shuffling index
+        h.stateMachine.onEdgeTouchMove(pixel9Screen.width * 0.50f, 1200f, 2090L)
+        assertEquals(0f, h.renderer.currentState.closeGestureProgress, 0.001f)
+        assertEquals(1, h.stateMachine.selectedIndex)
+
+        // Return to <= 28 dp opposite edge and release -> executes CloseItem
+        h.stateMachine.onEdgeTouchMove(oppositeHitX, 1200f, 2120L)
+        h.stateMachine.onEdgeTouchUp(oppositeHitX, 1200f, 2140L)
+        assertEquals(listOf("com.app.item1" to 101), h.closedCalls)
+        assertTrue(h.commits.last() is SwitcherCommitAction.CloseItem)
+    }
+
+    @Test
+    fun renderFrameCoalescesSinglePassAndTelemetryFlowThrottlesRedundantMoveEmissions() = runTest {
+        val h = Harness()
+        val snap = mruSnapshot(sampleItems(4), foreground = "com.app.item0")
+        val spyHub = object : SwitcherRuntimeHub() {
+            var updateTelemetryCalls = 0
+            override fun updateTelemetry(transform: (SwitcherTelemetryState) -> SwitcherTelemetryState) {
+                updateTelemetryCalls++
+                super.updateTelemetry(transform)
+            }
+        }
+        val spyRenderer = object : SwitcherRenderer {
+            override var currentState: SwitcherRenderState = SwitcherRenderState()
+                private set
+            var renderFrameCalls = 0
+            var renderCalls = 0
+            var viewportCalls = 0
+
+            override fun render(state: SwitcherRenderState) {
+                renderCalls++
+                currentState = state
+            }
+
+            override fun setSlidebarViewportState(viewport: SlidebarViewportSnapshot) {
+                viewportCalls++
+            }
+
+            override fun renderFrame(state: SwitcherRenderState, viewport: SlidebarViewportSnapshot) {
+                renderFrameCalls++
+                currentState = state
+            }
+
+            override fun triggerQuickFlipFeedback(edge: EdgeSide, targetItem: SwitcherItemModel) = Unit
+            override fun dismiss() { currentState = SwitcherRenderState() }
+        }
+
+        val collectedTelemetry = mutableListOf<SwitcherTelemetryState>()
+        val collectJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+            spyHub.telemetryFlow.collect { collectedTelemetry += it }
+        }
+
+        val coord = SwitcherSessionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            renderer = spyRenderer,
+            actionCoordinator = h.actionCoordinator,
+            triggerRuntimeHub = h.triggerHub,
+            switcherRuntimeHub = spyHub,
+            clock = h.clock,
+            timerScheduler = h.timers,
+            frameClockDriver = h.frames,
+            hapticPerformer = {},
+            scrollerPort = h.scroller,
+            onDelegatedBack = { true },
+            mruSnapshotProvider = { snap },
+            homePackagesProvider = { emptySet() },
+        )
+
+        val strip = ScreenRect(0, 500, 53, 1600)
+        assertTrue(
+            coord.onEdgeTouch(
+                EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+                10f, 1200f, 1000L, strip, emptyList(), pixel9Screen, pixel9Density,
+            ),
+        )
+        // Enter SLIDE_ACTIVE cleanly
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            dp(60f), 1200f, 1090L, strip, emptyList(), pixel9Screen, pixel9Density,
+        )
+        assertEquals(1, spyRenderer.renderFrameCalls)
+        assertEquals(0, spyRenderer.renderCalls)
+        assertEquals(0, spyRenderer.viewportCalls)
+
+        val updatesAtSlideEnter = spyHub.updateTelemetryCalls
+        val emissionsAtSlideEnter = collectedTelemetry.size
+
+        // Burst of 60 ACTION_MOVE events inside SLIDE_ACTIVE (horizontal tracking, phase/mode/latched unchanged)
+        repeat(60) { step ->
+            val x = dp(60f + step * 2f)
+            coord.onEdgeTouch(
+                EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+                x, 1200f + (step % 5), 1100L + step * 8L, strip, emptyList(), pixel9Screen, pixel9Density,
+            )
+        }
+
+        assertEquals(61, spyRenderer.renderFrameCalls)
+        assertEquals(0, spyRenderer.renderCalls)
+        assertEquals(0, spyRenderer.viewportCalls)
+        assertEquals(updatesAtSlideEnter, spyHub.updateTelemetryCalls)
+        assertEquals(emissionsAtSlideEnter, collectedTelemetry.size)
+
+        coord.cancelAllActive()
+        collectJob.cancel()
     }
 
     private fun assertThrowsIllegalArgument(caseName: String, block: () -> Unit) {
