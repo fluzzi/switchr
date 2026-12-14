@@ -2,6 +2,7 @@
 
 package com.switchr.app.render
 
+import android.view.Choreographer
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.mutablePreferencesOf
 import com.switchr.app.model.EdgeSide
@@ -97,6 +98,26 @@ class SwitcherEngineTest {
                 val cb = callback ?: return
                 currentNanos += stepNanos
                 cb.onFrame(currentNanos)
+            }
+        }
+    }
+
+    private class FakeChoreographerScheduler : ChoreographerSchedulerPort {
+        val pendingCallbacks = mutableListOf<Choreographer.FrameCallback>()
+
+        override fun postFrameCallback(callback: Choreographer.FrameCallback) {
+            pendingCallbacks.add(callback)
+        }
+
+        override fun removeFrameCallback(callback: Choreographer.FrameCallback) {
+            pendingCallbacks.removeAll { it === callback }
+        }
+
+        fun dispatchNextVsync(frameTimeNanos: Long) {
+            val snapshot = pendingCallbacks.toList()
+            pendingCallbacks.clear()
+            for (cb in snapshot) {
+                cb.doFrame(frameTimeNanos)
             }
         }
     }
@@ -747,6 +768,20 @@ class SwitcherEngineTest {
         assertEquals(SwitcherGesturePhase.SLIDE_ACTIVE, h.stateMachine.phase)
         h.stateMachine.onEdgeTouchUp(10f + dp(24f), 1000f, 4060L)
         assertTrue(h.quickFlips.isEmpty())
+
+        // 5. Counterexample: retreating below 14 dp before 81 ms prevents spurious SLIDE_ACTIVE on QUICK_FLIP_HOLD
+        h.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1000f, 5000L, pixel9Screen, pixel9Density, snap, emptySet(),
+            SwitcherConfig(quickFlipEnabled = true),
+        )
+        h.stateMachine.onEdgeTouchMove(10f + dp(24f), 1000f, 5020L)
+        assertEquals(SwitcherGesturePhase.EDGE_TRACKING, h.stateMachine.phase)
+        h.stateMachine.onEdgeTouchMove(10f + dp(8f), 1000f, 5050L)
+        h.advanceTo(5081L)
+        assertEquals(SwitcherGesturePhase.EDGE_TRACKING, h.stateMachine.phase)
+        assertEquals(SwitcherMode.HIDDEN, h.renderer.currentState.mode)
+        h.stateMachine.onEdgeTouchUp(10f + dp(8f), 1000f, 5090L)
+        assertEquals(SwitcherGesturePhase.IDLE, h.stateMachine.phase)
     }
 
     @Test
@@ -1104,6 +1139,287 @@ class SwitcherEngineTest {
         val res = brokenRepo.updateConfig { it.copy(liveSwitchingEnabled = true) }
         assertTrue(res is SwitcherConfigMutationResult.PersistenceFailed)
         assertFalse(wroteOnFailedHydration)
+    }
+
+    @Test
+    fun choreographerFrameClockDriverHandlesReentrantSwapAndStopRestartWithoutDeadlockOrDuplicateSchedule() {
+        val scheduler = FakeChoreographerScheduler()
+        val driver = ChoreographerFrameClockDriver(scheduler = scheduler)
+
+        // (a) Reentrant swap: cb1.onFrame calls driver.start(cb2)
+        var cb1Calls = 0
+        var cb2Calls = 0
+        lateinit var cb2: FrameTickCallback
+        val cb1 = FrameTickCallback { _ ->
+            cb1Calls++
+            driver.start(cb2)
+        }
+        cb2 = FrameTickCallback { _ ->
+            cb2Calls++
+        }
+
+        driver.start(cb1)
+        assertTrue(driver.isRunning)
+        assertEquals(1, scheduler.pendingCallbacks.size)
+
+        scheduler.dispatchNextVsync(10_000_000L)
+        assertEquals(1, cb1Calls)
+        assertEquals(0, cb2Calls)
+        assertTrue(driver.isRunning)
+        assertEquals(1, scheduler.pendingCallbacks.size)
+
+        scheduler.dispatchNextVsync(18_333_333L)
+        assertEquals(1, cb1Calls)
+        assertEquals(1, cb2Calls)
+        assertEquals(1, scheduler.pendingCallbacks.size)
+
+        driver.stop()
+        assertFalse(driver.isRunning)
+        assertEquals(0, scheduler.pendingCallbacks.size)
+
+        // (b) Reentrant stop() + start(cb1): must post strictly once per VSYNC
+        var restartCalls = 0
+        var didRestart = false
+        lateinit var restartCb: FrameTickCallback
+        restartCb = FrameTickCallback { _ ->
+            restartCalls++
+            if (!didRestart) {
+                didRestart = true
+                driver.stop()
+                driver.start(restartCb)
+            }
+        }
+        driver.start(restartCb)
+        assertEquals(1, scheduler.pendingCallbacks.size)
+
+        scheduler.dispatchNextVsync(30_000_000L)
+        assertEquals(1, restartCalls)
+        assertTrue(driver.isRunning)
+        assertEquals(1, scheduler.pendingCallbacks.size)
+
+        scheduler.dispatchNextVsync(38_333_333L)
+        assertEquals(2, restartCalls)
+        assertEquals(1, scheduler.pendingCallbacks.size)
+        driver.stop()
+        assertEquals(0, scheduler.pendingCallbacks.size)
+
+        // (c) Uncaught exception in onFrame: driver cleans up and allows future restart
+        driver.start(FrameTickCallback { throw IllegalStateException("frame callback crash") })
+        assertTrue(driver.isRunning)
+        assertEquals(1, scheduler.pendingCallbacks.size)
+        var caught = false
+        try {
+            scheduler.dispatchNextVsync(50_000_000L)
+        } catch (_: IllegalStateException) {
+            caught = true
+        }
+        assertTrue(caught)
+        assertFalse(driver.isRunning)
+        assertEquals(0, scheduler.pendingCallbacks.size)
+
+        var recoveredCalls = 0
+        driver.start(FrameTickCallback { recoveredCalls++ })
+        assertTrue(driver.isRunning)
+        assertEquals(1, scheduler.pendingCallbacks.size)
+        scheduler.dispatchNextVsync(58_333_333L)
+        assertEquals(1, recoveredCalls)
+        assertEquals(1, scheduler.pendingCallbacks.size)
+        driver.stop()
+    }
+
+    @Test
+    fun switcherGestureImmediatelyDuringDelegatedBackReturnSpringDoesNotKillStateMachineFrameClock() {
+        val h = Harness()
+        val items = sampleItems(20, pinnedCount = 2)
+        val snap = mruSnapshot(items)
+        val coordRenderer = NoOpSwitcherRenderer()
+        val coord = SwitcherSessionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            renderer = coordRenderer,
+            actionCoordinator = h.actionCoordinator,
+            triggerRuntimeHub = h.triggerHub,
+            switcherRuntimeHub = h.switcherHub,
+            clock = h.clock,
+            timerScheduler = h.timers,
+            frameClockDriver = h.frames,
+            hapticPerformer = { cue -> h.haptics += cue },
+            scrollerPort = h.scroller,
+            onDelegatedBack = { true },
+            mruSnapshotProvider = { snap },
+            homePackagesProvider = { emptySet() },
+        )
+        val switchrZone = ScreenRect(0, 500, 53, 1500)
+        val backZone = listOf(ScreenRect(0, 1500, 53, 2360))
+
+        // 1. Trigger Delegated Back swipe and release so backArrowSpring is running
+        assertTrue(
+            coord.onEdgeTouch(
+                EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+                10f, 1800f, 1000L, switchrZone, backZone, pixel9Screen, pixel9Density,
+            ),
+        )
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            10f + dp(52f), 1800f, 1030L, switchrZone, backZone, pixel9Screen, pixel9Density,
+        )
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP,
+            10f + dp(52f), 1800f, 1050L, switchrZone, backZone, pixel9Screen, pixel9Density,
+        )
+        assertTrue(h.frames.isRunning)
+        assertTrue(coordRenderer.lastDelegatedBackState.isActive)
+        h.frames.stepFrames(1, stepNanos = 8_333_333L)
+        assertTrue(h.frames.isRunning)
+        assertTrue(coordRenderer.lastDelegatedBackState.progress > 0f)
+
+        // 2. Immediately on next frame, begin a SWITCHER gesture before backArrowSpring completes
+        assertTrue(
+            coord.onEdgeTouch(
+                EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+                10f, 1000f, 1066L, switchrZone, backZone, pixel9Screen, pixel9Density,
+            ),
+        )
+        assertFalse(coordRenderer.lastDelegatedBackState.isActive)
+        assertEquals(0f, coordRenderer.lastDelegatedBackState.progress, 0.001f)
+        assertFalse(h.frames.isRunning)
+
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            10f + dp(100f), 1000f, 1150L, switchrZone, backZone, pixel9Screen, pixel9Density,
+        )
+        assertEquals(SwitcherMode.SLIDE, coordRenderer.currentState.mode)
+
+        // 3. Dwell to EDGE_DWELL morph -> FrameClock advances morphProgress smoothly to completion
+        h.clock.nowMs = 1150L + SwitcherStateMachine.DWELL_START_MS
+        h.timers.advanceAndFireDue(h.clock) { token, at -> coord.onTimerTick(token, at) }
+        assertEquals(SwitcherMode.MORPHING_TO_SLIDEBAR, coordRenderer.currentState.mode)
+        assertTrue(h.frames.isRunning)
+
+        val initialMorph = coordRenderer.currentState.morphProgress
+        h.frames.stepFrames(3, stepNanos = 8_333_333L)
+        assertTrue(h.frames.isRunning)
+        assertFalse(coordRenderer.lastDelegatedBackState.isActive)
+        assertTrue(coordRenderer.currentState.morphProgress > initialMorph)
+
+        h.frames.stepFrames(40, stepNanos = 8_333_333L)
+        assertEquals(1f, coordRenderer.currentState.morphProgress, 0.002f)
+        assertFalse(h.frames.isRunning)
+
+        // 4. Complete dwell into SLIDEBAR_OPEN and verify 120 Hz auto-scroll also advances to maxScrollPx
+        h.clock.nowMs = 1150L + SwitcherStateMachine.DWELL_COMPLETE_MS
+        h.timers.advanceAndFireDue(h.clock) { token, at -> coord.onTimerTick(token, at) }
+        assertEquals(SwitcherMode.SLIDEBAR, coordRenderer.currentState.mode)
+
+        val vpStart = coordRenderer.lastViewportState
+        assertTrue(vpStart.maxScrollPx > 0f)
+        val bottomAutoScrollY = vpStart.capsuleBottomPx - dp(SlidebarGeometryMath.HOME_FOOTER_HEIGHT_DP) - dp(20f)
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            10f + dp(100f), bottomAutoScrollY, 1490L, switchrZone, backZone, pixel9Screen, pixel9Density,
+        )
+        assertTrue(h.frames.isRunning)
+
+        h.frames.stepFrames(15, stepNanos = 8_333_333L)
+        val midScroll = coordRenderer.lastViewportState.scrollOffsetPx
+        assertTrue("Expected auto-scroll progress (> 100 px), got $midScroll", midScroll > 100f)
+        assertTrue(h.frames.isRunning)
+
+        h.frames.stepFrames(160, stepNanos = 8_333_333L)
+        assertEquals(vpStart.maxScrollPx, coordRenderer.lastViewportState.scrollOffsetPx, 0.5f)
+        assertFalse(h.frames.isRunning)
+
+        coord.cancelAllActive()
+    }
+
+    @Test
+    fun liveSwitchingReschedulesAfterAbortedCloseRampAndDisarmedVerticalAction() {
+        val h = Harness()
+        val items = sampleItems(4)
+        val snap = mruSnapshot(items, foreground = "com.app.item0", quickSwitchTarget = items[1])
+        val cfg = SwitcherConfig(
+            liveSwitchingEnabled = true,
+            swipeDownAction = SlideVerticalAction.HOME,
+            quickFlipEnabled = false,
+        )
+
+        h.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 1000L, pixel9Screen, pixel9Density, snap, emptySet(), cfg,
+        )
+        h.stateMachine.onEdgeTouchMove(10f + dp(100f), 1200f, 1020L)
+        assertEquals(SwitcherGesturePhase.SLIDE_ACTIVE, h.stateMachine.phase)
+        assertEquals(1, h.stateMachine.selectedIndex)
+        assertTrue(h.timers.isScheduled(TimerToken.LIVE_SWITCH_DEBOUNCE))
+
+        // (a) Aborted close ramp cancels LIVE_SWITCH_DEBOUNCE and reschedules on retreat back to Slide zone
+        h.stateMachine.onEdgeTouchMove(pixel9Screen.width * 0.60f, 1200f, 1060L)
+        assertTrue(h.renderer.currentState.closeGestureProgress > 0.5f)
+        assertFalse(h.timers.isScheduled(TimerToken.LIVE_SWITCH_DEBOUNCE))
+
+        h.advanceTo(1260L) // +200ms inside close ramp -> 0 live switches
+        assertTrue(h.liveSwitches.isEmpty())
+        assertTrue(h.launchedApps.isEmpty())
+
+        h.stateMachine.onEdgeTouchMove(10f + dp(60f), 1200f, 1280L)
+        assertEquals(0f, h.renderer.currentState.closeGestureProgress, 0.001f)
+        assertEquals(1, h.stateMachine.selectedIndex)
+        assertEquals(
+            1280L + SwitcherStateMachine.LIVE_SWITCH_DEBOUNCE_MS,
+            h.timers.scheduledTime(TimerToken.LIVE_SWITCH_DEBOUNCE) ?: -1L,
+        )
+
+        h.advanceTo(1280L + SwitcherStateMachine.LIVE_SWITCH_DEBOUNCE_MS - 1L)
+        assertTrue(h.launchedApps.isEmpty())
+        h.advanceTo(1280L + SwitcherStateMachine.LIVE_SWITCH_DEBOUNCE_MS)
+        assertEquals(listOf("com.app.item1"), h.launchedApps)
+        assertEquals(listOf("com.app.item1"), h.liveSwitches.map { it.packageName })
+
+        // (b) Armed vertical action (Swipe Down = HOME) cancels LIVE_SWITCH_DEBOUNCE and reschedules when disarmed
+        h.stateMachine.onEdgeTouchMove(10f + dp(30f), 1200f, 1410L)
+        h.stateMachine.onEdgeTouchMove(10f + dp(80f), 1200f, 1430L)
+        assertEquals(2, h.stateMachine.selectedIndex)
+        assertTrue(h.timers.isScheduled(TimerToken.LIVE_SWITCH_DEBOUNCE))
+
+        h.stateMachine.onEdgeTouchMove(10f + dp(80f), 1200f + dp(70f), 1470L)
+        assertEquals(SlideVerticalAction.HOME, h.viewportHistory.last().activeVerticalActionPreview)
+        assertFalse(h.timers.isScheduled(TimerToken.LIVE_SWITCH_DEBOUNCE))
+
+        h.advanceTo(1670L) // +200ms while vertical action armed -> no switch to App_2
+        assertEquals(listOf("com.app.item1"), h.launchedApps)
+        assertTrue(h.globalActions.isEmpty())
+
+        h.stateMachine.onEdgeTouchMove(10f + dp(80f), 1200f, 1690L)
+        assertEquals(SlideVerticalAction.NONE, h.viewportHistory.last().activeVerticalActionPreview)
+        assertEquals(
+            1690L + SwitcherStateMachine.LIVE_SWITCH_DEBOUNCE_MS,
+            h.timers.scheduledTime(TimerToken.LIVE_SWITCH_DEBOUNCE) ?: -1L,
+        )
+
+        h.advanceTo(1690L + SwitcherStateMachine.LIVE_SWITCH_DEBOUNCE_MS - 1L)
+        assertEquals(listOf("com.app.item1"), h.launchedApps)
+        h.advanceTo(1690L + SwitcherStateMachine.LIVE_SWITCH_DEBOUNCE_MS)
+        assertEquals(listOf("com.app.item1", "com.app.item2"), h.launchedApps)
+        assertEquals(listOf("com.app.item1", "com.app.item2"), h.liveSwitches.map { it.packageName })
+
+        // Dynamic config toggle mid-gesture cancels and reschedules LIVE_SWITCH_DEBOUNCE properly
+        h.stateMachine.onEdgeTouchMove(10f + dp(40f), 1200f, 1820L)
+        h.stateMachine.onEdgeTouchMove(10f + dp(80f), 1200f, 1840L)
+        assertEquals(3, h.stateMachine.selectedIndex)
+        assertTrue(h.timers.isScheduled(TimerToken.LIVE_SWITCH_DEBOUNCE))
+        h.clock.nowMs = 1860L
+        h.stateMachine.onConfigUpdated(cfg.copy(liveSwitchingEnabled = false))
+        assertFalse(h.timers.isScheduled(TimerToken.LIVE_SWITCH_DEBOUNCE))
+        h.clock.nowMs = 1900L
+        h.stateMachine.onConfigUpdated(cfg.copy(liveSwitchingEnabled = true))
+        assertEquals(
+            1900L + SwitcherStateMachine.LIVE_SWITCH_DEBOUNCE_MS,
+            h.timers.scheduledTime(TimerToken.LIVE_SWITCH_DEBOUNCE) ?: -1L,
+        )
+        h.advanceTo(1900L + SwitcherStateMachine.LIVE_SWITCH_DEBOUNCE_MS)
+        assertEquals(listOf("com.app.item1", "com.app.item2", "com.app.item3"), h.launchedApps)
+
+        h.stateMachine.onEdgeTouchUp(10f + dp(80f), 1200f, 2030L)
+        assertEquals(listOf("com.app.item1", "com.app.item2", "com.app.item3"), h.launchedApps)
     }
 
     private fun assertThrowsIllegalArgument(caseName: String, block: () -> Unit) {

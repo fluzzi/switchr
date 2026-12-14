@@ -9,6 +9,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -85,19 +86,47 @@ internal class AndroidOverScrollerAdapter(
     override fun currentVelocity(): Float = scroller.currVelocity
 }
 
+internal interface ChoreographerSchedulerPort {
+    fun postFrameCallback(callback: Choreographer.FrameCallback)
+    fun removeFrameCallback(callback: Choreographer.FrameCallback)
+}
+
+internal class AndroidChoreographerSchedulerPort : ChoreographerSchedulerPort {
+    private val choreographer: Choreographer by lazy { Choreographer.getInstance() }
+
+    override fun postFrameCallback(callback: Choreographer.FrameCallback) {
+        choreographer.postFrameCallback(callback)
+    }
+
+    override fun removeFrameCallback(callback: Choreographer.FrameCallback) {
+        choreographer.removeFrameCallback(callback)
+    }
+}
+
 /**
  * Zero-allocation 120 Hz [FrameClockDriver] backed by [Choreographer].
  */
-internal class ChoreographerFrameClockDriver : FrameClockDriver {
-    private val choreographer: Choreographer by lazy { Choreographer.getInstance() }
+internal class ChoreographerFrameClockDriver(
+    private val scheduler: ChoreographerSchedulerPort = AndroidChoreographerSchedulerPort(),
+) : FrameClockDriver {
     private var activeCallback: FrameTickCallback? = null
+    private var isFrameScheduled: Boolean = false
 
     private val frameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
+            isFrameScheduled = false
             val cb = activeCallback ?: return
-            cb.onFrame(frameTimeNanos)
-            if (activeCallback === cb) {
-                choreographer.postFrameCallback(this)
+            try {
+                cb.onFrame(frameTimeNanos)
+            } catch (t: Throwable) {
+                activeCallback = null
+                isFrameScheduled = false
+                scheduler.removeFrameCallback(this)
+                throw t
+            }
+            if (activeCallback != null && !isFrameScheduled) {
+                isFrameScheduled = true
+                scheduler.postFrameCallback(this)
             }
         }
     }
@@ -106,17 +135,19 @@ internal class ChoreographerFrameClockDriver : FrameClockDriver {
         get() = activeCallback != null
 
     override fun start(callback: FrameTickCallback) {
-        val wasRunning = activeCallback != null
         activeCallback = callback
-        if (!wasRunning) {
-            choreographer.removeFrameCallback(frameCallback)
-            choreographer.postFrameCallback(frameCallback)
+        if (!isFrameScheduled) {
+            isFrameScheduled = true
+            scheduler.postFrameCallback(frameCallback)
         }
     }
 
     override fun stop() {
         activeCallback = null
-        choreographer.removeFrameCallback(frameCallback)
+        if (isFrameScheduled) {
+            isFrameScheduled = false
+        }
+        scheduler.removeFrameCallback(frameCallback)
     }
 }
 
@@ -373,7 +404,8 @@ internal class SwitcherOverlayView(
     private val primaryBitmaps = arrayOfNulls<Bitmap>(MAX_RENDER_ITEMS)
     private val secondaryBitmaps = arrayOfNulls<Bitmap>(MAX_RENDER_ITEMS)
     private val ellipsizedLabels = Array(MAX_RENDER_ITEMS) { "" }
-    private val monogramChars = CharArray(MAX_RENDER_ITEMS)
+    private val monogramChars = CharArray(MAX_RENDER_ITEMS) { ' ' }
+    private val secondaryMonogramChars = CharArray(MAX_RENDER_ITEMS) { ' ' }
     private val itemAccentColors = IntArray(MAX_RENDER_ITEMS) { DEFAULT_ACCENT_COLOR }
     private val itemZoomSprings = Array(MAX_RENDER_ITEMS) {
         SpringValue1D(
@@ -440,10 +472,10 @@ internal class SwitcherOverlayView(
     private var frostedHaloSizePx: Int = 0
     private var frostedBlurRadiusPx: Float = 0f
 
+    private val glassSpecularMatrix = Matrix()
     private var cachedGlassSpecularShader: LinearGradient? = null
     private var cachedGlassSpecularAccent: Int = 0
-    private var cachedGlassSpecularWidth: Float = 0f
-    private var cachedGlassSpecularHeight: Float = 0f
+    private var cachedGlassSpecularDarkMode: Boolean = false
     private var cachedTopFadeShader: LinearGradient? = null
     private var cachedBottomFadeShader: LinearGradient? = null
     private var lastFadeViewportTop: Float = -1f
@@ -480,9 +512,11 @@ internal class SwitcherOverlayView(
     // Dedicated lightweight Choreographer driver for local view animations (zoom, quick flip, toast)
     private val choreographer: Choreographer by lazy { Choreographer.getInstance() }
     private var localAnimRunning: Boolean = false
+    private var localFrameScheduled: Boolean = false
     private var lastLocalFrameNanos: Long = 0L
     private val localFrameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
+            localFrameScheduled = false
             if (!localAnimRunning) return
             val dtNanos = if (lastLocalFrameNanos <= 0L) 8_333_333L else (frameTimeNanos - lastLocalFrameNanos).coerceAtLeast(0L)
             lastLocalFrameNanos = frameTimeNanos
@@ -512,7 +546,10 @@ internal class SwitcherOverlayView(
 
             invalidate()
             if (anyActive) {
-                choreographer.postFrameCallback(this)
+                if (localAnimRunning && !localFrameScheduled) {
+                    localFrameScheduled = true
+                    choreographer.postFrameCallback(this)
+                }
             } else {
                 localAnimRunning = false
                 lastLocalFrameNanos = 0L
@@ -547,6 +584,8 @@ internal class SwitcherOverlayView(
     fun applyVisualConfig(config: SwitcherConfig) {
         if (visualConfig != config) {
             visualConfig = config
+            syncFrostedHaloNodeIfNeeded()
+            syncGlassSpecularShaderIfNeeded()
             invalidate()
         }
     }
@@ -582,6 +621,8 @@ internal class SwitcherOverlayView(
             sysOnErrorContainer = 0xFF410002.toInt()
             sysOutlineVariant = resolveSysColor(android.R.color.system_neutral2_200, 0xFFC4C6D0.toInt())
         }
+        syncFrostedHaloNodeIfNeeded()
+        syncGlassSpecularShaderIfNeeded()
         invalidate()
     }
 
@@ -621,11 +662,10 @@ internal class SwitcherOverlayView(
             if (zoomAnimStarted) {
                 startLocalAnimations()
             }
-        } else if (prevSelected != state.selectedIndex) {
-            syncFrostedHaloNodeIfNeeded()
         }
 
         syncFrostedHaloNodeIfNeeded()
+        syncGlassSpecularShaderIfNeeded()
         invalidate()
     }
 
@@ -747,6 +787,7 @@ internal class SwitcherOverlayView(
         if (items.isNotEmpty()) {
             refreshMemoryIcons(items, minOf(items.size, MAX_RENDER_ITEMS))
             syncFrostedHaloNodeIfNeeded()
+            syncGlassSpecularShaderIfNeeded()
             invalidate()
         }
     }
@@ -758,11 +799,15 @@ internal class SwitcherOverlayView(
         quickFlipFlashStartMs = 0L
         closeUnsupportedStartMs = 0L
         localAnimRunning = false
+        localFrameScheduled = false
+        lastLocalFrameNanos = 0L
         choreographer.removeFrameCallback(localFrameCallback)
         for (i in 0 until MAX_RENDER_ITEMS) {
             primaryBitmaps[i] = null
             secondaryBitmaps[i] = null
             ellipsizedLabels[i] = ""
+            monogramChars[i] = ' '
+            secondaryMonogramChars[i] = ' '
             itemZoomSprings[i].snapTo(1f)
         }
         requestedPrewarmPackages.clear()
@@ -1009,11 +1054,20 @@ internal class SwitcherOverlayView(
                 }
                 canvas.restoreToCount(clipSave)
 
-                ensureGlassSpecularShader(cardRectF.width(), cardRectF.height(), accent)
-                strokePaint.shader = cachedGlassSpecularShader
-                strokePaint.strokeWidth = 1.5f * d
-                canvas.drawRoundRect(cardRectF, cardRadius, cardRadius, strokePaint)
-                strokePaint.shader = null
+                val specShader = cachedGlassSpecularShader
+                if (specShader != null) {
+                    glassSpecularMatrix.reset()
+                    glassSpecularMatrix.setScale(
+                        cardRectF.width().coerceAtLeast(1f),
+                        cardRectF.height().coerceAtLeast(1f),
+                    )
+                    glassSpecularMatrix.postTranslate(cardRectF.left, cardRectF.top)
+                    specShader.setLocalMatrix(glassSpecularMatrix)
+                    strokePaint.shader = specShader
+                    strokePaint.strokeWidth = 1.5f * d
+                    canvas.drawRoundRect(cardRectF, cardRadius, cardRadius, strokePaint)
+                    strokePaint.shader = null
+                }
             } else if (preset == SlideVisualPreset.MATERIAL_YOU_TONAL) {
                 strokePaint.color = blendArgb(accent, sysOnErrorContainer, closeP)
                 strokePaint.alpha = 110
@@ -1160,8 +1214,8 @@ internal class SwitcherOverlayView(
         }
 
         // Divider between pinned and MRU sections
-        val divContentTop = metrics.dividerTopInContentPx()
-        if (divContentTop != null) {
+        if (metrics.hasDivider) {
+            val divContentTop = metrics.dividerTopInContentPx()
             val divY = vpTop + divContentTop - vp.scrollOffsetPx + metrics.dividerHeightPx * 0.5f
             if (divY in vpTop..vpBottom) {
                 dividerPaint.color = sysOutlineVariant
@@ -1299,7 +1353,7 @@ internal class SwitcherOverlayView(
             drawSingleBitmapOrMonogram(
                 canvas = canvas,
                 bmp = secondaryBmp,
-                fallbackChar = item.secondaryPackageName?.firstOrNull()?.uppercaseChar() ?: 'A',
+                fallbackChar = secondaryMonogramChars[index],
                 accentColor = itemAccentColors[index],
                 cx = cx + shift,
                 cy = cy + shift * 0.6f,
@@ -1486,11 +1540,13 @@ internal class SwitcherOverlayView(
                     TextUtils.TruncateAt.END,
                 ).toString()
                 monogramChars[i] = item.label.trim().firstOrNull()?.uppercaseChar() ?: 'A'
+                secondaryMonogramChars[i] = item.secondaryPackageName?.trim()?.firstOrNull()?.uppercaseChar() ?: 'A'
             } else {
                 primaryBitmaps[i] = null
                 secondaryBitmaps[i] = null
                 ellipsizedLabels[i] = ""
                 monogramChars[i] = ' '
+                secondaryMonogramChars[i] = ' '
             }
         }
         refreshMemoryIcons(items, count)
@@ -1509,6 +1565,7 @@ internal class SwitcherOverlayView(
                     if (resolved != null) {
                         refreshMemoryIcons(renderState.items, minOf(renderState.items.size, MAX_RENDER_ITEMS))
                         syncFrostedHaloNodeIfNeeded()
+                        syncGlassSpecularShaderIfNeeded()
                         invalidate()
                     }
                 }
@@ -1531,6 +1588,7 @@ internal class SwitcherOverlayView(
                 secondaryBitmaps[i] = null
             }
         }
+        syncGlassSpecularShaderIfNeeded()
     }
 
     private fun syncFrostedHaloNodeIfNeeded() {
@@ -1578,25 +1636,31 @@ internal class SwitcherOverlayView(
         frostedHaloNode.endRecording()
     }
 
-    private fun ensureGlassSpecularShader(width: Float, height: Float, accent: Int) {
+    private fun syncGlassSpecularShaderIfNeeded() {
+        if (visualConfig.slidePreset != SlideVisualPreset.FROSTED_GLASS) return
+        val idx = renderState.selectedIndex
+        val item = renderState.items.getOrNull(idx)
+        val accent = if (idx in 0 until MAX_RENDER_ITEMS && item != null) itemAccentColors[idx] else sysPrimary
+        updateGlassSpecularUnitShaderIfNeeded(accent)
+    }
+
+    private fun updateGlassSpecularUnitShaderIfNeeded(accent: Int) {
         if (cachedGlassSpecularShader != null &&
             cachedGlassSpecularAccent == accent &&
-            abs(cachedGlassSpecularWidth - width) < 0.5f &&
-            abs(cachedGlassSpecularHeight - height) < 0.5f
+            cachedGlassSpecularDarkMode == isDarkMode
         ) {
             return
         }
         cachedGlassSpecularAccent = accent
-        cachedGlassSpecularWidth = width
-        cachedGlassSpecularHeight = height
+        cachedGlassSpecularDarkMode = isDarkMode
         val tintedAccent = (accent and 0x00FFFFFF) or 0xCC000000.toInt()
         val midGlass = if (isDarkMode) 0x55FFFFFF else 0x88FFFFFF.toInt()
         val subtleEdge = (accent and 0x00FFFFFF) or 0x33000000
         cachedGlassSpecularShader = LinearGradient(
-            cardRectF.left,
-            cardRectF.top,
-            cardRectF.right,
-            cardRectF.bottom,
+            0f,
+            0f,
+            1f,
+            1f,
             intArrayOf(midGlass, tintedAccent, subtleEdge),
             floatArrayOf(0f, 0.5f, 1f),
             Shader.TileMode.CLAMP,
@@ -1607,7 +1671,9 @@ internal class SwitcherOverlayView(
         if (!localAnimRunning) {
             localAnimRunning = true
             lastLocalFrameNanos = 0L
-            choreographer.removeFrameCallback(localFrameCallback)
+        }
+        if (!localFrameScheduled) {
+            localFrameScheduled = true
             choreographer.postFrameCallback(localFrameCallback)
         }
     }

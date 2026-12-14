@@ -40,8 +40,11 @@ import com.switchr.app.render.AndroidLraHapticsPerformer
 import com.switchr.app.render.AndroidOverScrollerAdapter
 import com.switchr.app.render.AndroidWindowSwitcherRenderer
 import com.switchr.app.render.ChoreographerFrameClockDriver
+import com.switchr.app.render.DelegatedBackVisualState
 import com.switchr.app.render.HandlerGestureTimerScheduler
 import com.switchr.app.render.NoOpSwitcherRenderer
+import com.switchr.app.render.OverlayTouchListener
+import com.switchr.app.render.SlidebarViewportSnapshot
 import com.switchr.app.render.SwitcherClock
 import com.switchr.app.render.SwitcherConfig
 import com.switchr.app.render.SwitcherConfigRepository
@@ -170,6 +173,30 @@ class SwitchrAccessibilityService : AccessibilityService() {
 
         override fun triggerQuickFlipFeedback(edge: EdgeSide, targetItem: SwitcherItemModel) {
             (activeWindowRenderer ?: fallbackRenderer).triggerQuickFlipFeedback(edge, targetItem)
+        }
+
+        override fun applyVisualConfig(config: SwitcherConfig) {
+            (activeWindowRenderer ?: fallbackRenderer).applyVisualConfig(config)
+        }
+
+        override fun setSlidebarViewportState(viewport: SlidebarViewportSnapshot) {
+            (activeWindowRenderer ?: fallbackRenderer).setSlidebarViewportState(viewport)
+        }
+
+        override fun renderDelegatedBack(state: DelegatedBackVisualState) {
+            (activeWindowRenderer ?: fallbackRenderer).renderDelegatedBack(state)
+        }
+
+        override fun triggerCloseUnsupportedFeedback(edge: EdgeSide, targetItem: SwitcherItemModel) {
+            (activeWindowRenderer ?: fallbackRenderer).triggerCloseUnsupportedFeedback(edge, targetItem)
+        }
+
+        override fun setOverlayInteractive(interactive: Boolean) {
+            (activeWindowRenderer ?: fallbackRenderer).setOverlayInteractive(interactive)
+        }
+
+        override fun setOverlayTouchListener(listener: OverlayTouchListener?) {
+            (activeWindowRenderer ?: fallbackRenderer).setOverlayTouchListener(listener)
         }
 
         override fun dismiss() {

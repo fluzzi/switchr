@@ -403,8 +403,8 @@ data class SlidebarLayoutMetrics(
         }
     }
 
-    fun dividerTopInContentPx(): Float? {
-        if (!hasDivider) return null
+    fun dividerTopInContentPx(): Float {
+        if (!hasDivider) return 0f
         return if (!bottomUpOrder) {
             pinnedCount * itemSlotHeightPx
         } else {
@@ -1114,6 +1114,7 @@ class SwitcherStateMachine(
     private var lastLiveSwitchedPackage: String? = null
     private var hasScrubbedInSlidebar: Boolean = false
 
+    private var ownFrameClockActive: Boolean = false
     private var lastFrameTimeNanos: Long = 0L
     private val frameTickCallback = FrameTickCallback { frameTimeNanos ->
         handleFrameTick(frameTimeNanos)
@@ -1273,6 +1274,7 @@ class SwitcherStateMachine(
                     armedVerticalAction = SlideVerticalAction.NONE
                     timerScheduler.cancel(TimerToken.EDGE_DWELL_START)
                     timerScheduler.cancel(TimerToken.EDGE_DWELL_COMPLETE)
+                    timerScheduler.cancel(TimerToken.LIVE_SWITCH_DEBOUNCE)
                     if (phase == SwitcherGesturePhase.EDGE_DWELL) {
                         phase = SwitcherGesturePhase.SLIDE_ACTIVE
                         mode = SwitcherMode.SLIDE
@@ -1304,6 +1306,7 @@ class SwitcherStateMachine(
                     dwellAnchorX = rawX
                     dwellAnchorY = rawY
                     scheduleDwellTimers(eventTimeMs)
+                    scheduleLiveSwitchIfEligible(eventTimeMs)
                 }
 
                 // Vertical directional Swipe Down / Swipe Up actions
@@ -1324,6 +1327,7 @@ class SwitcherStateMachine(
                     if (candidateAction != SlideVerticalAction.NONE) {
                         timerScheduler.cancel(TimerToken.EDGE_DWELL_START)
                         timerScheduler.cancel(TimerToken.EDGE_DWELL_COMPLETE)
+                        timerScheduler.cancel(TimerToken.LIVE_SWITCH_DEBOUNCE)
                         if (phase == SwitcherGesturePhase.EDGE_DWELL) {
                             phase = SwitcherGesturePhase.SLIDE_ACTIVE
                             mode = SwitcherMode.SLIDE
@@ -1336,6 +1340,7 @@ class SwitcherStateMachine(
                         dwellAnchorX = rawX
                         dwellAnchorY = rawY
                         scheduleDwellTimers(eventTimeMs)
+                        scheduleLiveSwitchIfEligible(eventTimeMs)
                     }
                 }
                 if (armedVerticalAction != SlideVerticalAction.NONE) {
@@ -1460,7 +1465,7 @@ class SwitcherStateMachine(
                     target != null
                 ) {
                     timerScheduler.cancelAll()
-                    frameClockDriver.stop()
+                    stopFrameClock()
                     phase = SwitcherGesturePhase.COMMIT
                     hapticPerformer.performHaptic(SwitcherHapticCue.QUICK_FLIP_TICK)
                     onQuickFlipFeedback(activeEdge, target)
@@ -1480,7 +1485,7 @@ class SwitcherStateMachine(
                     val target = gestureItems.getOrNull(selectedIndex)
                     if (target != null) {
                         timerScheduler.cancelAll()
-                        frameClockDriver.stop()
+                        stopFrameClock()
                         phase = SwitcherGesturePhase.COMMIT
                         hapticPerformer.performHaptic(SwitcherHapticCue.COMMIT_CLICK)
                         onCommitAction(SwitcherCommitAction.CloseItem(activeEdge, target))
@@ -1503,7 +1508,7 @@ class SwitcherStateMachine(
                     val globalAction = armedVerticalAction.toSystemGlobalActionOrNull()
                     if (globalAction != null) {
                         timerScheduler.cancelAll()
-                        frameClockDriver.stop()
+                        stopFrameClock()
                         phase = SwitcherGesturePhase.COMMIT
                         hapticPerformer.performHaptic(SwitcherHapticCue.COMMIT_CLICK)
                         onCommitAction(SwitcherCommitAction.GlobalAction(globalAction))
@@ -1516,7 +1521,7 @@ class SwitcherStateMachine(
                 val target = gestureItems.getOrNull(selectedIndex)
                 if (target != null) {
                     timerScheduler.cancelAll()
-                    frameClockDriver.stop()
+                    stopFrameClock()
                     phase = SwitcherGesturePhase.COMMIT
                     hapticPerformer.performHaptic(SwitcherHapticCue.COMMIT_CLICK)
                     val alreadyLive = !target.isAppPair && target.packageName == lastLiveSwitchedPackage
@@ -1543,7 +1548,7 @@ class SwitcherStateMachine(
 
                 if (slidebarScrollEngine.isHomeAnchorSelected) {
                     timerScheduler.cancelAll()
-                    frameClockDriver.stop()
+                    stopFrameClock()
                     phase = SwitcherGesturePhase.COMMIT
                     hapticPerformer.performHaptic(SwitcherHapticCue.COMMIT_CLICK)
                     onCommitAction(SwitcherCommitAction.GlobalAction(SystemGlobalAction.HOME))
@@ -1555,7 +1560,7 @@ class SwitcherStateMachine(
                 val target = gestureItems.getOrNull(selectedIndex)
                 if (target != null) {
                     timerScheduler.cancelAll()
-                    frameClockDriver.stop()
+                    stopFrameClock()
                     phase = SwitcherGesturePhase.COMMIT
                     hapticPerformer.performHaptic(SwitcherHapticCue.COMMIT_CLICK)
                     val alreadyLive = !target.isAppPair && target.packageName == lastLiveSwitchedPackage
@@ -1605,7 +1610,7 @@ class SwitcherStateMachine(
 
             LatchedSlidebarTouchOutcome.CommitHome -> {
                 timerScheduler.cancelAll()
-                frameClockDriver.stop()
+                stopFrameClock()
                 phase = SwitcherGesturePhase.COMMIT
                 hapticPerformer.performHaptic(SwitcherHapticCue.COMMIT_CLICK)
                 onCommitAction(SwitcherCommitAction.GlobalAction(SystemGlobalAction.HOME))
@@ -1618,7 +1623,7 @@ class SwitcherStateMachine(
                 if (target != null) {
                     selectedIndex = outcome.index
                     timerScheduler.cancelAll()
-                    frameClockDriver.stop()
+                    stopFrameClock()
                     phase = SwitcherGesturePhase.COMMIT
                     hapticPerformer.performHaptic(SwitcherHapticCue.COMMIT_CLICK)
                     val alreadyLive = !target.isAppPair && target.packageName == lastLiveSwitchedPackage
@@ -1644,8 +1649,10 @@ class SwitcherStateMachine(
     ) {
         when (token) {
             TimerToken.QUICK_FLIP_HOLD -> {
+                val activationPx = dpToPx(ACTIVATION_THRESHOLD_DP)
                 if (phase == SwitcherGesturePhase.EDGE_TRACKING &&
-                    peakInwardDx >= dpToPx(ACTIVATION_THRESHOLD_DP)
+                    peakInwardDx >= activationPx &&
+                    computeInwardDx(lastRawX) >= activationPx
                 ) {
                     enterSlideActive(rawX = lastRawX, rawY = lastRawY, eventTimeMs = uptimeMs)
                 }
@@ -1742,7 +1749,22 @@ class SwitcherStateMachine(
     }
 
     fun onConfigUpdated(config: SwitcherConfig) {
+        val wasLiveEnabled = activeConfig.liveSwitchingEnabled
         activeConfig = config
+        if (wasLiveEnabled && !config.liveSwitchingEnabled) {
+            timerScheduler.cancel(TimerToken.LIVE_SWITCH_DEBOUNCE)
+        } else if (!wasLiveEnabled &&
+            config.liveSwitchingEnabled &&
+            (phase == SwitcherGesturePhase.SLIDE_ACTIVE ||
+                phase == SwitcherGesturePhase.SHUFFLE_BUMP ||
+                phase == SwitcherGesturePhase.EDGE_DWELL ||
+                phase == SwitcherGesturePhase.SLIDEBAR_OPEN) &&
+            !slidebarScrollEngine.isLatchedInteractive &&
+            closeSpring.value == 0f &&
+            armedVerticalAction == SlideVerticalAction.NONE
+        ) {
+            scheduleLiveSwitchIfEligible(clock.nowUptimeMs())
+        }
         if (phase == SwitcherGesturePhase.SLIDEBAR_OPEN) {
             slidebarScrollEngine.recomputeLayout(
                 edge = activeEdge,
@@ -1796,8 +1818,7 @@ class SwitcherStateMachine(
 
         val stillNeedsFrames = morphRunning || closeRunning || slidebarScrollEngine.hasActiveAnimation
         if (!stillNeedsFrames) {
-            frameClockDriver.stop()
-            lastFrameTimeNanos = 0L
+            stopFrameClock()
         }
     }
 
@@ -1852,8 +1873,7 @@ class SwitcherStateMachine(
 
     private fun cancelActiveGesture(counter: TelemetryCounterKind?) {
         timerScheduler.cancelAll()
-        frameClockDriver.stop()
-        lastFrameTimeNanos = 0L
+        stopFrameClock()
         val savedOriginPkg = originForegroundPackage
         val savedOriginHome = originIsHome
         val hadLive = hasExecutedLiveSwitch
@@ -1869,8 +1889,7 @@ class SwitcherStateMachine(
 
     private fun resetToIdle() {
         timerScheduler.cancelAll()
-        frameClockDriver.stop()
-        lastFrameTimeNanos = 0L
+        stopFrameClock()
         phase = SwitcherGesturePhase.IDLE
         mode = SwitcherMode.HIDDEN
         selectedIndex = -1
@@ -1913,10 +1932,17 @@ class SwitcherStateMachine(
     }
 
     private fun ensureFrameClockRunning() {
-        if (!frameClockDriver.isRunning) {
+        if (!ownFrameClockActive || !frameClockDriver.isRunning) {
+            ownFrameClockActive = true
             lastFrameTimeNanos = 0L
             frameClockDriver.start(frameTickCallback)
         }
+    }
+
+    private fun stopFrameClock() {
+        ownFrameClockActive = false
+        lastFrameTimeNanos = 0L
+        frameClockDriver.stop()
     }
 
     private fun publishRenderAndTelemetry(counter: TelemetryCounterKind?) {
@@ -2166,6 +2192,7 @@ internal class SwitcherSessionCoordinator(
     private var backSpringEdge: EdgeSide = EdgeSide.LEFT
     private var backSpringAnchorY: Float = 0f
     private val backSpringCallback = FrameTickCallback { frameTimeNanos ->
+        if (!backSpringFrameClockActive) return@FrameTickCallback
         val dt = if (lastBackFrameNanos <= 0L) {
             8_333_333L
         } else {
@@ -2183,8 +2210,16 @@ internal class SwitcherSessionCoordinator(
             ),
         )
         if (!running) {
+            stopBackArrowFrameClock()
+        }
+    }
+
+    private fun stopBackArrowFrameClock() {
+        if (backSpringFrameClockActive) {
             backSpringFrameClockActive = false
+            lastBackFrameNanos = 0L
             frameClockDriver.stop()
+        } else {
             lastBackFrameNanos = 0L
         }
     }
@@ -2281,10 +2316,7 @@ internal class SwitcherSessionCoordinator(
                 if (stateMachine.isGestureActive) {
                     stateMachine.onExternalCancel()
                 }
-                if (backSpringFrameClockActive) {
-                    backSpringFrameClockActive = false
-                    frameClockDriver.stop()
-                }
+                stopBackArrowFrameClock()
                 activeBackDownY = rawY
                 activeBackZoneTop = resolvedZone.zoneTop
                 activeBackZoneHeight = resolvedZone.zoneHeight
@@ -2296,6 +2328,7 @@ internal class SwitcherSessionCoordinator(
                 return true
             }
 
+            stopBackArrowFrameClock()
             backArrowSpring.snapTo(0f)
             backTracker.reset()
             renderer.renderDelegatedBack(DelegatedBackVisualState())
@@ -2376,10 +2409,7 @@ internal class SwitcherSessionCoordinator(
 
     fun cancelAllActive() {
         activeTargetZone = null
-        if (backSpringFrameClockActive) {
-            backSpringFrameClockActive = false
-            frameClockDriver.stop()
-        }
+        stopBackArrowFrameClock()
         backTracker.reset()
         backArrowSpring.snapTo(0f)
         renderer.renderDelegatedBack(DelegatedBackVisualState())
