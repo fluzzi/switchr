@@ -1,6 +1,9 @@
 package com.switchr.app.mru
 
 import com.switchr.app.model.SwitcherItemModel
+import com.switchr.app.privileged.PrivilegedCapabilityState
+import com.switchr.app.privileged.PrivilegedController
+import com.switchr.app.privileged.ShizukuDiagnosticsSnapshot
 import com.switchr.app.trigger.EdgeBehaviorConfig
 import com.switchr.app.trigger.EdgeExclusionMode
 import com.switchr.app.trigger.EdgeTriggerRuntimeHub
@@ -11,16 +14,22 @@ import com.switchr.app.trigger.WindowSnapshotAnalyzer
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -35,6 +44,9 @@ object MruListCombiner {
         ownPackageName: String,
         homePackages: Set<String> = emptySet(),
         accentColorsByPackage: Map<String, Int> = emptyMap(),
+        currentExternalForegroundPackage: String? = null,
+        runningPackages: Set<String> = emptySet(),
+        taskIdsByPackage: Map<String, Int> = emptyMap(),
     ): List<SwitcherItemModel> {
         val slotItems = pinnedApps.itemsForSlot(pinnedSlot)
         val result = ArrayList<SwitcherItemModel>(slotItems.size + mruEntries.size)
@@ -68,6 +80,10 @@ object MruListCombiner {
                     isPinned = true,
                     secondaryPackageName = secondaryPkg,
                     accentColorArgb = accentColorsByPackage[primaryInfo.packageName],
+                    isRunningInMemory = primaryInfo.packageName in runningPackages ||
+                        secondaryInfo.packageName in runningPackages,
+                    taskId = taskIdsByPackage[primaryInfo.packageName]
+                        ?: taskIdsByPackage[secondaryInfo.packageName],
                 )
             } else {
                 if (!seenSingles.add(pin.packageName)) {
@@ -79,6 +95,8 @@ object MruListCombiner {
                     label = primaryInfo.label,
                     isPinned = true,
                     accentColorArgb = accentColorsByPackage[primaryInfo.packageName],
+                    isRunningInMemory = primaryInfo.packageName in runningPackages,
+                    taskId = taskIdsByPackage[primaryInfo.packageName],
                 )
             }
         }
@@ -99,10 +117,111 @@ object MruListCombiner {
                 label = appInfo.label,
                 isPinned = false,
                 accentColorArgb = accentColorsByPackage[appInfo.packageName],
+                isRunningInMemory = appInfo.packageName in runningPackages,
+                taskId = taskIdsByPackage[appInfo.packageName],
             )
         }
 
-        return java.util.List.copyOf(result)
+        val built = java.util.List.copyOf(result)
+        return demoteActiveForegroundToEnd(
+            items = built,
+            effectiveForegroundPackage = currentExternalForegroundPackage,
+            ownPackageName = ownPackageName,
+            homePackages = homePackages,
+        )
+    }
+
+    /**
+     * Keeps chronological MRU order for all other apps while moving the active non-Home foreground
+     * app (when present in the unpinned MRU section with >= 2 unpinned entries) to the end.
+     */
+    fun demoteActiveForegroundToEnd(
+        items: List<SwitcherItemModel>,
+        effectiveForegroundPackage: String?,
+        ownPackageName: String,
+        homePackages: Set<String> = emptySet(),
+    ): List<SwitcherItemModel> {
+        val fg = effectiveForegroundPackage?.trim()?.takeIf { it.isNotEmpty() } ?: return items
+        if (fg == ownPackageName || fg in homePackages) {
+            return items
+        }
+        var unpinnedCount = 0
+        var targetIdx = -1
+        var lastUnpinnedIdx = -1
+        for (i in items.indices) {
+            val item = items[i]
+            if (!item.isPinned) {
+                unpinnedCount++
+                lastUnpinnedIdx = i
+                if (targetIdx < 0 && !item.isAppPair && item.packageName == fg) {
+                    targetIdx = i
+                }
+            }
+        }
+        if (unpinnedCount < 2 || targetIdx < 0 || targetIdx == lastUnpinnedIdx) {
+            return items
+        }
+        val reordered = ArrayList<SwitcherItemModel>(items.size)
+        for (i in items.indices) {
+            if (i != targetIdx) {
+                reordered += items[i]
+            }
+        }
+        reordered += items[targetIdx]
+        return java.util.List.copyOf(reordered)
+    }
+
+    /**
+     * Synchronous two-phase reconciliation for gesture-start races:
+     * Phase 1 conditionally restores a previously demoted simple MRU item from snapshot foreground
+     * when it matches the newest chronological MRU entry and foreground has changed;
+     * Phase 2 unconditionally demotes the live effective foreground app to the end of MRU.
+     */
+    fun reconcileItemsForLiveForeground(
+        snapshotItems: List<SwitcherItemModel>,
+        snapshotForegroundPackage: String?,
+        mostRecentChronologicalPackage: String?,
+        effectiveForegroundPackage: String?,
+        ownPackageName: String,
+        homePackages: Set<String>,
+    ): List<SwitcherItemModel> {
+        val snapFg = snapshotForegroundPackage?.trim()?.takeIf { it.isNotEmpty() }
+        val effFg = effectiveForegroundPackage?.trim()?.takeIf { it.isNotEmpty() }
+        val baseItems = if (
+            snapFg != null &&
+            snapFg != ownPackageName &&
+            snapFg !in homePackages &&
+            snapFg != effFg &&
+            snapFg == mostRecentChronologicalPackage
+        ) {
+            val snapUnpinnedIdx = snapshotItems.indexOfFirst {
+                !it.isPinned && !it.isAppPair && it.packageName == snapFg
+            }
+            val firstUnpinnedIdx = snapshotItems.indexOfFirst { !it.isPinned }
+            if (snapUnpinnedIdx >= 0 && firstUnpinnedIdx in 0 until snapUnpinnedIdx) {
+                val restored = ArrayList<SwitcherItemModel>(snapshotItems.size)
+                for (i in 0 until firstUnpinnedIdx) {
+                    restored += snapshotItems[i]
+                }
+                restored += snapshotItems[snapUnpinnedIdx]
+                for (i in firstUnpinnedIdx until snapshotItems.size) {
+                    if (i != snapUnpinnedIdx) {
+                        restored += snapshotItems[i]
+                    }
+                }
+                java.util.List.copyOf(restored)
+            } else {
+                snapshotItems
+            }
+        } else {
+            snapshotItems
+        }
+        return demoteActiveForegroundToEnd(
+            items = baseItems,
+            effectiveForegroundPackage = effFg,
+            ownPackageName = ownPackageName,
+            homePackages = homePackages,
+        )
     }
 
     fun resolveQuickSwitchTarget(
@@ -113,6 +232,8 @@ object MruListCombiner {
         ownPackageName: String,
         homePackages: Set<String> = emptySet(),
         accentColorsByPackage: Map<String, Int> = emptyMap(),
+        runningPackages: Set<String> = emptySet(),
+        taskIdsByPackage: Map<String, Int> = emptyMap(),
     ): SwitcherItemModel? {
         val eligible = ArrayList<SwitcherItemModel>(mruEntries.size)
         for (entry in mruEntries) {
@@ -127,6 +248,8 @@ object MruListCombiner {
                 label = appInfo.label,
                 isPinned = false,
                 accentColorArgb = accentColorsByPackage[appInfo.packageName],
+                isRunningInMemory = appInfo.packageName in runningPackages,
+                taskId = taskIdsByPackage[appInfo.packageName],
             )
         }
         if (eligible.isEmpty()) return null
@@ -184,6 +307,8 @@ class MruEngine(
     private var cachedImePackages: Set<String> = emptySet()
     private var cachedHomePackages: Set<String> = emptySet()
     private var cachedAccentColorsByPackage: Map<String, Int> = emptyMap()
+    private var cachedRunningPackages: Set<String> = emptySet()
+    private var cachedTaskIdsByPackage: Map<String, Int> = emptyMap()
     private var cachedPermissionState: UsageStatsPermissionState = UsageStatsPermissionState.UNAVAILABLE
     private var currentExternalForegroundPackage: String? = null
     private var pendingLastValidForegroundPackage: String? = null
@@ -509,6 +634,103 @@ class MruEngine(
         }
     }
 
+    suspend fun updateRunningTasksSnapshot(
+        runningPackages: Set<String>,
+        taskIdsByPackage: Map<String, Int>,
+    ) {
+        mutex.withLock {
+            val filteredPkgs = LinkedHashSet<String>(runningPackages.size)
+            for (raw in runningPackages) {
+                val trimmed = raw.trim()
+                if (trimmed.isNotEmpty() &&
+                    trimmed != ownPackageName &&
+                    trimmed !in cachedHomePackages
+                ) {
+                    filteredPkgs.add(trimmed)
+                }
+            }
+            val filteredTasks = LinkedHashMap<String, Int>(taskIdsByPackage.size)
+            for ((rawPkg, tid) in taskIdsByPackage) {
+                val trimmed = rawPkg.trim()
+                if (trimmed.isNotEmpty() &&
+                    tid >= 0 &&
+                    trimmed != ownPackageName &&
+                    trimmed !in cachedHomePackages
+                ) {
+                    filteredTasks[trimmed] = tid
+                }
+            }
+            val nextPkgs = java.util.Set.copyOf(filteredPkgs)
+            val nextTasks = java.util.Map.copyOf(filteredTasks)
+            if (nextPkgs != cachedRunningPackages || nextTasks != cachedTaskIdsByPackage) {
+                cachedRunningPackages = nextPkgs
+                cachedTaskIdsByPackage = nextTasks
+                publishSnapshotLocked()
+            }
+        }
+    }
+
+    suspend fun onAppForceClosed(packageName: String) {
+        val trimmed = packageName.trim()
+        if (trimmed.isEmpty()) return
+
+        mutex.withLock {
+            val hydrated = ensureHydratedLocked()
+            pendingPreHydrationEntries.removeAll { it.packageName == trimmed }
+            if (currentExternalForegroundPackage == trimmed) {
+                currentExternalForegroundPackage = null
+            }
+            if (pendingLastValidForegroundPackage == trimmed) {
+                pendingLastValidForegroundPackage = null
+            }
+            if (cachedRunningPackages.contains(trimmed)) {
+                val nextPkgs = LinkedHashSet(cachedRunningPackages)
+                nextPkgs.remove(trimmed)
+                cachedRunningPackages = java.util.Set.copyOf(nextPkgs)
+            }
+            if (cachedTaskIdsByPackage.containsKey(trimmed)) {
+                val nextTasks = LinkedHashMap(cachedTaskIdsByPackage)
+                nextTasks.remove(trimmed)
+                cachedTaskIdsByPackage = java.util.Map.copyOf(nextTasks)
+            }
+
+            val filteredEntries = committedState.mruEntries.filterNot { it.packageName == trimmed }
+            val candidateState = committedState.copy(mruEntries = filteredEntries)
+
+            if (!hydrated) {
+                committedState = candidateState
+                mruDirty = true
+                isPersistenceDegraded = true
+                publishSnapshotLocked()
+                return@withLock
+            }
+
+            if (filteredEntries != committedState.mruEntries || isPersistenceDegraded) {
+                try {
+                    if (isPersistenceDegraded) {
+                        persistence.writeState(candidateState)
+                    } else {
+                        persistence.writeMruEntries(filteredEntries)
+                    }
+                    committedState = candidateState
+                    mruDirty = false
+                    isPersistenceDegraded = false
+                    lastPersistenceError = null
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    onErrorLogger("Failed to persist MRU after force-close of $trimmed", e)
+                    lastPersistenceError = e.message ?: e.javaClass.simpleName
+                    committedState = candidateState
+                    mruDirty = true
+                    isPersistenceDegraded = true
+                }
+            }
+
+            publishSnapshotLocked()
+        }
+    }
+
     suspend fun onPackageRemoved(packageName: String) {
         onPackagesUnavailable(listOf(packageName), replacing = false)
     }
@@ -760,6 +982,32 @@ class MruEngine(
                         ?.packageName
                     if (survivingPendingFg != null) {
                         currentExternalForegroundPackage = survivingPendingFg
+                    } else if (usageEvents.isNotEmpty()) {
+                        val newestMruTs = candidateState.mruEntries.firstOrNull()?.lastActiveEpochMs ?: 0L
+                        val safeNow = nowMs.coerceAtLeast(0L)
+                        val nonAppPackages = queriedIme + excludedPackages
+                        var bestUsagePkg: String? = null
+                        var bestUsageTs = Long.MIN_VALUE
+                        for (ev in usageEvents) {
+                            if (ev.timestampEpochMs < 0L) continue
+                            val evPkg = ev.packageName.trim()
+                            if (evPkg.isEmpty()) continue
+                            val clampedTs = ev.timestampEpochMs.coerceAtMost(safeNow)
+                            val eligible = if (evPkg in activeHome) {
+                                clampedTs >= newestMruTs
+                            } else {
+                                evPkg !in nonAppPackages &&
+                                    candidateState.mruEntries.any { it.packageName == evPkg } &&
+                                    clampedTs >= newestMruTs
+                            }
+                            if (eligible && clampedTs >= bestUsageTs) {
+                                bestUsageTs = clampedTs
+                                bestUsagePkg = evPkg
+                            }
+                        }
+                        if (bestUsagePkg != null) {
+                            currentExternalForegroundPackage = bestUsagePkg
+                        }
                     }
                 }
             }
@@ -929,7 +1177,11 @@ class MruEngine(
             val resolvedActivity = cachedCatalog.appsByPackage[pkg]?.activityName
                 ?: committedState.mruEntries.firstOrNull { it.packageName == pkg }?.activityName
             val remaining = committedState.mruEntries.filterNot { it.packageName == pkg }
-            val insertIdx = remaining.indexOfFirst { it.lastActiveEpochMs <= entryTs }
+            val monotonicEntryTs = maxOf(
+                entryTs,
+                remaining.maxOfOrNull { it.lastActiveEpochMs } ?: 0L,
+            )
+            val insertIdx = remaining.indexOfFirst { it.lastActiveEpochMs <= monotonicEntryTs }
                 .let { if (it < 0) remaining.size else it }
             val nextList = ArrayList<MruEntry>(minOf(MAX_MRU_HISTORY_SIZE, remaining.size + 1))
             for (i in remaining.indices) {
@@ -937,7 +1189,7 @@ class MruEngine(
                     nextList += MruEntry(
                         packageName = pkg,
                         activityName = resolvedActivity,
-                        lastActiveEpochMs = entryTs,
+                        lastActiveEpochMs = monotonicEntryTs,
                     )
                 }
                 if (nextList.size < MAX_MRU_HISTORY_SIZE) {
@@ -948,7 +1200,7 @@ class MruEngine(
                 nextList += MruEntry(
                     packageName = pkg,
                     activityName = resolvedActivity,
-                    lastActiveEpochMs = entryTs,
+                    lastActiveEpochMs = monotonicEntryTs,
                 )
             }
             val normalizedEntries = java.util.List.copyOf(nextList)
@@ -1003,6 +1255,9 @@ class MruEngine(
             ownPackageName = ownPackageName,
             homePackages = cachedHomePackages,
             accentColorsByPackage = cachedAccentColorsByPackage,
+            currentExternalForegroundPackage = currentExternalForegroundPackage,
+            runningPackages = cachedRunningPackages,
+            taskIdsByPackage = cachedTaskIdsByPackage,
         )
         val rightItems = MruListCombiner.buildItems(
             pinnedSlot = rightSlot,
@@ -1013,6 +1268,9 @@ class MruEngine(
             ownPackageName = ownPackageName,
             homePackages = cachedHomePackages,
             accentColorsByPackage = cachedAccentColorsByPackage,
+            currentExternalForegroundPackage = currentExternalForegroundPackage,
+            runningPackages = cachedRunningPackages,
+            taskIdsByPackage = cachedTaskIdsByPackage,
         )
         val quickTarget = MruListCombiner.resolveQuickSwitchTarget(
             mruEntries = committedState.mruEntries,
@@ -1022,6 +1280,8 @@ class MruEngine(
             ownPackageName = ownPackageName,
             homePackages = cachedHomePackages,
             accentColorsByPackage = cachedAccentColorsByPackage,
+            runningPackages = cachedRunningPackages,
+            taskIdsByPackage = cachedTaskIdsByPackage,
         )
 
         val sortedLaunchableApps = catalogMap.values.sortedWith(
@@ -1402,6 +1662,80 @@ internal object TriggerMruSyncCoordinator {
                     }
                     if (targetBinding != currentMruAfterExcl.pinnedSetBinding) {
                         mruEngine.setPinnedSetBinding(targetBinding)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Coordinates reactive Shizuku 4B running-task metadata syncing onto [ioDispatcher] and immediate
+ * cleanup whenever [ShizukuDiagnosticsSnapshot.capabilityState] leaves [PrivilegedCapabilityState.ShizukuReady].
+ */
+object PrivilegedMruSyncCoordinator {
+    fun start(
+        scope: CoroutineScope,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        mruEngine: MruEngine,
+        privilegedController: PrivilegedController,
+        diagnosticsFlow: StateFlow<ShizukuDiagnosticsSnapshot>,
+        externalRefreshSignals: Flow<Unit> = emptyFlow(),
+        isSessionValid: () -> Boolean = { true },
+    ): Job {
+        val refreshChannel = Channel<Unit>(Channel.CONFLATED)
+        return scope.launch(ioDispatcher) {
+            if (isSessionValid() &&
+                diagnosticsFlow.value.capabilityState is PrivilegedCapabilityState.ShizukuReady
+            ) {
+                refreshChannel.trySend(Unit)
+            }
+
+            launch {
+                var wasReady = diagnosticsFlow.value.capabilityState is PrivilegedCapabilityState.ShizukuReady
+                diagnosticsFlow
+                    .map { it.capabilityState }
+                    .distinctUntilChanged()
+                    .collect { capability ->
+                        if (!isSessionValid()) return@collect
+                        if (capability is PrivilegedCapabilityState.ShizukuReady) {
+                            wasReady = true
+                            refreshChannel.trySend(Unit)
+                        } else if (wasReady || capability !is PrivilegedCapabilityState.ShizukuReady) {
+                            wasReady = false
+                            mruEngine.updateRunningTasksSnapshot(emptySet(), emptyMap())
+                        }
+                    }
+            }
+
+            launch {
+                externalRefreshSignals.collect {
+                    if (isSessionValid() &&
+                        diagnosticsFlow.value.capabilityState is PrivilegedCapabilityState.ShizukuReady
+                    ) {
+                        refreshChannel.trySend(Unit)
+                    }
+                }
+            }
+
+            for (signal in refreshChannel) {
+                if (!isSessionValid()) break
+                if (diagnosticsFlow.value.capabilityState !is PrivilegedCapabilityState.ShizukuReady) {
+                    continue
+                }
+                val snap = try {
+                    privilegedController.queryRunningTasksSnapshot()
+                } catch (_: Throwable) {
+                    continue
+                }
+                if (!isSessionValid()) break
+                if (diagnosticsFlow.value.capabilityState is PrivilegedCapabilityState.ShizukuReady) {
+                    mruEngine.updateRunningTasksSnapshot(
+                        runningPackages = snap.runningPackages,
+                        taskIdsByPackage = snap.taskIdsByPackage,
+                    )
+                    if (diagnosticsFlow.value.capabilityState !is PrivilegedCapabilityState.ShizukuReady) {
+                        mruEngine.updateRunningTasksSnapshot(emptySet(), emptyMap())
                     }
                 }
             }

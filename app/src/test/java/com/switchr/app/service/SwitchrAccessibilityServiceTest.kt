@@ -36,13 +36,20 @@ import com.switchr.app.mru.TriggerMruSyncCoordinator
 import com.switchr.app.mru.UsageResumeEvent
 import com.switchr.app.mru.UsageStatsGateway
 import com.switchr.app.mru.UsageStatsPermissionState
+import com.switchr.app.privileged.CloseAppResult
+import com.switchr.app.privileged.LaunchAppResult
 import com.switchr.app.privileged.PrivilegedCapabilityState
+import com.switchr.app.privileged.PrivilegedConfigRepository
+import com.switchr.app.privileged.PrivilegedController
+import com.switchr.app.privileged.ShizukuController
 import com.switchr.app.render.DeterministicInertialScroller
 import com.switchr.app.render.FrameClockDriver
 import com.switchr.app.render.FrameTickCallback
 import com.switchr.app.render.GestureTimerScheduler
 import com.switchr.app.render.NoOpSwitcherRenderer
 import com.switchr.app.render.OverlayTouchListener
+import com.switchr.app.render.SlidebarViewportSnapshot
+import com.switchr.app.render.SwitcherActionExecutor
 import com.switchr.app.render.SlideVerticalAction
 import com.switchr.app.render.SlideVisualPreset
 import com.switchr.app.render.SwitcherClock
@@ -391,6 +398,8 @@ class SwitchrAccessibilityServiceTest {
             IconPackRepository::class.java,
             EdgeTriggerConfigRepository::class.java,
             com.switchr.app.render.SwitcherConfigRepository::class.java,
+            ShizukuController::class.java,
+            PrivilegedConfigRepository::class.java,
             Bitmap::class.java,
             Drawable::class.java,
         )
@@ -846,5 +855,239 @@ class SwitchrAccessibilityServiceTest {
         assertFalse(renderer.isOverlayInteractive)
         assertNull(renderer.overlayTouchListener)
         assertEquals(0, launched.size)
+    }
+
+    @Test
+    fun switcherSessionCoordinatorAsyncFifoExecutorNeverStallsCallerAndPreservesRollbackRetryAndUiFeedback() {
+        val scheduledTimers = linkedMapOf<TimerToken, Long>()
+        val timerScheduler = object : GestureTimerScheduler {
+            override fun scheduleAt(token: TimerToken, uptimeMs: Long) {
+                scheduledTimers[token] = uptimeMs
+            }
+
+            override fun cancel(token: TimerToken) {
+                scheduledTimers.remove(token)
+            }
+
+            override fun cancelAll() {
+                scheduledTimers.clear()
+            }
+        }
+        val frameDriver = object : FrameClockDriver {
+            override var isRunning: Boolean = false
+            override fun start(callback: FrameTickCallback) { isRunning = true }
+            override fun stop() { isRunning = false }
+        }
+        val dispatchedEvents = mutableListOf<String>()
+        var failNextLaunch = false
+        var nextCloseResult: CloseAppResult = CloseAppResult.UnsupportedInStandardMode("com.app.one")
+
+        val fakePrivileged = object : PrivilegedController {
+            override val capabilityState: PrivilegedCapabilityState = PrivilegedCapabilityState.ShizukuReady
+            override val isForceCloseSupported: Boolean = true
+            override fun launchApp(packageName: String): LaunchAppResult {
+                dispatchedEvents += "LAUNCH:$packageName"
+                return if (failNextLaunch) {
+                    failNextLaunch = false
+                    LaunchAppResult.FailedSafe(packageName, "transient_binder_busy")
+                } else {
+                    LaunchAppResult.Launched(usedPrivilegedBypass = true)
+                }
+            }
+            override fun launchAppAdjacent(packageName: String): LaunchAppResult = launchApp(packageName)
+            override fun queryRunningPackages(): Set<String> = emptySet()
+            override fun closeApp(packageName: String, taskId: Int?): CloseAppResult {
+                dispatchedEvents += "CLOSE:$packageName"
+                return nextCloseResult
+            }
+        }
+        val actionCoord = AppSwitcherActionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            globalActionPerformer = { action ->
+                dispatchedEvents += "GLOBAL:${action.name}"
+                true
+            },
+            privilegedController = fakePrivileged,
+        )
+
+        val fifoQueue = ArrayDeque<() -> Unit>()
+        val uiThreadQueue = ArrayDeque<() -> Unit>()
+        val closedItems = mutableListOf<String>()
+        var closeUnsupportedCallbacks = 0
+        var gestureStartCount = 0
+
+        val recordingRenderer = object : SwitcherRenderer {
+            override var currentState: SwitcherRenderState = SwitcherRenderState()
+                private set
+            override fun render(state: SwitcherRenderState) {
+                currentState = state
+            }
+            override fun triggerQuickFlipFeedback(edge: EdgeSide, targetItem: SwitcherItemModel) = Unit
+            override fun triggerCloseUnsupportedFeedback(edge: EdgeSide, targetItem: SwitcherItemModel) {
+                closeUnsupportedCallbacks++
+            }
+            override fun dismiss() {
+                currentState = SwitcherRenderState()
+            }
+        }
+
+        val items = listOf(
+            SwitcherItemModel(packageName = "com.app.one", label = "One"),
+            SwitcherItemModel(packageName = "com.app.two", label = "Two"),
+            SwitcherItemModel(packageName = "com.app.zero", label = "Zero"),
+        )
+        val snap = MruRuntimeSnapshot(
+            isHydrated = true,
+            currentExternalForegroundPackage = "com.app.zero",
+            quickSwitchTarget = items[0],
+            leftSwitcherItems = items,
+        )
+
+        val switcherHub = SwitcherRuntimeHub().apply {
+            publishConfig(SwitcherConfig(liveSwitchingEnabled = true, quickFlipEnabled = false))
+        }
+        val coord = SwitcherSessionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            renderer = recordingRenderer,
+            actionCoordinator = actionCoord,
+            triggerRuntimeHub = EdgeTriggerRuntimeHub(ownPackageName = "com.switchr.app"),
+            switcherRuntimeHub = switcherHub,
+            clock = SwitcherClock { 1000L },
+            timerScheduler = timerScheduler,
+            frameClockDriver = frameDriver,
+            hapticPerformer = {},
+            scrollerPort = DeterministicInertialScroller(SwitcherClock { 1000L }),
+            onDelegatedBack = { true },
+            mruSnapshotProvider = { snap },
+            homePackagesProvider = { emptySet() },
+            actionExecutor = SwitcherActionExecutor { task -> fifoQueue.addLast(task); true },
+            uiThreadPoster = { uiTask -> uiThreadQueue.addLast(uiTask) },
+            onGestureStarted = { gestureStartCount++ },
+            onItemClosed = { closedItems += it.packageName },
+        )
+
+        val screen = ScreenRect(0, 0, 1080, 2424)
+        val strip = ScreenRect(0, 500, 53, 1000)
+
+        // 1. LiveSwitch + CancelRollback -> both return immediately with 0 synchronous IPC, then execute FIFO
+        assertTrue(
+            coord.onEdgeTouch(
+                EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+                10f, 850f, 1000L, strip, emptyList(), screen, 2.625f,
+            ),
+        )
+        assertEquals(1, gestureStartCount)
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            300f, 850f, 1020L, strip, emptyList(), screen, 2.625f,
+        )
+        val debounceAt = scheduledTimers[TimerToken.LIVE_SWITCH_DEBOUNCE]!!
+        coord.onTimerTick(TimerToken.LIVE_SWITCH_DEBOUNCE, debounceAt)
+        assertTrue("Caller thread must NOT block on IPC during LiveSwitch", dispatchedEvents.isEmpty())
+        assertEquals(1, fifoQueue.size)
+
+        // Return to origin wall (CANCEL) -> enqueues rollback strictly behind LiveSwitch in FIFO queue
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            180f, 850f, 1140L, strip, emptyList(), screen, 2.625f,
+        )
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP,
+            180f, 850f, 1150L, strip, emptyList(), screen, 2.625f,
+        )
+        assertTrue(dispatchedEvents.isEmpty())
+        assertEquals(2, fifoQueue.size)
+        while (fifoQueue.isNotEmpty()) fifoQueue.removeFirst().invoke()
+        assertEquals(listOf("LAUNCH:com.app.one", "LAUNCH:com.app.zero"), dispatchedEvents)
+
+        // 2. If async LiveSwitch failed transiently, LaunchItem commit MUST retry launch instead of dropping it
+        dispatchedEvents.clear()
+        failNextLaunch = true
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+            10f, 850f, 2000L, strip, emptyList(), screen, 2.625f,
+        )
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            300f, 850f, 2020L, strip, emptyList(), screen, 2.625f,
+        )
+        coord.onTimerTick(TimerToken.LIVE_SWITCH_DEBOUNCE, scheduledTimers[TimerToken.LIVE_SWITCH_DEBOUNCE]!!)
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP,
+            350f, 850f, 2200L, strip, emptyList(), screen, 2.625f,
+        )
+        while (fifoQueue.isNotEmpty()) fifoQueue.removeFirst().invoke()
+        assertEquals(listOf("LAUNCH:com.app.one", "LAUNCH:com.app.one"), dispatchedEvents)
+
+        // 3. CloseItem UnsupportedInStandardMode posts feedback via uiThreadPoster; Closed invokes onItemClosed
+        dispatchedEvents.clear()
+        nextCloseResult = CloseAppResult.UnsupportedInStandardMode("com.app.one")
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+            10f, 850f, 3000L, strip, emptyList(), screen, 2.625f,
+        )
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            300f, 850f, 3020L, strip, emptyList(), screen, 2.625f,
+        )
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            950f, 850f, 3030L, strip, emptyList(), screen, 2.625f,
+        )
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP,
+            950f, 850f, 3040L, strip, emptyList(), screen, 2.625f,
+        )
+        while (fifoQueue.isNotEmpty()) fifoQueue.removeFirst().invoke()
+        assertEquals(0, closeUnsupportedCallbacks)
+        assertEquals(1, uiThreadQueue.size)
+        uiThreadQueue.removeFirst().invoke()
+        assertEquals(1, closeUnsupportedCallbacks)
+
+        nextCloseResult = CloseAppResult.Closed(removedFromRecents = true)
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+            10f, 850f, 4000L, strip, emptyList(), screen, 2.625f,
+        )
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            300f, 850f, 4020L, strip, emptyList(), screen, 2.625f,
+        )
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            950f, 850f, 4030L, strip, emptyList(), screen, 2.625f,
+        )
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP,
+            950f, 850f, 4040L, strip, emptyList(), screen, 2.625f,
+        )
+        while (fifoQueue.isNotEmpty()) fifoQueue.removeFirst().invoke()
+        assertEquals(listOf("com.app.one"), closedItems)
+
+        // 4. LiveSwitch + GlobalAction(HOME) executes strictly in FIFO order [LAUNCH:com.app.one, GLOBAL:HOME]
+        dispatchedEvents.clear()
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+            10f, 850f, 5000L, strip, emptyList(), screen, 2.625f,
+        )
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            300f, 850f, 5020L, strip, emptyList(), screen, 2.625f,
+        )
+        coord.onTimerTick(TimerToken.LIVE_SWITCH_DEBOUNCE, scheduledTimers[TimerToken.LIVE_SWITCH_DEBOUNCE]!!)
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            300f, screen.height * 0.90f, 5140L, strip, emptyList(), screen, 2.625f,
+        )
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP,
+            300f, screen.height * 0.90f, 5160L, strip, emptyList(), screen, 2.625f,
+        )
+        assertTrue(dispatchedEvents.isEmpty())
+        while (fifoQueue.isNotEmpty()) fifoQueue.removeFirst().invoke()
+        assertEquals(listOf("LAUNCH:com.app.one", "GLOBAL:HOME"), dispatchedEvents)
+        coord.teardown()
     }
 }

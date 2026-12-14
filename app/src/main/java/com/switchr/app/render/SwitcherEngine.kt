@@ -5,18 +5,21 @@ import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.model.SwitcherMode
 import com.switchr.app.model.SwitcherRenderState
 import com.switchr.app.mru.AppSwitcherActionCoordinator
+import com.switchr.app.mru.MruListCombiner
 import com.switchr.app.mru.MruRuntimeSnapshot
 import com.switchr.app.mru.SystemActionResult
 import com.switchr.app.mru.SystemGlobalAction
 import com.switchr.app.privileged.CloseAppResult
 import com.switchr.app.privileged.LaunchAppResult
 import com.switchr.app.privileged.PrivilegedCapabilityState
+import com.switchr.app.privileged.ShizukuDiagnosticsSnapshot
 import com.switchr.app.trigger.EdgeRole
 import com.switchr.app.trigger.EdgeSwipeCapture
 import com.switchr.app.trigger.EdgeTriggerRuntimeHub
 import com.switchr.app.trigger.ScreenRect
 import com.switchr.app.trigger.SwipeTargetZone
 import com.switchr.app.trigger.VerticalHitZone
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
@@ -289,11 +292,27 @@ object SlideCardGeometryMath {
     fun computeHorizontalZones(
         screenBounds: ScreenRect,
         density: Float,
+        cardScale: Float = SwitcherConfig.DEFAULT_SLIDE_CARD_SCALE,
     ): SlideHorizontalZones {
         val safeDensity = if (density.isFinite() && density > 0f) density else 1f
+        val safeScale = if (cardScale.isFinite()) {
+            cardScale.coerceIn(SwitcherConfig.MIN_SLIDE_CARD_SCALE, SwitcherConfig.MAX_SLIDE_CARD_SCALE)
+        } else {
+            SwitcherConfig.DEFAULT_SLIDE_CARD_SCALE
+        }
         val w = screenBounds.width.toFloat().coerceAtLeast(1f)
-        val nominalOriginLimit = (CARD_HORIZONTAL_MARGIN_DP + CARD_WIDTH_DP * 0.5f) * safeDensity
-        val originLimitInwardPx = minOf(nominalOriginLimit, w * 0.30f)
+        val h = screenBounds.height.toFloat().coerceAtLeast(1f)
+        val horizMargin = CARD_HORIZONTAL_MARGIN_DP * safeDensity
+        val vertMargin = CARD_VERTICAL_SAFE_MARGIN_DP * safeDensity
+        val maxCardW = (w - 2f * horizMargin).coerceAtLeast(1f)
+        val maxCardH = (h - 2f * vertMargin).coerceAtLeast(1f)
+        val rawCardW = CARD_WIDTH_DP * safeScale * safeDensity
+        val rawCardH = CARD_HEIGHT_DP * safeScale * safeDensity
+        val fitRatio = minOf(1f, maxCardW / rawCardW, maxCardH / rawCardH)
+        val effectiveCardW = rawCardW * fitRatio
+
+        val nominalOriginLimit = horizMargin + effectiveCardW * 0.5f
+        val originLimitInwardPx = minOf(nominalOriginLimit, w * 0.35f)
             .coerceAtLeast(minOf(24f * safeDensity, w * 0.20f))
         val originDetachPx = minOf(originLimitInwardPx + ORIGIN_DETACH_HYSTERESIS_DP * safeDensity, w * 0.45f)
             .coerceAtLeast(originLimitInwardPx + 1f)
@@ -318,13 +337,24 @@ object SlideCardGeometryMath {
         anchorY: Float,
         screenBounds: ScreenRect,
         density: Float,
+        cardScale: Float = SwitcherConfig.DEFAULT_SLIDE_CARD_SCALE,
     ): SlideCardBounds {
         val safeDensity = if (density.isFinite() && density > 0f) density else 1f
+        val safeScale = if (cardScale.isFinite()) {
+            cardScale.coerceIn(SwitcherConfig.MIN_SLIDE_CARD_SCALE, SwitcherConfig.MAX_SLIDE_CARD_SCALE)
+        } else {
+            SwitcherConfig.DEFAULT_SLIDE_CARD_SCALE
+        }
         val safeRawX = if (rawX.isFinite()) rawX else (screenBounds.left + screenBounds.width * 0.5f)
-        val cardW = CARD_WIDTH_DP * safeDensity
-        val cardH = CARD_HEIGHT_DP * safeDensity
         val horizMargin = CARD_HORIZONTAL_MARGIN_DP * safeDensity
         val vertMargin = CARD_VERTICAL_SAFE_MARGIN_DP * safeDensity
+        val maxCardW = (screenBounds.width.toFloat() - 2f * horizMargin).coerceAtLeast(1f)
+        val maxCardH = (screenBounds.height.toFloat() - 2f * vertMargin).coerceAtLeast(1f)
+        val rawCardW = CARD_WIDTH_DP * safeScale * safeDensity
+        val rawCardH = CARD_HEIGHT_DP * safeScale * safeDensity
+        val fitRatio = minOf(1f, maxCardW / rawCardW, maxCardH / rawCardH)
+        val cardW = rawCardW * fitRatio
+        val cardH = rawCardH * fitRatio
 
         val minLeft = screenBounds.left + horizMargin
         val maxLeft = (screenBounds.right - cardW - horizMargin).coerceAtLeast(minLeft)
@@ -385,6 +415,35 @@ object SlidebarGeometryMath {
         return count
     }
 
+    fun computeNarrowCapsuleWidthPx(
+        density: Float,
+        widthScale: Float = SwitcherConfig.DEFAULT_SLIDEBAR_WIDTH_SCALE,
+    ): Float {
+        val safeDensity = if (density.isFinite() && density > 0f) density else 1f
+        val safeWidthScale = if (widthScale.isFinite()) {
+            widthScale.coerceIn(SwitcherConfig.MIN_SLIDEBAR_WIDTH_SCALE, SwitcherConfig.MAX_SLIDEBAR_WIDTH_SCALE)
+        } else {
+            SwitcherConfig.DEFAULT_SLIDEBAR_WIDTH_SCALE
+        }
+        return CAPSULE_WIDTH_DP * safeWidthScale * safeDensity
+    }
+
+    fun computeExpandedCapsuleWidthPx(
+        screenWidthPx: Int,
+        density: Float,
+        widthScale: Float = SwitcherConfig.DEFAULT_SLIDEBAR_WIDTH_SCALE,
+    ): Float {
+        val safeDensity = if (density.isFinite() && density > 0f) density else 1f
+        val safeWidthScale = if (widthScale.isFinite()) {
+            widthScale.coerceIn(SwitcherConfig.MIN_SLIDEBAR_WIDTH_SCALE, SwitcherConfig.MAX_SLIDEBAR_WIDTH_SCALE)
+        } else {
+            SwitcherConfig.DEFAULT_SLIDEBAR_WIDTH_SCALE
+        }
+        val narrowWidthPx = computeNarrowCapsuleWidthPx(safeDensity, safeWidthScale)
+        val availableWidthPx = (screenWidthPx.toFloat() - 24f * safeDensity).coerceAtLeast(narrowWidthPx)
+        return minOf(LATCHED_CAPSULE_WIDTH_DP * safeWidthScale * safeDensity, availableWidthPx)
+    }
+
     @Suppress("UNUSED_PARAMETER")
     fun computeMetrics(
         edge: EdgeSide,
@@ -397,16 +456,36 @@ object SlidebarGeometryMath {
         isLatched: Boolean = false,
         showHomeFooter: Boolean = true,
         thumbAnchorEnabled: Boolean = true,
+        widthScale: Float = SwitcherConfig.DEFAULT_SLIDEBAR_WIDTH_SCALE,
+        maxHeightFraction: Float = SwitcherConfig.DEFAULT_SLIDEBAR_MAX_HEIGHT_FRACTION,
+        itemScale: Float = SwitcherConfig.DEFAULT_SLIDEBAR_ITEM_SCALE,
     ): SlidebarLayoutMetrics {
         val safeDensity = if (density.isFinite() && density > 0f) density else 1f
-        val itemSlotHeightPx = ITEM_SLOT_HEIGHT_DP * safeDensity
+        val safeWidthScale = if (widthScale.isFinite()) {
+            widthScale.coerceIn(SwitcherConfig.MIN_SLIDEBAR_WIDTH_SCALE, SwitcherConfig.MAX_SLIDEBAR_WIDTH_SCALE)
+        } else {
+            SwitcherConfig.DEFAULT_SLIDEBAR_WIDTH_SCALE
+        }
+        val safeMaxHeightFraction = if (maxHeightFraction.isFinite()) {
+            maxHeightFraction.coerceIn(
+                SwitcherConfig.MIN_SLIDEBAR_MAX_HEIGHT_FRACTION,
+                SwitcherConfig.MAX_SLIDEBAR_MAX_HEIGHT_FRACTION,
+            )
+        } else {
+            SwitcherConfig.DEFAULT_SLIDEBAR_MAX_HEIGHT_FRACTION
+        }
+        val safeItemScale = if (itemScale.isFinite()) {
+            itemScale.coerceIn(SwitcherConfig.MIN_SLIDEBAR_ITEM_SCALE, SwitcherConfig.MAX_SLIDEBAR_ITEM_SCALE)
+        } else {
+            SwitcherConfig.DEFAULT_SLIDEBAR_ITEM_SCALE
+        }
+        val itemSlotHeightPx = ITEM_SLOT_HEIGHT_DP * safeItemScale * safeDensity
         val dividerHeightPx = SECTION_DIVIDER_HEIGHT_DP * safeDensity
         val paddingPx = CAPSULE_PADDING_VERTICAL_DP * safeDensity
-        val homeFooterHeightPx = if (showHomeFooter) HOME_FOOTER_HEIGHT_DP * safeDensity else 0f
-        val narrowWidthPx = CAPSULE_WIDTH_DP * safeDensity
-        val availableWidthPx = (screenBounds.width.toFloat() - 24f * safeDensity).coerceAtLeast(narrowWidthPx)
+        val homeFooterHeightPx = if (showHomeFooter) HOME_FOOTER_HEIGHT_DP * safeItemScale * safeDensity else 0f
+        val narrowWidthPx = computeNarrowCapsuleWidthPx(safeDensity, safeWidthScale)
         val capsuleWidthPx = if (isLatched) {
-            minOf(LATCHED_CAPSULE_WIDTH_DP * safeDensity, availableWidthPx)
+            computeExpandedCapsuleWidthPx(screenBounds.width, safeDensity, safeWidthScale)
         } else {
             narrowWidthPx
         }
@@ -497,21 +576,31 @@ object SlidebarGeometryMath {
         val dividerH = if (hasDivider) dividerHeightPx else 0f
 
         val safeMarginPx = SCREEN_VERTICAL_SAFE_MARGIN_DP * safeDensity
-        val minCapsuleHeightPx = if (showHomeFooter) {
+        val rawAvailableH = (screenBounds.bottom - screenBounds.top - 2f * safeMarginPx)
+            .coerceAtLeast(minOf(48f * safeDensity, screenBounds.height.toFloat().coerceAtLeast(1f)))
+        val rawMinCapsuleH = if (showHomeFooter) {
             homeFooterHeightPx + paddingPx * 2f
         } else {
             minOf(
                 itemSlotHeightPx + paddingPx * 2f,
-                (screenBounds.height * MAX_CAPSULE_SCREEN_HEIGHT_FRACTION).coerceAtLeast(paddingPx * 2f),
+                (screenBounds.height * safeMaxHeightFraction).coerceAtLeast(paddingPx * 2f),
             )
         }
+        val minCapsuleHeightPx = minOf(rawMinCapsuleH, rawAvailableH)
         val safeTop = (screenBounds.top + safeMarginPx).coerceAtMost(screenBounds.bottom.toFloat())
         val safeBottom = (screenBounds.bottom - safeMarginPx).coerceAtLeast(safeTop + minCapsuleHeightPx)
         val availableScreenH = (safeBottom - safeTop).coerceAtLeast(minCapsuleHeightPx)
+        val aboveDefaultSpan = (SwitcherConfig.MAX_SLIDEBAR_MAX_HEIGHT_FRACTION - MAX_CAPSULE_SCREEN_HEIGHT_FRACTION)
+            .coerceAtLeast(0.01f)
+        val aboveDefaultT = ((safeMaxHeightFraction - MAX_CAPSULE_SCREEN_HEIGHT_FRACTION) / aboveDefaultSpan)
+            .coerceIn(0f, 1f)
+        val dpHeightCapPx = MAX_CAPSULE_HEIGHT_DP * safeDensity
+        val effectiveDpHeightCapPx =
+            dpHeightCapPx + (availableScreenH - dpHeightCapPx).coerceAtLeast(0f) * aboveDefaultT
         val maxAllowedCapsuleH = minOf(
-            MAX_CAPSULE_HEIGHT_DP * safeDensity,
+            effectiveDpHeightCapPx,
             availableScreenH,
-            screenBounds.height * MAX_CAPSULE_SCREEN_HEIGHT_FRACTION,
+            screenBounds.height * safeMaxHeightFraction,
         ).coerceAtLeast(minCapsuleHeightPx)
         val maxAppsAreaH = (maxAllowedCapsuleH - paddingPx * 2f - homeFooterHeightPx).coerceAtLeast(0f)
 
@@ -759,6 +848,9 @@ internal class SlidebarScrollEngine(
     private var overscrollPx: Float = 0f
     private var lastEdge: EdgeSide = EdgeSide.LEFT
     private var lastScreenBounds: ScreenRect = ScreenRect.EMPTY
+    private var lastWidthScale: Float = SwitcherConfig.DEFAULT_SLIDEBAR_WIDTH_SCALE
+    private var lastMaxHeightFraction: Float = SwitcherConfig.DEFAULT_SLIDEBAR_MAX_HEIGHT_FRACTION
+    private var lastItemScale: Float = SwitcherConfig.DEFAULT_SLIDEBAR_ITEM_SCALE
     private var latchedDownX: Float = 0f
     private var latchedDownY: Float = 0f
     private var latchedLastMoveY: Float = 0f
@@ -779,6 +871,9 @@ internal class SlidebarScrollEngine(
         metrics = SlidebarLayoutMetrics()
         lastEdge = EdgeSide.LEFT
         lastScreenBounds = ScreenRect.EMPTY
+        lastWidthScale = SwitcherConfig.DEFAULT_SLIDEBAR_WIDTH_SCALE
+        lastMaxHeightFraction = SwitcherConfig.DEFAULT_SLIDEBAR_MAX_HEIGHT_FRACTION
+        lastItemScale = SwitcherConfig.DEFAULT_SLIDEBAR_ITEM_SCALE
         scrollOffsetPx = 0f
         overscrollPx = 0f
         topOverscrollPull = 0f
@@ -804,9 +899,15 @@ internal class SlidebarScrollEngine(
         isLatched: Boolean = isLatchedInteractive,
         showHomeFooter: Boolean = true,
         thumbAnchorEnabled: Boolean = true,
+        widthScale: Float = lastWidthScale,
+        maxHeightFraction: Float = lastMaxHeightFraction,
+        itemScale: Float = lastItemScale,
     ) {
         lastEdge = edge
         lastScreenBounds = screenBounds
+        lastWidthScale = widthScale
+        lastMaxHeightFraction = maxHeightFraction
+        lastItemScale = itemScale
         val next = SlidebarGeometryMath.computeMetrics(
             edge = edge,
             items = items,
@@ -818,6 +919,9 @@ internal class SlidebarScrollEngine(
             isLatched = isLatched,
             showHomeFooter = showHomeFooter,
             thumbAnchorEnabled = thumbAnchorEnabled,
+            widthScale = widthScale,
+            maxHeightFraction = maxHeightFraction,
+            itemScale = itemScale,
         )
         metrics = next
         if (resetScroll) {
@@ -856,7 +960,7 @@ internal class SlidebarScrollEngine(
         val m = metrics
         if ((prevLatched != latched || m.isLatched != latched) && m.capsuleRightPx > m.capsuleLeftPx) {
             val d = m.density
-            val narrowWidthPx = SlidebarGeometryMath.CAPSULE_WIDTH_DP * d
+            val narrowWidthPx = SlidebarGeometryMath.computeNarrowCapsuleWidthPx(d, lastWidthScale)
             val edgeMarginPx = SlidebarGeometryMath.CAPSULE_EDGE_MARGIN_DP * d
             val boundsLeft = lastScreenBounds.left.toFloat()
             val boundsRight = if (lastScreenBounds.width > 0) {
@@ -870,8 +974,11 @@ internal class SlidebarScrollEngine(
                 (boundsRight - boundsLeft).coerceAtLeast(narrowWidthPx + 24f * d)
             }
             val targetWidthPx = if (latched) {
-                val availableWidthPx = (boundsW - 24f * d).coerceAtLeast(narrowWidthPx)
-                minOf(SlidebarGeometryMath.LATCHED_CAPSULE_WIDTH_DP * d, availableWidthPx)
+                SlidebarGeometryMath.computeExpandedCapsuleWidthPx(
+                    screenWidthPx = boundsW.roundToInt(),
+                    density = d,
+                    widthScale = lastWidthScale,
+                )
             } else {
                 narrowWidthPx
             }
@@ -1409,6 +1516,8 @@ class SwitcherStateMachine(
     private val frameClockDriver: FrameClockDriver,
     private val hapticPerformer: HapticCuePerformer,
     private val scrollerPort: ScrollerPhysicsPort,
+    private val ownPackageName: String = "com.switchr.app",
+    private val liveForegroundPackageProvider: () -> String? = { null },
     private val isForceCloseSupported: () -> Boolean = { false },
     private val onRenderStateChanged: (SwitcherRenderState, SlidebarViewportSnapshot) -> Unit = { _, _ -> },
     private val onQuickFlipFeedback: (EdgeSide, SwitcherItemModel) -> Unit = { _, _ -> },
@@ -1525,16 +1634,34 @@ class SwitcherStateMachine(
         activeRole = role
         this.screenBounds = screenBounds
         this.density = if (density.isFinite() && density > 0f) density else 1f
-        horizontalZones = SlideCardGeometryMath.computeHorizontalZones(screenBounds, this.density)
+        horizontalZones = SlideCardGeometryMath.computeHorizontalZones(
+            screenBounds = screenBounds,
+            density = this.density,
+            cardScale = config.slideCardScale,
+        )
 
-        val snapshotItems = mruSnapshot.itemsForEdge(edge)
-        gestureItems = snapshotItems
-        originForegroundPackage = mruSnapshot.currentExternalForegroundPackage
-        originIsHome = originForegroundPackage != null && originForegroundPackage in homePackages
+        val rawLiveFg = liveForegroundPackageProvider()?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanLiveFg = rawLiveFg?.takeUnless { it == ownPackageName }
+        val snapshotFg = mruSnapshot.currentExternalForegroundPackage
+        val effectiveFg = cleanLiveFg ?: snapshotFg
+        val reconciledItems = MruListCombiner.reconcileItemsForLiveForeground(
+            snapshotItems = mruSnapshot.itemsForEdge(edge),
+            snapshotForegroundPackage = snapshotFg,
+            mostRecentChronologicalPackage = mruSnapshot.mruHistory.firstOrNull()?.packageName,
+            effectiveForegroundPackage = effectiveFg,
+            ownPackageName = ownPackageName,
+            homePackages = homePackages,
+        )
+        gestureItems = reconciledItems
+        originForegroundPackage = effectiveFg
+        originIsHome = effectiveFg != null && effectiveFg in homePackages
+        val quickSwitchIsStale = cleanLiveFg != null && cleanLiveFg != snapshotFg
+        val effectiveQuickSwitchTarget = if (quickSwitchIsStale) null else mruSnapshot.quickSwitchTarget
         selectedIndex = resolveInitialSelectedIndex(
-            items = snapshotItems,
+            items = reconciledItems,
             originForegroundPackage = originForegroundPackage,
-            quickSwitchTarget = mruSnapshot.quickSwitchTarget,
+            quickSwitchTarget = effectiveQuickSwitchTarget,
+            originIsHome = originIsHome,
         )
 
         downRawX = rawX
@@ -2137,6 +2264,9 @@ class SwitcherStateMachine(
             isLatched = slidebarScrollEngine.isLatchedInteractive,
             showHomeFooter = activeConfig.slidebarHomeButtonEnabled,
             thumbAnchorEnabled = activeConfig.thumbAnchorEnabled,
+            widthScale = activeConfig.slidebarWidthScale,
+            maxHeightFraction = activeConfig.slidebarMaxHeightFraction,
+            itemScale = activeConfig.slidebarItemScale,
         )
         publishRenderAndTelemetry(counter = null)
     }
@@ -2145,7 +2275,21 @@ class SwitcherStateMachine(
         val wasLiveEnabled = activeConfig.liveSwitchingEnabled
         val prevBottomUp = activeConfig.bottomUpOrder
         val prevThumbAnchor = activeConfig.thumbAnchorEnabled
+        val prevCardScale = activeConfig.slideCardScale
+        val prevWidthScale = activeConfig.slidebarWidthScale
+        val prevMaxHeightFraction = activeConfig.slidebarMaxHeightFraction
+        val prevItemScale = activeConfig.slidebarItemScale
+        val prevTextScale = activeConfig.slidebarTextScale
+        val prevSlideTextScale = activeConfig.slideTextScale
+        val prevSlideIconScale = activeConfig.slideIconScale
         activeConfig = config
+        if (config.slideCardScale != prevCardScale && screenBounds.width >= 2 && screenBounds.height >= 2) {
+            horizontalZones = SlideCardGeometryMath.computeHorizontalZones(
+                screenBounds = screenBounds,
+                density = density,
+                cardScale = config.slideCardScale,
+            )
+        }
         if (wasLiveEnabled && !config.liveSwitchingEnabled) {
             timerScheduler.cancel(TimerToken.LIVE_SWITCH_DEBOUNCE)
         } else if (!wasLiveEnabled &&
@@ -2163,6 +2307,10 @@ class SwitcherStateMachine(
         if (phase == SwitcherGesturePhase.SLIDEBAR_OPEN) {
             val layoutOrderChanged = prevBottomUp != config.bottomUpOrder ||
                 prevThumbAnchor != config.thumbAnchorEnabled
+            val scaleChanged = prevWidthScale != config.slidebarWidthScale ||
+                prevMaxHeightFraction != config.slidebarMaxHeightFraction ||
+                prevItemScale != config.slidebarItemScale ||
+                prevTextScale != config.slidebarTextScale
             slidebarScrollEngine.recomputeLayout(
                 edge = activeEdge,
                 items = gestureItems,
@@ -2175,7 +2323,18 @@ class SwitcherStateMachine(
                 isLatched = slidebarScrollEngine.isLatchedInteractive,
                 showHomeFooter = config.slidebarHomeButtonEnabled,
                 thumbAnchorEnabled = config.thumbAnchorEnabled,
+                widthScale = config.slidebarWidthScale,
+                maxHeightFraction = config.slidebarMaxHeightFraction,
+                itemScale = config.slidebarItemScale,
             )
+            if (layoutOrderChanged || scaleChanged || true) {
+                publishRenderAndTelemetry(counter = null)
+            }
+        } else if (phase != SwitcherGesturePhase.IDLE &&
+            (config.slideCardScale != prevCardScale ||
+                config.slideIconScale != prevSlideIconScale ||
+                config.slideTextScale != prevSlideTextScale)
+        ) {
             publishRenderAndTelemetry(counter = null)
         }
     }
@@ -2288,6 +2447,9 @@ class SwitcherStateMachine(
             isLatched = latched,
             showHomeFooter = activeConfig.slidebarHomeButtonEnabled,
             thumbAnchorEnabled = activeConfig.thumbAnchorEnabled,
+            widthScale = activeConfig.slidebarWidthScale,
+            maxHeightFraction = activeConfig.slidebarMaxHeightFraction,
+            itemScale = activeConfig.slidebarItemScale,
         )
         slidebarScrollEngine.setLatchedInteractive(latched)
         stopFrameClock()
@@ -2398,7 +2560,13 @@ class SwitcherStateMachine(
             morphProgress = safeMorph,
             closeGestureProgress = safeClose,
         )
-        val cardBounds = SlideCardGeometryMath.computeBounds(lastRawX, downRawY, screenBounds, density)
+        val cardBounds = SlideCardGeometryMath.computeBounds(
+            rawX = lastRawX,
+            anchorY = downRawY,
+            screenBounds = screenBounds,
+            density = density,
+            cardScale = activeConfig.slideCardScale,
+        )
         val viewport = slidebarScrollEngine.snapshot(
             activeVerticalActionPreview = armedVerticalAction,
             isForceCloseSupported = isForceCloseSupported(),
@@ -2535,16 +2703,27 @@ class SwitcherStateMachine(
             items: List<SwitcherItemModel>,
             originForegroundPackage: String?,
             quickSwitchTarget: SwitcherItemModel?,
+            originIsHome: Boolean = false,
         ): Int {
             if (items.isEmpty()) return -1
             if (items.size == 1) return 0
+            val activeFg = if (!originIsHome) {
+                originForegroundPackage?.trim()?.takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
             if (quickSwitchTarget != null) {
                 val exactIdx = items.indexOfFirst {
-                    !it.isAppPair && it.packageName == quickSwitchTarget.packageName
+                    !it.isAppPair &&
+                        it.packageName == quickSwitchTarget.packageName &&
+                        (activeFg == null || it.packageName != activeFg)
                 }
                 if (exactIdx >= 0) return exactIdx
             }
-            if (!originForegroundPackage.isNullOrEmpty()) {
+            if (activeFg != null) {
+                val firstEligible = items.indexOfFirst { it.isAppPair || it.packageName != activeFg }
+                if (firstEligible >= 0) return firstEligible
+            } else if (!originForegroundPackage.isNullOrEmpty()) {
                 val firstOther = items.indexOfFirst { it.packageName != originForegroundPackage }
                 if (firstOther >= 0) return firstOther
             }
@@ -2562,6 +2741,8 @@ open class SwitcherRuntimeHub {
     val telemetryFlow: MutableStateFlow<SwitcherTelemetryState> = MutableStateFlow(SwitcherTelemetryState())
     val privilegedCapabilityFlow: MutableStateFlow<PrivilegedCapabilityState> =
         MutableStateFlow(PrivilegedCapabilityState.StandardOnly)
+    val shizukuDiagnosticsFlow: MutableStateFlow<ShizukuDiagnosticsSnapshot> =
+        MutableStateFlow(ShizukuDiagnosticsSnapshot())
 
     fun publishConfig(config: SwitcherConfig) {
         configFlow.value = config
@@ -2569,6 +2750,10 @@ open class SwitcherRuntimeHub {
 
     fun publishPrivilegedCapability(state: PrivilegedCapabilityState) {
         privilegedCapabilityFlow.value = state
+    }
+
+    fun publishShizukuDiagnostics(snapshot: ShizukuDiagnosticsSnapshot) {
+        shizukuDiagnosticsFlow.value = snapshot
     }
 
     fun publishPersistenceHealth(isHydrated: Boolean, isPersistenceDegraded: Boolean) {
@@ -2691,6 +2876,21 @@ class SwitcherConfigRepository(
 }
 
 /**
+ * Seam for dispatching outgoing launch/close/global-action work off the 120 Hz UI thread while
+ * preserving strict FIFO execution order (LiveSwitch -> CancelRollback / GlobalAction / Commit).
+ */
+fun interface SwitcherActionExecutor {
+    fun enqueue(task: () -> Unit): Boolean
+
+    companion object {
+        val INLINE: SwitcherActionExecutor = SwitcherActionExecutor { task ->
+            task()
+            true
+        }
+    }
+}
+
+/**
  * Pure JVM session-scoped coordinator uniting SwitcherStateMachine, DelegatedBackGestureTracker,
  * SwitcherRenderer, AppSwitcherActionCoordinator, and telemetry hubs.
  */
@@ -2710,7 +2910,16 @@ internal class SwitcherSessionCoordinator(
     private val mruSnapshotProvider: () -> MruRuntimeSnapshot,
     private val homePackagesProvider: () -> Set<String>,
     private val onErrorLogger: (String, Exception) -> Unit = { _, _ -> },
+    private val actionExecutor: SwitcherActionExecutor = SwitcherActionExecutor.INLINE,
+    private val uiThreadPoster: (() -> Unit) -> Unit = { it() },
+    private val ownPackageName: String = "com.switchr.app",
+    private val liveForegroundPackageProvider: () -> String? = { null },
+    private val onGestureStarted: () -> Unit = {},
+    private val onItemClosed: (SwitcherItemModel) -> Unit = {},
 ) {
+    private val gestureGeneration = AtomicLong(0L)
+    @Volatile
+    private var confirmedLiveSwitchedGenPkg: Pair<Long, String>? = null
     private val backTracker = DelegatedBackGestureTracker()
     private val backArrowSpring = SpringValue1D(
         initialValue = 0f,
@@ -2760,6 +2969,8 @@ internal class SwitcherSessionCoordinator(
         frameClockDriver = frameClockDriver,
         hapticPerformer = hapticPerformer,
         scrollerPort = scrollerPort,
+        ownPackageName = ownPackageName,
+        liveForegroundPackageProvider = liveForegroundPackageProvider,
         isForceCloseSupported = { actionCoordinator.isForceCloseSupported },
         onRenderStateChanged = { renderState, viewport ->
             renderer.renderFrame(renderState, viewport)
@@ -2872,6 +3083,8 @@ internal class SwitcherSessionCoordinator(
             activeSwitcherDownTimeMs = eventTimeMs
             activeSwitcherBounds = switchrBounds
             activeSwitcherScreenHeight = screenBounds.height
+            gestureGeneration.incrementAndGet()
+            onGestureStarted()
             stateMachine.onEdgeTouchDown(
                 edge = edge,
                 role = role,
@@ -3078,25 +3291,46 @@ internal class SwitcherSessionCoordinator(
 
     private fun executeLiveSwitch(item: SwitcherItemModel): Boolean {
         if (isTornDown || !isSessionStillValid()) return false
-        return try {
-            val res = actionCoordinator.switchToItem(item)
-            res is LaunchAppResult.Launched
-        } catch (e: Exception) {
-            onErrorLogger("Live switch failed for ${item.packageName}", e)
-            false
+        val gen = gestureGeneration.get()
+        if (actionExecutor === SwitcherActionExecutor.INLINE) {
+            return try {
+                val res = actionCoordinator.switchToItem(item)
+                val launched = res is LaunchAppResult.Launched
+                if (launched && !item.isAppPair) {
+                    confirmedLiveSwitchedGenPkg = gen to item.packageName
+                }
+                launched
+            } catch (e: Exception) {
+                onErrorLogger("Live switch failed for ${item.packageName}", e)
+                false
+            }
+        }
+        return actionExecutor.enqueue {
+            if (isTornDown || !isSessionStillValid()) return@enqueue
+            try {
+                val res = actionCoordinator.switchToItem(item)
+                if (res is LaunchAppResult.Launched && !item.isAppPair) {
+                    confirmedLiveSwitchedGenPkg = gen to item.packageName
+                }
+            } catch (e: Exception) {
+                onErrorLogger("Live switch failed for ${item.packageName}", e)
+            }
         }
     }
 
     private fun executeCancelRollback(originForegroundPackage: String?, originIsHome: Boolean) {
         if (isTornDown || !isSessionStillValid()) return
-        try {
-            if (originIsHome) {
-                actionCoordinator.performSystemAction(SystemGlobalAction.HOME)
-            } else if (!originForegroundPackage.isNullOrBlank()) {
-                actionCoordinator.switchToApp(originForegroundPackage)
+        actionExecutor.enqueue {
+            if (isTornDown || !isSessionStillValid()) return@enqueue
+            try {
+                if (originIsHome) {
+                    actionCoordinator.performSystemAction(SystemGlobalAction.HOME)
+                } else if (!originForegroundPackage.isNullOrBlank()) {
+                    actionCoordinator.switchToApp(originForegroundPackage)
+                }
+            } catch (e: Exception) {
+                onErrorLogger("Live switch cancel rollback failed", e)
             }
-        } catch (e: Exception) {
-            onErrorLogger("Live switch cancel rollback failed", e)
         }
     }
 
@@ -3106,47 +3340,79 @@ internal class SwitcherSessionCoordinator(
         if (action != SwitcherCommitAction.None) {
             recordSwitcherCommitSwipe()
         }
+        val gen = gestureGeneration.get()
         when (action) {
             SwitcherCommitAction.None -> Unit
 
             is SwitcherCommitAction.QuickFlip -> {
-                try {
-                    actionCoordinator.switchToItem(action.targetItem)
-                } catch (e: Exception) {
-                    onErrorLogger("QuickFlip launch failed for ${action.targetItem.packageName}", e)
+                actionExecutor.enqueue {
+                    if (isTornDown || !isSessionStillValid()) return@enqueue
+                    try {
+                        actionCoordinator.switchToItem(action.targetItem)
+                    } catch (e: Exception) {
+                        onErrorLogger("QuickFlip launch failed for ${action.targetItem.packageName}", e)
+                    }
+                    recordSummary("QUICK_FLIP -> ${action.targetItem.packageName}")
                 }
-                recordSummary("QUICK_FLIP -> ${action.targetItem.packageName}")
             }
 
             is SwitcherCommitAction.LaunchItem -> {
-                if (!action.alreadyLiveSwitched) {
-                    try {
-                        actionCoordinator.switchToItem(action.item)
-                    } catch (e: Exception) {
-                        onErrorLogger("LaunchItem failed for ${action.item.packageName}", e)
+                actionExecutor.enqueue {
+                    if (isTornDown || !isSessionStillValid()) return@enqueue
+                    val alreadyConfirmed = action.alreadyLiveSwitched &&
+                        !action.item.isAppPair &&
+                        confirmedLiveSwitchedGenPkg == (gen to action.item.packageName)
+                    if (!alreadyConfirmed) {
+                        try {
+                            actionCoordinator.switchToItem(action.item)
+                        } catch (e: Exception) {
+                            onErrorLogger("LaunchItem failed for ${action.item.packageName}", e)
+                        }
                     }
+                    recordSummary(
+                        if (alreadyConfirmed) {
+                            "COMMIT_LIVE -> ${action.item.packageName}"
+                        } else {
+                            "COMMIT -> ${action.item.packageName}"
+                        },
+                    )
                 }
-                recordSummary(
-                    if (action.alreadyLiveSwitched) {
-                        "COMMIT_LIVE -> ${action.item.packageName}"
-                    } else {
-                        "COMMIT -> ${action.item.packageName}"
-                    },
-                )
             }
 
             is SwitcherCommitAction.CloseItem -> {
-                val closeResult = actionCoordinator.closeItem(action.targetItem)
-                if (closeResult is CloseAppResult.UnsupportedInStandardMode) {
-                    renderer.triggerCloseUnsupportedFeedback(action.edge, action.targetItem)
+                actionExecutor.enqueue {
+                    if (isTornDown || !isSessionStillValid()) return@enqueue
+                    val closeResult = try {
+                        actionCoordinator.closeItem(action.targetItem)
+                    } catch (e: Exception) {
+                        onErrorLogger("CloseItem failed for ${action.targetItem.packageName}", e)
+                        CloseAppResult.FailedSafe(action.targetItem.packageName, e.javaClass.simpleName)
+                    }
+                    if (closeResult is CloseAppResult.UnsupportedInStandardMode) {
+                        uiThreadPoster {
+                            if (!isTornDown && isSessionStillValid()) {
+                                renderer.triggerCloseUnsupportedFeedback(action.edge, action.targetItem)
+                            }
+                        }
+                    } else if (closeResult is CloseAppResult.Closed) {
+                        onItemClosed(action.targetItem)
+                    }
+                    recordSummary("CLOSE_APP(${action.targetItem.packageName}) -> ${closeResult.javaClass.simpleName}")
                 }
-                recordSummary("CLOSE_APP(${action.targetItem.packageName}) -> ${closeResult.javaClass.simpleName}")
             }
 
             is SwitcherCommitAction.GlobalAction -> {
-                val res = actionCoordinator.performSystemAction(action.action)
-                val suffix = if (res is SystemActionResult.Performed) "OK" else res.javaClass.simpleName
-                recordSummary("GLOBAL(${action.action.name}) -> $suffix")
+                actionExecutor.enqueue {
+                    if (isTornDown || !isSessionStillValid()) return@enqueue
+                    val res = try {
+                        actionCoordinator.performSystemAction(action.action)
+                    } catch (e: Exception) {
+                        onErrorLogger("GlobalAction ${action.action.name} failed", e)
+                        SystemActionResult.UnsupportedOrRejected(action.action)
+                    }
+                    val suffix = if (res is SystemActionResult.Performed) "OK" else res.javaClass.simpleName
+                    recordSummary("GLOBAL(${action.action.name}) -> $suffix")
+                }
             }
         }
     }

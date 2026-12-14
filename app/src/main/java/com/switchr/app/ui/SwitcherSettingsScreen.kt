@@ -52,6 +52,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.switchr.app.R
 import com.switchr.app.mru.MruRuntimeSnapshot
 import com.switchr.app.privileged.PrivilegedCapabilityState
@@ -289,6 +290,70 @@ fun SwitcherSettingsScreen(
                             commitDiscrete { it.copy(liveSwitchingEnabled = enabled) }
                         },
                     )
+
+                    HorizontalDivider()
+
+                    Text(
+                        text = stringResource(R.string.switcher_slide_scale_section),
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+
+                    val slideCardPct = (effectiveConfig.slideCardScale * 100f).roundToInt()
+                    Text(
+                        text = stringResource(R.string.switcher_slider_slide_card_scale, slideCardPct),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Slider(
+                        value = effectiveConfig.slideCardScale,
+                        onValueChange = { scale ->
+                            if (!scale.isFinite()) return@Slider
+                            val clamped = scale.coerceIn(
+                                SwitcherConfig.MIN_SLIDE_CARD_SCALE,
+                                SwitcherConfig.MAX_SLIDE_CARD_SCALE,
+                            )
+                            updateDraft { live -> live.copy(slideCardScale = clamped) }
+                        },
+                        onValueChangeFinished = { commitActiveDraft() },
+                        valueRange = SwitcherConfig.MIN_SLIDE_CARD_SCALE..SwitcherConfig.MAX_SLIDE_CARD_SCALE,
+                    )
+
+                    val slideIconPct = (effectiveConfig.slideIconScale * 100f).roundToInt()
+                    Text(
+                        text = stringResource(R.string.switcher_slider_slide_icon_scale, slideIconPct),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Slider(
+                        value = effectiveConfig.slideIconScale,
+                        onValueChange = { scale ->
+                            if (!scale.isFinite()) return@Slider
+                            val clamped = scale.coerceIn(
+                                SwitcherConfig.MIN_SLIDE_ICON_SCALE,
+                                SwitcherConfig.MAX_SLIDE_ICON_SCALE,
+                            )
+                            updateDraft { live -> live.copy(slideIconScale = clamped) }
+                        },
+                        onValueChangeFinished = { commitActiveDraft() },
+                        valueRange = SwitcherConfig.MIN_SLIDE_ICON_SCALE..SwitcherConfig.MAX_SLIDE_ICON_SCALE,
+                    )
+
+                    val slideTextPct = (effectiveConfig.slideTextScale * 100f).roundToInt()
+                    Text(
+                        text = stringResource(R.string.switcher_slider_slide_text_scale, slideTextPct),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Slider(
+                        value = effectiveConfig.slideTextScale,
+                        onValueChange = { scale ->
+                            if (!scale.isFinite()) return@Slider
+                            val clamped = scale.coerceIn(
+                                SwitcherConfig.MIN_SLIDE_TEXT_SCALE,
+                                SwitcherConfig.MAX_SLIDE_TEXT_SCALE,
+                            )
+                            updateDraft { live -> live.copy(slideTextScale = clamped) }
+                        },
+                        onValueChangeFinished = { commitActiveDraft() },
+                        valueRange = SwitcherConfig.MIN_SLIDE_TEXT_SCALE..SwitcherConfig.MAX_SLIDE_TEXT_SCALE,
+                    )
                 }
             }
         }
@@ -434,6 +499,85 @@ fun SwitcherSettingsScreen(
                             commitDiscrete { it.copy(dynamicAppAccentEnabled = enabled) }
                         },
                     )
+
+                    HorizontalDivider()
+
+                    val barWidthPct = (effectiveConfig.slidebarWidthScale * 100f).roundToInt()
+                    Text(
+                        text = stringResource(R.string.switcher_slider_slidebar_width_scale, barWidthPct),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Slider(
+                        value = effectiveConfig.slidebarWidthScale,
+                        onValueChange = { scale ->
+                            if (!scale.isFinite()) return@Slider
+                            val clamped = scale.coerceIn(
+                                SwitcherConfig.MIN_SLIDEBAR_WIDTH_SCALE,
+                                SwitcherConfig.MAX_SLIDEBAR_WIDTH_SCALE,
+                            )
+                            updateDraft { live -> live.copy(slidebarWidthScale = clamped) }
+                        },
+                        onValueChangeFinished = { commitActiveDraft() },
+                        valueRange = SwitcherConfig.MIN_SLIDEBAR_WIDTH_SCALE..SwitcherConfig.MAX_SLIDEBAR_WIDTH_SCALE,
+                    )
+
+                    val barMaxHeightPct = (effectiveConfig.slidebarMaxHeightFraction * 100f).roundToInt()
+                    Text(
+                        text = stringResource(R.string.switcher_slider_slidebar_max_height_pct, barMaxHeightPct),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Slider(
+                        value = effectiveConfig.slidebarMaxHeightFraction,
+                        onValueChange = { frac ->
+                            if (!frac.isFinite()) return@Slider
+                            val clamped = frac.coerceIn(
+                                SwitcherConfig.MIN_SLIDEBAR_MAX_HEIGHT_FRACTION,
+                                SwitcherConfig.MAX_SLIDEBAR_MAX_HEIGHT_FRACTION,
+                            )
+                            updateDraft { live -> live.copy(slidebarMaxHeightFraction = clamped) }
+                        },
+                        onValueChangeFinished = { commitActiveDraft() },
+                        valueRange = SwitcherConfig.MIN_SLIDEBAR_MAX_HEIGHT_FRACTION..
+                            SwitcherConfig.MAX_SLIDEBAR_MAX_HEIGHT_FRACTION,
+                    )
+
+                    val barItemPct = (effectiveConfig.slidebarItemScale * 100f).roundToInt()
+                    Text(
+                        text = stringResource(R.string.switcher_slider_slidebar_item_scale, barItemPct),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Slider(
+                        value = effectiveConfig.slidebarItemScale,
+                        onValueChange = { scale ->
+                            if (!scale.isFinite()) return@Slider
+                            val clamped = scale.coerceIn(
+                                SwitcherConfig.MIN_SLIDEBAR_ITEM_SCALE,
+                                SwitcherConfig.MAX_SLIDEBAR_ITEM_SCALE,
+                            )
+                            updateDraft { live -> live.copy(slidebarItemScale = clamped) }
+                        },
+                        onValueChangeFinished = { commitActiveDraft() },
+                        valueRange = SwitcherConfig.MIN_SLIDEBAR_ITEM_SCALE..SwitcherConfig.MAX_SLIDEBAR_ITEM_SCALE,
+                    )
+
+                    val barTextPct = (effectiveConfig.slidebarTextScale * 100f).roundToInt()
+                    Text(
+                        text = stringResource(R.string.switcher_slider_slidebar_text_scale, barTextPct),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Slider(
+                        value = effectiveConfig.slidebarTextScale,
+                        onValueChange = { scale ->
+                            if (!scale.isFinite()) return@Slider
+                            val clamped = scale.coerceIn(
+                                SwitcherConfig.MIN_SLIDEBAR_TEXT_SCALE,
+                                SwitcherConfig.MAX_SLIDEBAR_TEXT_SCALE,
+                            )
+                            updateDraft { live -> live.copy(slidebarTextScale = clamped) }
+                        },
+                        onValueChangeFinished = { commitActiveDraft() },
+                        valueRange = SwitcherConfig.MIN_SLIDEBAR_TEXT_SCALE..SwitcherConfig.MAX_SLIDEBAR_TEXT_SCALE,
+                    )
                 }
             }
         }
@@ -554,10 +698,16 @@ private fun SlideLivePreviewCanvas(
                     else -> null
                 }
 
+                val cardW = (116f * previewState.slideCardScale).coerceIn(78f, 164f).dp
+                val cardH = (100f * previewState.slideCardScale).coerceIn(72f, 134f).dp
+                val circleSize = (38f * previewState.slideCardScale * previewState.slideIconScale)
+                    .coerceIn(22f, 54f).dp
+                val titleFontSp = (12f * previewState.slideCardScale * previewState.slideTextScale)
+                    .coerceIn(9f, 18f).sp
                 Surface(
                     modifier = Modifier
-                        .width(116.dp)
-                        .height(100.dp)
+                        .width(cardW)
+                        .height(cardH)
                         .alpha(previewState.overlayOpacity),
                     shape = RoundedCornerShape(20.dp),
                     color = cardBg,
@@ -572,7 +722,7 @@ private fun SlideLivePreviewCanvas(
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(38.dp)
+                                .size(circleSize)
                                 .clip(CircleShape)
                                 .background(
                                     if (isClosing) {
@@ -588,13 +738,14 @@ private fun SlideLivePreviewCanvas(
                                     imageVector = SwitchrIcons.Close,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.onError,
-                                    modifier = Modifier.size(20.dp),
+                                    modifier = Modifier.size((20f * previewState.slideIconScale).coerceIn(14f, 28f).dp),
                                 )
                             } else {
                                 Text(
                                     text = (previewItem?.label?.take(1) ?: "S").uppercase(),
                                     color = Color.White,
                                     fontWeight = FontWeight.Bold,
+                                    fontSize = titleFontSp,
                                 )
                             }
                         }
@@ -606,6 +757,7 @@ private fun SlideLivePreviewCanvas(
                                 previewItem?.label ?: "Switchr"
                             },
                             style = MaterialTheme.typography.labelMedium,
+                            fontSize = titleFontSp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             color = if (isClosing) {
@@ -655,9 +807,14 @@ private fun SlidebarLivePreviewBox(
         modifier = Modifier.fillMaxWidth(),
         contentAlignment = Alignment.Center,
     ) {
+        val barW = if (expanded) {
+            (216f * previewState.slidebarWidthScale).coerceIn(140f, 302f).dp
+        } else {
+            (76f * previewState.slidebarWidthScale).coerceIn(56f, 108f).dp
+        }
         Surface(
             modifier = Modifier
-                .width(if (expanded) 216.dp else 76.dp)
+                .width(barW)
                 .animateContentSize()
                 .alpha(previewState.overlayOpacity),
             shape = RoundedCornerShape(24.dp),
@@ -678,6 +835,8 @@ private fun SlidebarLivePreviewBox(
                             useDynamicAccent = previewState.useDynamicAccent,
                             highlighted = false,
                             expanded = expanded,
+                            itemScale = previewState.slidebarItemScale,
+                            textScale = previewState.slidebarTextScale,
                         )
                     }
                     HorizontalDivider()
@@ -691,6 +850,8 @@ private fun SlidebarLivePreviewBox(
                         useDynamicAccent = previewState.useDynamicAccent,
                         highlighted = idx == highlightedIdx,
                         expanded = expanded,
+                        itemScale = previewState.slidebarItemScale,
+                        textScale = previewState.slidebarTextScale,
                     )
                 }
 
@@ -702,14 +863,14 @@ private fun SlidebarLivePreviewBox(
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(14.dp))
                             .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                            .padding(horizontal = 8.dp, vertical = (6f * previewState.slidebarItemScale).dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = if (expanded) Arrangement.Start else Arrangement.Center,
                     ) {
                         Icon(
                             imageVector = SwitchrIcons.Home,
                             contentDescription = null,
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size((18f * previewState.slidebarItemScale).coerceIn(13f, 26f).dp),
                             tint = MaterialTheme.colorScheme.primary,
                         )
                         if (expanded) {
@@ -717,6 +878,7 @@ private fun SlidebarLivePreviewBox(
                             Text(
                                 text = stringResource(R.string.switcher_action_home),
                                 style = MaterialTheme.typography.labelMedium,
+                                fontSize = (12f * previewState.slidebarTextScale).coerceIn(9f, 17f).sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -735,6 +897,8 @@ private fun SlidebarPreviewRow(
     useDynamicAccent: Boolean,
     highlighted: Boolean,
     expanded: Boolean,
+    itemScale: Float,
+    textScale: Float,
 ) {
     val dotColor = if (useDynamicAccent && accentArgb != null) {
         Color(accentArgb)
@@ -752,13 +916,13 @@ private fun SlidebarPreviewRow(
                     Color.Transparent
                 },
             )
-            .padding(horizontal = 6.dp, vertical = 4.dp),
+            .padding(horizontal = 6.dp, vertical = (4f * itemScale).dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = if (expanded) Arrangement.Start else Arrangement.Center,
     ) {
         Box(
             modifier = Modifier
-                .size(if (highlighted) 26.dp else 22.dp)
+                .size(((if (highlighted) 26f else 22f) * itemScale).coerceIn(16f, 36f).dp)
                 .clip(CircleShape)
                 .background(dotColor),
             contentAlignment = Alignment.Center,
@@ -775,6 +939,7 @@ private fun SlidebarPreviewRow(
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
+                fontSize = (12f * textScale).coerceIn(9f, 17f).sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 fontWeight = if (highlighted) FontWeight.SemiBold else FontWeight.Normal,

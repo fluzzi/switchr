@@ -57,7 +57,10 @@ import com.switchr.app.mru.MruEngine
 import com.switchr.app.mru.MruMutationResult
 import com.switchr.app.mru.MruRuntimeCommand
 import com.switchr.app.mru.SwitchrMruStoreProvider
+import com.switchr.app.privileged.PrivilegedConfigRepository
+import com.switchr.app.privileged.ShizukuController
 import com.switchr.app.privileged.StandardController
+import com.switchr.app.privileged.SwitchrPrivilegedStoreProvider
 import com.switchr.app.render.SwitcherConfigMutationResult
 import com.switchr.app.render.SwitcherConfigRepository
 import com.switchr.app.render.SwitchrSwitcherConfigStoreProvider
@@ -66,6 +69,7 @@ import com.switchr.app.trigger.EdgeTriggerConfigRepository
 import com.switchr.app.trigger.EdgeTriggerMutationResult
 import com.switchr.app.trigger.EdgeTriggerPersistedState
 import com.switchr.app.trigger.SwitchrEdgeTriggerStoreProvider
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -80,6 +84,12 @@ class MainActivity : ComponentActivity() {
     }
     private val switcherConfigRepository: SwitcherConfigRepository by lazy {
         SwitchrSwitcherConfigStoreProvider.getOrCreateRepository(applicationContext)
+    }
+    private val privilegedConfigRepository: PrivilegedConfigRepository by lazy {
+        SwitchrPrivilegedStoreProvider.getOrCreateRepository(applicationContext)
+    }
+    private val shizukuController: ShizukuController by lazy {
+        SwitchrPrivilegedStoreProvider.getOrCreateController(applicationContext)
     }
     private val fallbackController: StandardController by lazy {
         StandardController(applicationContext)
@@ -105,6 +115,7 @@ class MainActivity : ComponentActivity() {
                 val persistedSwitcherConfig by switcherConfigRepository.state.collectAsStateWithLifecycle()
                 val switcherTelemetry by SwitchrAccessibilityService.switcherTelemetry.collectAsStateWithLifecycle()
                 val privilegedCapability by SwitchrAccessibilityService.privilegedCapabilityState.collectAsStateWithLifecycle()
+                val shizukuDiagnostics by SwitchrAccessibilityService.shizukuDiagnosticsState.collectAsStateWithLifecycle()
 
                 LaunchedEffect(
                     iconPackState.isHydrated,
@@ -131,6 +142,7 @@ class MainActivity : ComponentActivity() {
                     if (mruState.isPersistenceDegraded) add("MRU")
                     if (iconPackState.isPersistenceDegraded) add("IconPacks")
                     if (switcherTelemetry.isPersistenceDegraded) add("Switcher")
+                    if (shizukuDiagnostics.isPersistenceDegraded) add("Shizuku")
                 }
 
                 SwitchrMainShell(
@@ -264,6 +276,27 @@ class MainActivity : ComponentActivity() {
                             triggerDiagnostics = triggerDiagnostics,
                             switcherTelemetry = switcherTelemetry,
                             serviceConnected = connectionState.isConnected,
+                            shizukuDiagnostics = shizukuDiagnostics,
+                            onSetShizukuEnabled = { enabled ->
+                                lifecycleScope.launch(Dispatchers.IO) {
+                                    privilegedConfigRepository.setShizukuEnabled(enabled)
+                                }
+                            },
+                            onRequestShizukuPermission = {
+                                lifecycleScope.launch(Dispatchers.IO) {
+                                    shizukuController.requestShizukuPermission()
+                                }
+                            },
+                            onResetShizukuCircuitBreaker = {
+                                lifecycleScope.launch(Dispatchers.IO) {
+                                    shizukuController.resetCircuitBreakerAndProbe()
+                                }
+                            },
+                            onRefreshShizukuDiagnostics = {
+                                lifecycleScope.launch(Dispatchers.IO) {
+                                    shizukuController.refreshStatus()
+                                }
+                            },
                             onSelectIconPack = { packPkg ->
                                 lifecycleScope.launch {
                                     iconPackRepository.setActiveIconPack(packPkg)
@@ -363,6 +396,22 @@ class MainActivity : ComponentActivity() {
                         connectionState = connectionState,
                         usageStatsPermission = mruState.usageStatsPermission,
                         privilegedCapability = privilegedCapability,
+                        shizukuDiagnostics = shizukuDiagnostics,
+                        onSetShizukuEnabled = { enabled ->
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                privilegedConfigRepository.setShizukuEnabled(enabled)
+                            }
+                        },
+                        onRequestShizukuPermission = {
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                shizukuController.requestShizukuPermission()
+                            }
+                        },
+                        onResetShizukuCircuitBreaker = {
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                shizukuController.resetCircuitBreakerAndProbe()
+                            }
+                        },
                         onOpenAppDetailsSettings = ::openAppDetailsSettings,
                         onOpenAccessibilitySettings = ::openAccessibilitySettings,
                         onOpenUsageAccessSettings = ::openUsageAccessSettings,
@@ -410,6 +459,9 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             switcherConfigRepository.hydrate()
         }
+        lifecycleScope.launch(Dispatchers.IO) {
+            SwitchrPrivilegedStoreProvider.hydrateAndRefresh(applicationContext)
+        }
     }
 
     private fun hydrateSubsystems() {
@@ -425,6 +477,9 @@ class MainActivity : ComponentActivity() {
         }
         lifecycleScope.launch {
             switcherConfigRepository.hydrate()
+        }
+        lifecycleScope.launch(Dispatchers.IO) {
+            SwitchrPrivilegedStoreProvider.hydrateAndRefresh(applicationContext)
         }
     }
 

@@ -38,6 +38,8 @@ object SwitchrMruStoreProvider {
     @Volatile
     private var sharedEngine: MruEngine? = null
 
+    fun peekEngineOrNull(): MruEngine? = sharedEngine
+
     fun getOrCreateEngine(context: Context): MruEngine {
         sharedEngine?.let { return it }
         return synchronized(this) {

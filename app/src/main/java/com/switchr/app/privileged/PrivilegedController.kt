@@ -6,6 +6,128 @@ sealed interface PrivilegedCapabilityState {
     data class Degraded(val reason: String) : PrivilegedCapabilityState
 }
 
+enum class ShizukuBackendKind {
+    NONE,
+    BINDER,
+    SHELL_FALLBACK,
+}
+
+enum class ShizukuPermissionStatus {
+    NOT_INSTALLED,
+    BINDER_NOT_RUNNING,
+    PERMISSION_REQUIRED,
+    GRANTED,
+}
+
+class RunningTasksSnapshot private constructor(
+    val runningPackages: Set<String>,
+    val taskIdsByPackage: Map<String, Int>,
+    val topTaskPackage: String?,
+    val capturedAtUptimeMs: Long,
+) {
+    init {
+        require(capturedAtUptimeMs >= 0L) {
+            "capturedAtUptimeMs ($capturedAtUptimeMs) must be >= 0"
+        }
+        for ((pkg, tid) in taskIdsByPackage) {
+            require(pkg.isNotBlank()) { "taskIdsByPackage key must not be blank" }
+            require(tid >= 0) { "taskId ($tid) for '$pkg' must be >= 0" }
+        }
+    }
+
+    fun copy(
+        runningPackages: Set<String> = this.runningPackages,
+        taskIdsByPackage: Map<String, Int> = this.taskIdsByPackage,
+        topTaskPackage: String? = this.topTaskPackage,
+        capturedAtUptimeMs: Long = this.capturedAtUptimeMs,
+    ): RunningTasksSnapshot = invoke(
+        runningPackages = runningPackages,
+        taskIdsByPackage = taskIdsByPackage,
+        topTaskPackage = topTaskPackage,
+        capturedAtUptimeMs = capturedAtUptimeMs,
+    )
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is RunningTasksSnapshot) return false
+        return runningPackages == other.runningPackages &&
+            taskIdsByPackage == other.taskIdsByPackage &&
+            topTaskPackage == other.topTaskPackage &&
+            capturedAtUptimeMs == other.capturedAtUptimeMs
+    }
+
+    override fun hashCode(): Int {
+        var result = runningPackages.hashCode()
+        result = 31 * result + taskIdsByPackage.hashCode()
+        result = 31 * result + (topTaskPackage?.hashCode() ?: 0)
+        result = 31 * result + capturedAtUptimeMs.hashCode()
+        return result
+    }
+
+    override fun toString(): String =
+        "RunningTasksSnapshot(runningPackages=$runningPackages, taskIdsByPackage=$taskIdsByPackage, " +
+            "topTaskPackage=$topTaskPackage, capturedAtUptimeMs=$capturedAtUptimeMs)"
+
+    companion object {
+        operator fun invoke(
+            runningPackages: Set<String> = emptySet(),
+            taskIdsByPackage: Map<String, Int> = emptyMap(),
+            topTaskPackage: String? = null,
+            capturedAtUptimeMs: Long = 0L,
+        ): RunningTasksSnapshot {
+            val normalizedPkgs = LinkedHashSet<String>(runningPackages.size)
+            for (raw in runningPackages) {
+                val t = raw.trim()
+                if (t.isNotEmpty()) normalizedPkgs.add(t)
+            }
+            val normalizedTasks = LinkedHashMap<String, Int>(taskIdsByPackage.size)
+            for ((rawPkg, tid) in taskIdsByPackage) {
+                val t = rawPkg.trim()
+                require(t.isNotEmpty()) { "taskIdsByPackage key must not be blank" }
+                require(tid >= 0) { "taskId ($tid) must be >= 0" }
+                normalizedTasks[t] = tid
+            }
+            val normalizedTop = topTaskPackage?.trim()?.takeIf { it.isNotEmpty() }
+            return RunningTasksSnapshot(
+                runningPackages = java.util.Set.copyOf(normalizedPkgs),
+                taskIdsByPackage = java.util.Map.copyOf(normalizedTasks),
+                topTaskPackage = normalizedTop,
+                capturedAtUptimeMs = capturedAtUptimeMs,
+            )
+        }
+    }
+}
+
+data class ShizukuDiagnosticsSnapshot(
+    val isHydrated: Boolean = false,
+    val isPersistenceDegraded: Boolean = false,
+    val shizukuEnabled: Boolean = false,
+    val isManagerInstalled: Boolean = false,
+    val isBinderAlive: Boolean = false,
+    val permissionStatus: ShizukuPermissionStatus = ShizukuPermissionStatus.NOT_INSTALLED,
+    val capabilityState: PrivilegedCapabilityState = PrivilegedCapabilityState.StandardOnly,
+    val activeBackend: ShizukuBackendKind = ShizukuBackendKind.NONE,
+    val isCircuitBreakerOpen: Boolean = false,
+    val circuitTripReason: String? = null,
+    val circuitTripCount: Int = 0,
+    val cachedRunningAppCount: Int = 0,
+    val removeTaskSupported: Boolean = true,
+) {
+    init {
+        require(circuitTripCount >= 0) { "circuitTripCount ($circuitTripCount) must be >= 0" }
+        require(cachedRunningAppCount >= 0) { "cachedRunningAppCount ($cachedRunningAppCount) must be >= 0" }
+    }
+}
+
+data class PrivilegedConfig(
+    val shizukuEnabled: Boolean = false,
+)
+
+sealed interface PrivilegedConfigMutationResult {
+    data object Committed : PrivilegedConfigMutationResult
+    data class PersistenceFailed(val reason: String) : PrivilegedConfigMutationResult
+}
+
 sealed interface LaunchAppResult {
     data class Launched(val usedPrivilegedBypass: Boolean) : LaunchAppResult
     data class NotFound(val packageName: String) : LaunchAppResult
@@ -30,6 +152,9 @@ interface PrivilegedController {
     fun launchAppAdjacent(packageName: String): LaunchAppResult
 
     fun queryRunningPackages(): Set<String>
+
+    fun queryRunningTasksSnapshot(): RunningTasksSnapshot =
+        RunningTasksSnapshot(runningPackages = queryRunningPackages())
 
     fun closeApp(packageName: String, taskId: Int? = null): CloseAppResult
 }

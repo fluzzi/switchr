@@ -1,0 +1,1115 @@
+package com.switchr.app.privileged
+
+import java.lang.reflect.InvocationTargetException
+import java.util.IdentityHashMap
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+/**
+ * Pure JVM validator rejecting shell metacharacters, flags, whitespace, and malformed tokens
+ * before any privileged Binder or argv command execution.
+ */
+object PackageTokenValidator {
+    private const val MAX_TOKEN_LENGTH = 255
+    private val PACKAGE_NAME_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+$")
+    private val CLASS_NAME_REGEX = Regex("^[a-zA-Z0-9_.\\$]+$")
+
+    fun isValidPackageName(value: String): Boolean {
+        if (value.isEmpty() || value.length > MAX_TOKEN_LENGTH || value.startsWith("-")) {
+            return false
+        }
+        for (i in value.indices) {
+            val ch = value[i]
+            if (ch.isWhitespace() || ch.isISOControl()) return false
+        }
+        return PACKAGE_NAME_REGEX.matches(value)
+    }
+
+    fun isValidClassName(value: String): Boolean {
+        if (value.isEmpty() || value.length > MAX_TOKEN_LENGTH || value.startsWith("-")) {
+            return false
+        }
+        for (i in value.indices) {
+            val ch = value[i]
+            if (ch.isWhitespace() || ch.isISOControl()) return false
+        }
+        return CLASS_NAME_REGEX.matches(value)
+    }
+}
+
+class ShizukuHiddenApiRestrictedException(
+    message: String,
+    cause: Throwable? = null,
+) : RuntimeException(message, cause)
+
+class ShizukuDeadBinderException(
+    message: String,
+    cause: Throwable? = null,
+) : RuntimeException(message, cause)
+
+class ShizukuRemoteExecutionException(
+    message: String,
+    cause: Throwable? = null,
+) : RuntimeException(message, cause)
+
+fun interface PrivilegedClock {
+    fun nowUptimeMs(): Long
+}
+
+data class ResolvedComponentTarget(
+    val packageName: String,
+    val activityClassName: String,
+) {
+    init {
+        require(packageName.isNotBlank()) { "packageName must not be blank" }
+        require(activityClassName.isNotBlank()) { "activityClassName must not be blank" }
+    }
+}
+
+data class ObservedRunningTask(
+    val taskId: Int,
+    val packageName: String,
+    val isVisible: Boolean = true,
+) {
+    init {
+        require(taskId >= 0) { "taskId ($taskId) must be >= 0" }
+        require(packageName.isNotBlank()) { "packageName must not be blank" }
+    }
+}
+
+data class ShellCommandResult(
+    val exitCode: Int,
+    val stdout: String,
+    val stderr: String = "",
+    val timedOut: Boolean = false,
+)
+
+interface ShizukuRuntimeGateway {
+    fun isShizukuInstalled(): Boolean
+
+    fun pingBinder(): Boolean
+
+    fun isPermissionGranted(): Boolean
+
+    fun requestPermission(requestCode: Int): Boolean
+
+    fun resolveLaunchComponent(packageName: String): ResolvedComponentTarget?
+}
+
+interface ShizukuBinderPort {
+    fun startActivityPrivileged(
+        target: ResolvedComponentTarget,
+        adjacent: Boolean,
+    ): Int
+
+    fun getRunningTasks(maxTasks: Int): List<ObservedRunningTask>
+
+    fun forceStopPackage(packageName: String): Boolean
+
+    fun removeTask(taskId: Int): Boolean
+}
+
+interface ShizukuShellPort {
+    fun executeCommand(
+        argv: List<String>,
+        timeoutMs: Long,
+    ): ShellCommandResult
+}
+
+interface PrivilegedConfigPersistenceStore {
+    suspend fun readConfig(): PrivilegedConfig
+
+    suspend fun writeConfig(config: PrivilegedConfig)
+}
+
+/**
+ * Mutex-serialized repository for opt-in [PrivilegedConfig] enforcing hydrate-before-write
+ * and atomic rollback on persistence errors.
+ */
+class PrivilegedConfigRepository(
+    private val persistence: PrivilegedConfigPersistenceStore,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val onConfigApplied: (PrivilegedConfig) -> Unit = {},
+    private val onPersistenceHealthChanged: (isHydrated: Boolean, isDegraded: Boolean) -> Unit = { _, _ -> },
+    private val onErrorLogger: (String, Exception) -> Unit = { _, _ -> },
+) {
+    private val stateMutex = Mutex()
+    private val mutableState = MutableStateFlow(PrivilegedConfig())
+    val state: StateFlow<PrivilegedConfig> = mutableState.asStateFlow()
+
+    private var isHydrated: Boolean = false
+    private var isPersistenceDegraded: Boolean = false
+    private var committedConfig: PrivilegedConfig = PrivilegedConfig()
+    private var lastPersistenceError: String? = null
+
+    suspend fun hydrate(): PrivilegedConfig = withContext(ioDispatcher) {
+        stateMutex.withLock {
+            ensureHydratedLocked()
+            committedConfig
+        }
+    }
+
+    suspend fun setShizukuEnabled(enabled: Boolean): PrivilegedConfigMutationResult =
+        updateConfig { it.copy(shizukuEnabled = enabled) }
+
+    suspend fun updateConfig(
+        transform: (PrivilegedConfig) -> PrivilegedConfig,
+    ): PrivilegedConfigMutationResult = withContext(ioDispatcher) {
+        stateMutex.withLock {
+            if (!ensureHydratedLocked()) {
+                return@withLock PrivilegedConfigMutationResult.PersistenceFailed(
+                    lastPersistenceError ?: "hydration_read_failed",
+                )
+            }
+            val candidate = transform(committedConfig)
+            if (candidate == committedConfig && !isPersistenceDegraded) {
+                onConfigApplied(committedConfig)
+                return@withLock PrivilegedConfigMutationResult.Committed
+            }
+            return@withLock try {
+                persistence.writeConfig(candidate)
+                committedConfig = candidate
+                mutableState.value = candidate
+                isPersistenceDegraded = false
+                lastPersistenceError = null
+                onConfigApplied(candidate)
+                onPersistenceHealthChanged(true, false)
+                PrivilegedConfigMutationResult.Committed
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val reason = e.message ?: e.javaClass.simpleName
+                onErrorLogger("PrivilegedConfig persistence failed; rolled back in-memory state", e)
+                lastPersistenceError = reason
+                PrivilegedConfigMutationResult.PersistenceFailed(reason)
+            }
+        }
+    }
+
+    private suspend fun ensureHydratedLocked(): Boolean {
+        if (isHydrated) return true
+        return try {
+            val diskConfig = persistence.readConfig()
+            committedConfig = diskConfig
+            mutableState.value = diskConfig
+            isHydrated = true
+            isPersistenceDegraded = false
+            lastPersistenceError = null
+            onConfigApplied(diskConfig)
+            onPersistenceHealthChanged(true, false)
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val reason = e.message ?: e.javaClass.simpleName
+            onErrorLogger("Failed reading PrivilegedConfig DataStore", e)
+            isPersistenceDegraded = true
+            lastPersistenceError = reason
+            onPersistenceHealthChanged(false, true)
+            false
+        }
+    }
+}
+
+/**
+ * Opt-in fail-safe [PrivilegedController] implementing 4A (privileged launch),
+ * 4B (TTL-cached running tasks snapshot), and 4C (force-stop + removeTask),
+ * with O(1) @Volatile UI-safe getters, hidden-API Binder->Shell fallback, and a Circuit Breaker.
+ */
+class ShizukuController(
+    private val standardFallback: PrivilegedController,
+    private val gateway: ShizukuRuntimeGateway,
+    private val binderPort: ShizukuBinderPort,
+    private val shellPort: ShizukuShellPort? = null,
+    private val clock: PrivilegedClock = PrivilegedClock { 0L },
+    private val ownPackageName: String = "com.switchr.app",
+    private val homePackagesProvider: () -> Set<String> = { emptySet() },
+    private val runningTasksTtlMs: Long = DEFAULT_RUNNING_TASKS_TTL_MS,
+    private val shellTimeoutMs: Long = DEFAULT_SHELL_TIMEOUT_MS,
+    private val onDiagnosticsPublished: (ShizukuDiagnosticsSnapshot) -> Unit = {},
+    private val onCapabilityChanged: (PrivilegedCapabilityState) -> Unit = {},
+    private val onErrorLogger: (String, Throwable) -> Unit = { _, _ -> },
+) : PrivilegedController {
+
+    private val stateLock = Any()
+    private var stateEpoch: Long = 0L
+
+    @Volatile
+    private var publishedCapabilityState: PrivilegedCapabilityState = PrivilegedCapabilityState.StandardOnly
+
+    @Volatile
+    private var publishedDiagnostics: ShizukuDiagnosticsSnapshot = ShizukuDiagnosticsSnapshot()
+
+    @Volatile
+    private var cachedRunningTasksSnapshot: RunningTasksSnapshot = RunningTasksSnapshot()
+
+    @Volatile
+    private var runningTasksCacheValid: Boolean = false
+
+    @Volatile
+    private var isOptInEnabled: Boolean = false
+
+    @Volatile
+    private var isHydratedFlag: Boolean = false
+
+    @Volatile
+    private var isPersistenceDegradedFlag: Boolean = false
+
+    @Volatile
+    private var isCircuitOpen: Boolean = false
+
+    @Volatile
+    private var circuitTripReason: String? = null
+
+    @Volatile
+    private var circuitTripCount: Int = 0
+
+    @Volatile
+    private var activeBackend: ShizukuBackendKind = ShizukuBackendKind.NONE
+
+    @Volatile
+    private var removeTaskSupportedFlag: Boolean = true
+
+    @Volatile
+    private var lastObservedInstalled: Boolean = false
+
+    @Volatile
+    private var lastObservedBinderAlive: Boolean = false
+
+    @Volatile
+    private var lastObservedPermStatus: ShizukuPermissionStatus = ShizukuPermissionStatus.NOT_INSTALLED
+
+    init {
+        synchronized(stateLock) {
+            publishSnapshotLocked()
+        }
+    }
+
+    override val capabilityState: PrivilegedCapabilityState
+        get() = publishedCapabilityState
+
+    override val isForceCloseSupported: Boolean
+        get() = publishedCapabilityState is PrivilegedCapabilityState.ShizukuReady
+
+    val diagnosticsSnapshot: ShizukuDiagnosticsSnapshot
+        get() = publishedDiagnostics
+
+    fun peekCachedRunningTasksSnapshot(): RunningTasksSnapshot = cachedRunningTasksSnapshot
+
+    fun isRunningTasksCacheExpired(): Boolean {
+        if (publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady) return true
+        val cached = cachedRunningTasksSnapshot
+        if (!runningTasksCacheValid) return true
+        val elapsed = clock.nowUptimeMs() - cached.capturedAtUptimeMs
+        return elapsed < 0L || elapsed >= runningTasksTtlMs
+    }
+
+    fun updatePersistenceHealth(
+        isHydrated: Boolean,
+        isPersistenceDegraded: Boolean,
+    ) {
+        synchronized(stateLock) {
+            isHydratedFlag = isHydrated
+            isPersistenceDegradedFlag = isPersistenceDegraded
+            publishSnapshotLocked()
+        }
+    }
+
+    fun setOptInEnabled(enabled: Boolean): PrivilegedCapabilityState {
+        var shouldProbe = false
+        var currentState: PrivilegedCapabilityState
+        synchronized(stateLock) {
+            if (!enabled) {
+                stateEpoch++
+                isOptInEnabled = false
+                isCircuitOpen = false
+                circuitTripReason = null
+                activeBackend = ShizukuBackendKind.NONE
+                clearRunningTasksCacheLocked()
+                lastObservedInstalled = false
+                lastObservedBinderAlive = false
+                lastObservedPermStatus = ShizukuPermissionStatus.NOT_INSTALLED
+                publishedCapabilityState = PrivilegedCapabilityState.StandardOnly
+                publishSnapshotLocked()
+                return PrivilegedCapabilityState.StandardOnly
+            }
+            isOptInEnabled = true
+            if (isCircuitOpen) {
+                currentState = PrivilegedCapabilityState.Degraded(circuitTripReason ?: "circuit_breaker_open")
+                publishedCapabilityState = currentState
+                publishSnapshotLocked()
+                return currentState
+            }
+            shouldProbe = true
+            currentState = publishedCapabilityState
+        }
+        return if (shouldProbe) refreshStatus() else currentState
+    }
+
+    fun refreshStatus(): PrivilegedCapabilityState {
+        val startEpoch: Long
+        synchronized(stateLock) {
+            if (!isOptInEnabled) {
+                activeBackend = ShizukuBackendKind.NONE
+                clearRunningTasksCacheLocked()
+                publishedCapabilityState = PrivilegedCapabilityState.StandardOnly
+                publishSnapshotLocked()
+                return PrivilegedCapabilityState.StandardOnly
+            }
+            if (isCircuitOpen) {
+                val degraded = PrivilegedCapabilityState.Degraded(circuitTripReason ?: "circuit_breaker_open")
+                activeBackend = ShizukuBackendKind.NONE
+                clearRunningTasksCacheLocked()
+                publishedCapabilityState = degraded
+                publishSnapshotLocked()
+                return degraded
+            }
+            startEpoch = stateEpoch
+        }
+
+        val probed = try {
+            val installed = gateway.isShizukuInstalled()
+            if (!installed) {
+                ProbeOutcome(
+                    installed = false,
+                    binderAlive = false,
+                    permStatus = ShizukuPermissionStatus.NOT_INSTALLED,
+                    capability = PrivilegedCapabilityState.StandardOnly,
+                )
+            } else {
+                val alive = gateway.pingBinder()
+                if (!alive) {
+                    ProbeOutcome(
+                        installed = true,
+                        binderAlive = false,
+                        permStatus = ShizukuPermissionStatus.BINDER_NOT_RUNNING,
+                        capability = PrivilegedCapabilityState.StandardOnly,
+                    )
+                } else {
+                    val granted = gateway.isPermissionGranted()
+                    if (!granted) {
+                        ProbeOutcome(
+                            installed = true,
+                            binderAlive = true,
+                            permStatus = ShizukuPermissionStatus.PERMISSION_REQUIRED,
+                            capability = PrivilegedCapabilityState.StandardOnly,
+                        )
+                    } else {
+                        ProbeOutcome(
+                            installed = true,
+                            binderAlive = true,
+                            permStatus = ShizukuPermissionStatus.GRANTED,
+                            capability = PrivilegedCapabilityState.ShizukuReady,
+                        )
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            val chain = causalChain(t)
+            rethrowVmErrors(chain)
+            return tripCircuitBreaker(reasonFromChain(chain), t)
+        }
+
+        synchronized(stateLock) {
+            if (!isOptInEnabled) {
+                return publishedCapabilityState
+            }
+            if (isCircuitOpen || stateEpoch != startEpoch) {
+                return publishedCapabilityState
+            }
+            lastObservedInstalled = probed.installed
+            lastObservedBinderAlive = probed.binderAlive
+            lastObservedPermStatus = probed.permStatus
+            if (probed.capability is PrivilegedCapabilityState.ShizukuReady) {
+                if (activeBackend == ShizukuBackendKind.NONE) {
+                    activeBackend = ShizukuBackendKind.BINDER
+                }
+            } else {
+                activeBackend = ShizukuBackendKind.NONE
+                clearRunningTasksCacheLocked()
+            }
+            publishedCapabilityState = probed.capability
+            publishSnapshotLocked()
+            return probed.capability
+        }
+    }
+
+    fun onBinderReceived(): PrivilegedCapabilityState {
+        synchronized(stateLock) {
+            if (!isOptInEnabled) return publishedCapabilityState
+            isCircuitOpen = false
+            circuitTripReason = null
+            stateEpoch++
+        }
+        return refreshStatus()
+    }
+
+    fun onBinderDead() {
+        synchronized(stateLock) {
+            stateEpoch++
+            lastObservedBinderAlive = false
+            if (lastObservedInstalled) {
+                lastObservedPermStatus = ShizukuPermissionStatus.BINDER_NOT_RUNNING
+            }
+            activeBackend = ShizukuBackendKind.NONE
+            clearRunningTasksCacheLocked()
+            if (isOptInEnabled) {
+                isCircuitOpen = true
+                circuitTripReason = "binder_dead"
+                circuitTripCount++
+                publishedCapabilityState = PrivilegedCapabilityState.Degraded("binder_dead")
+            } else {
+                publishedCapabilityState = PrivilegedCapabilityState.StandardOnly
+            }
+            publishSnapshotLocked()
+        }
+    }
+
+    fun onPermissionResult(granted: Boolean): PrivilegedCapabilityState {
+        synchronized(stateLock) {
+            if (!isOptInEnabled) return publishedCapabilityState
+            stateEpoch++
+            if (!granted) {
+                activeBackend = ShizukuBackendKind.NONE
+                clearRunningTasksCacheLocked()
+                lastObservedPermStatus = if (lastObservedInstalled && lastObservedBinderAlive) {
+                    ShizukuPermissionStatus.PERMISSION_REQUIRED
+                } else {
+                    lastObservedPermStatus
+                }
+                if (!isCircuitOpen) {
+                    publishedCapabilityState = PrivilegedCapabilityState.StandardOnly
+                }
+                publishSnapshotLocked()
+                return publishedCapabilityState
+            }
+            isCircuitOpen = false
+            circuitTripReason = null
+        }
+        return refreshStatus()
+    }
+
+    fun requestShizukuPermission(requestCode: Int = DEFAULT_PERMISSION_REQUEST_CODE): Boolean {
+        synchronized(stateLock) {
+            if (!isOptInEnabled || isCircuitOpen) return false
+        }
+        return try {
+            if (!gateway.isShizukuInstalled() || !gateway.pingBinder()) {
+                refreshStatus()
+                return false
+            }
+            if (gateway.isPermissionGranted()) {
+                refreshStatus()
+                return true
+            }
+            gateway.requestPermission(requestCode)
+        } catch (t: Throwable) {
+            val chain = causalChain(t)
+            rethrowVmErrors(chain)
+            tripCircuitBreaker(reasonFromChain(chain), t)
+            false
+        }
+    }
+
+    fun resetCircuitBreakerAndProbe(): PrivilegedCapabilityState {
+        synchronized(stateLock) {
+            stateEpoch++
+            isCircuitOpen = false
+            circuitTripReason = null
+            removeTaskSupportedFlag = true
+            if (!isOptInEnabled) {
+                activeBackend = ShizukuBackendKind.NONE
+                clearRunningTasksCacheLocked()
+                publishedCapabilityState = PrivilegedCapabilityState.StandardOnly
+                publishSnapshotLocked()
+                return PrivilegedCapabilityState.StandardOnly
+            }
+        }
+        return refreshStatus()
+    }
+
+    override fun launchApp(packageName: String): LaunchAppResult =
+        launchInternal(packageName = packageName, adjacent = false)
+
+    override fun launchAppAdjacent(packageName: String): LaunchAppResult =
+        launchInternal(packageName = packageName, adjacent = true)
+
+    private fun launchInternal(
+        packageName: String,
+        adjacent: Boolean,
+    ): LaunchAppResult {
+        val trimmed = packageName.trim()
+        if (trimmed.isEmpty()) {
+            return LaunchAppResult.FailedSafe(packageName, "blank_package_name")
+        }
+        if (publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady) {
+            return delegateLaunchToStandard(trimmed, adjacent)
+        }
+        if (!PackageTokenValidator.isValidPackageName(trimmed)) {
+            return LaunchAppResult.FailedSafe(trimmed, "invalid_package_token")
+        }
+
+        val target = try {
+            gateway.resolveLaunchComponent(trimmed)
+        } catch (t: Throwable) {
+            val chain = causalChain(t)
+            rethrowVmErrors(chain)
+            tripCircuitBreaker(reasonFromChain(chain), t)
+            return delegateLaunchToStandard(trimmed, adjacent)
+        } ?: return LaunchAppResult.NotFound(trimmed)
+
+        if (!PackageTokenValidator.isValidPackageName(target.packageName) ||
+            !PackageTokenValidator.isValidClassName(target.activityClassName)
+        ) {
+            return LaunchAppResult.FailedSafe(trimmed, "invalid_component_token")
+        }
+
+        val binderOutcome = try {
+            val startStatus = binderPort.startActivityPrivileged(target, adjacent)
+            if (startStatus >= 0) {
+                updateActiveBackend(ShizukuBackendKind.BINDER)
+                return LaunchAppResult.Launched(usedPrivilegedBypass = true)
+            }
+            ShizukuRemoteExecutionException("startActivityPrivileged returned $startStatus")
+        } catch (t: Throwable) {
+            t
+        }
+
+        val binderChain = causalChain(binderOutcome)
+        rethrowVmErrors(binderChain)
+        if (isFatalBinderOrPermissionFailure(binderChain)) {
+            tripCircuitBreaker(reasonFromChain(binderChain), binderOutcome)
+            return delegateLaunchToStandard(trimmed, adjacent)
+        }
+        if (!isBinderFallbackEligible(binderChain)) {
+            tripCircuitBreaker(reasonFromChain(binderChain), binderOutcome)
+            return delegateLaunchToStandard(trimmed, adjacent)
+        }
+
+        val shell = shellPort
+        if (shell == null) {
+            tripCircuitBreaker(reasonFromChain(binderChain), binderOutcome)
+            return delegateLaunchToStandard(trimmed, adjacent)
+        }
+
+        val flags = if (adjacent) ADJACENT_LAUNCH_FLAGS else LAUNCH_FLAGS
+        val argv = listOf(
+            "cmd",
+            "activity",
+            "start-activity",
+            "--user",
+            "0",
+            "-a",
+            "android.intent.action.MAIN",
+            "-c",
+            "android.intent.category.LAUNCHER",
+            "-f",
+            flags.toString(),
+            "-n",
+            "${target.packageName}/${target.activityClassName}",
+        )
+        return try {
+            val res = shell.executeCommand(argv, shellTimeoutMs)
+            if (!res.timedOut && res.exitCode == 0) {
+                updateActiveBackend(ShizukuBackendKind.SHELL_FALLBACK)
+                LaunchAppResult.Launched(usedPrivilegedBypass = true)
+            } else {
+                val reason = if (res.timedOut) {
+                    "shell_launch_timeout"
+                } else {
+                    "shell_launch_exit_${res.exitCode}"
+                }
+                tripCircuitBreaker(reason, null)
+                delegateLaunchToStandard(trimmed, adjacent)
+            }
+        } catch (t: Throwable) {
+            val chain = causalChain(t)
+            rethrowVmErrors(chain)
+            tripCircuitBreaker(reasonFromChain(chain), t)
+            delegateLaunchToStandard(trimmed, adjacent)
+        }
+    }
+
+    override fun queryRunningPackages(): Set<String> =
+        queryRunningTasksSnapshot().runningPackages
+
+    override fun queryRunningTasksSnapshot(): RunningTasksSnapshot {
+        if (publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady) {
+            return RunningTasksSnapshot()
+        }
+        val startEpoch: Long
+        synchronized(stateLock) {
+            if (!isOptInEnabled || isCircuitOpen || publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady) {
+                return RunningTasksSnapshot()
+            }
+            if (runningTasksCacheValid) {
+                val age = clock.nowUptimeMs() - cachedRunningTasksSnapshot.capturedAtUptimeMs
+                if (age in 0L until runningTasksTtlMs) {
+                    return cachedRunningTasksSnapshot
+                }
+            }
+            startEpoch = stateEpoch
+        }
+
+        val binderFailure = try {
+            val tasks = binderPort.getRunningTasks(MAX_RUNNING_TASKS_QUERY)
+            val snap = buildSnapshotFromTasks(tasks, clock.nowUptimeMs().coerceAtLeast(0L))
+            commitRunningTasksCache(snap, ShizukuBackendKind.BINDER, startEpoch)
+            return snap
+        } catch (t: Throwable) {
+            t
+        }
+
+        val binderChain = causalChain(binderFailure)
+        rethrowVmErrors(binderChain)
+        if (isFatalBinderOrPermissionFailure(binderChain) || !isBinderFallbackEligible(binderChain)) {
+            tripCircuitBreaker(reasonFromChain(binderChain), binderFailure)
+            return RunningTasksSnapshot()
+        }
+
+        val shell = shellPort
+        if (shell == null) {
+            tripCircuitBreaker(reasonFromChain(binderChain), binderFailure)
+            return RunningTasksSnapshot()
+        }
+
+        return try {
+            val res = shell.executeCommand(listOf("cmd", "activity", "stack", "list"), shellTimeoutMs)
+            if (res.timedOut || res.exitCode != 0) {
+                val reason = if (res.timedOut) {
+                    "shell_stack_list_timeout"
+                } else {
+                    "shell_stack_list_exit_${res.exitCode}"
+                }
+                tripCircuitBreaker(reason, null)
+                RunningTasksSnapshot()
+            } else {
+                val parsedTasks = parseShellStackList(res.stdout)
+                val snap = buildSnapshotFromTasks(parsedTasks, clock.nowUptimeMs().coerceAtLeast(0L))
+                commitRunningTasksCache(snap, ShizukuBackendKind.SHELL_FALLBACK, startEpoch)
+                snap
+            }
+        } catch (t: Throwable) {
+            val chain = causalChain(t)
+            rethrowVmErrors(chain)
+            tripCircuitBreaker(reasonFromChain(chain), t)
+            RunningTasksSnapshot()
+        }
+    }
+
+    override fun closeApp(packageName: String, taskId: Int?): CloseAppResult {
+        val trimmed = packageName.trim()
+        if (trimmed.isEmpty()) {
+            return CloseAppResult.FailedSafe(packageName, "blank_package_name")
+        }
+        if (publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady) {
+            return CloseAppResult.UnsupportedInStandardMode(trimmed)
+        }
+        val homePackages = runCatching { homePackagesProvider() }.getOrDefault(emptySet())
+        if (trimmed == ownPackageName ||
+            trimmed == SYSTEM_UI_PACKAGE ||
+            trimmed == ANDROID_FRAMEWORK_PACKAGE ||
+            trimmed == SHIZUKU_MANAGER_PACKAGE ||
+            trimmed in homePackages
+        ) {
+            return CloseAppResult.FailedSafe(trimmed, "protected_package")
+        }
+        if (!PackageTokenValidator.isValidPackageName(trimmed)) {
+            return CloseAppResult.FailedSafe(trimmed, "invalid_package_token")
+        }
+
+        val effectiveTaskId = taskId?.takeIf { it >= 0 }
+            ?: cachedRunningTasksSnapshot.taskIdsByPackage[trimmed]
+
+        var forceStopBackend: ShizukuBackendKind? = null
+        val forceStopError = try {
+            val stopped = binderPort.forceStopPackage(trimmed)
+            if (stopped) {
+                forceStopBackend = ShizukuBackendKind.BINDER
+                null
+            } else {
+                ShizukuRemoteExecutionException("forceStopPackage returned false")
+            }
+        } catch (t: Throwable) {
+            t
+        }
+
+        if (forceStopError != null) {
+            val chain = causalChain(forceStopError)
+            rethrowVmErrors(chain)
+            if (isFatalBinderOrPermissionFailure(chain) || !isBinderFallbackEligible(chain)) {
+                val reason = reasonFromChain(chain)
+                tripCircuitBreaker(reason, forceStopError)
+                return CloseAppResult.FailedSafe(trimmed, reason)
+            }
+            val shell = shellPort
+            if (shell == null) {
+                val reason = reasonFromChain(chain)
+                tripCircuitBreaker(reason, forceStopError)
+                return CloseAppResult.FailedSafe(trimmed, reason)
+            }
+            val shellOutcome = try {
+                val res = shell.executeCommand(
+                    listOf("cmd", "activity", "force-stop", "--user", "0", trimmed),
+                    shellTimeoutMs,
+                )
+                if (!res.timedOut && res.exitCode == 0) {
+                    forceStopBackend = ShizukuBackendKind.SHELL_FALLBACK
+                    null
+                } else {
+                    val reason = if (res.timedOut) {
+                        "shell_force_stop_timeout"
+                    } else {
+                        "shell_force_stop_exit_${res.exitCode}"
+                    }
+                    tripCircuitBreaker(reason, null)
+                    CloseAppResult.FailedSafe(trimmed, reason)
+                }
+            } catch (t: Throwable) {
+                val sChain = causalChain(t)
+                rethrowVmErrors(sChain)
+                val reason = reasonFromChain(sChain)
+                tripCircuitBreaker(reason, t)
+                CloseAppResult.FailedSafe(trimmed, reason)
+            }
+            if (shellOutcome != null) {
+                return shellOutcome
+            }
+        }
+
+        // Force-stop succeeded: invalidate 4B cache immediately before attempting removeTask.
+        val resolvedForceBackend = forceStopBackend ?: ShizukuBackendKind.BINDER
+        synchronized(stateLock) {
+            if (!isCircuitOpen && publishedCapabilityState is PrivilegedCapabilityState.ShizukuReady) {
+                activeBackend = resolvedForceBackend
+            }
+            invalidateCacheRemovingPackageLocked(trimmed)
+        }
+
+        var removedFromRecents = false
+        val canAttemptRemoveTask = effectiveTaskId != null &&
+            effectiveTaskId >= 0 &&
+            removeTaskSupportedFlag
+
+        if (canAttemptRemoveTask && effectiveTaskId != null) {
+            val removeErr = try {
+                removedFromRecents = binderPort.removeTask(effectiveTaskId)
+                null
+            } catch (t: Throwable) {
+                t
+            }
+            if (removeErr != null) {
+                val rChain = causalChain(removeErr)
+                rethrowVmErrors(rChain)
+                if (isFatalBinderOrPermissionFailure(rChain)) {
+                    tripCircuitBreaker(reasonFromChain(rChain), removeErr)
+                } else if (isBinderFallbackEligible(rChain)) {
+                    val shell = shellPort
+                    if (shell != null) {
+                        try {
+                            val res = shell.executeCommand(
+                                listOf("cmd", "activity", "stack", "remove", effectiveTaskId.toString()),
+                                shellTimeoutMs,
+                            )
+                            if (!res.timedOut && res.exitCode == 0) {
+                                removedFromRecents = true
+                                updateActiveBackend(ShizukuBackendKind.SHELL_FALLBACK)
+                            } else {
+                                markRemoveTaskUnsupported()
+                            }
+                        } catch (t: Throwable) {
+                            val sChain = causalChain(t)
+                            rethrowVmErrors(sChain)
+                            if (isFatalBinderOrPermissionFailure(sChain)) {
+                                tripCircuitBreaker(reasonFromChain(sChain), t)
+                            } else {
+                                markRemoveTaskUnsupported()
+                            }
+                        }
+                    } else {
+                        markRemoveTaskUnsupported()
+                    }
+                } else {
+                    markRemoveTaskUnsupported()
+                }
+            }
+        }
+
+        synchronized(stateLock) {
+            publishSnapshotLocked()
+        }
+        return CloseAppResult.Closed(removedFromRecents = removedFromRecents)
+    }
+
+    private fun delegateLaunchToStandard(
+        packageName: String,
+        adjacent: Boolean,
+    ): LaunchAppResult = if (adjacent) {
+        standardFallback.launchAppAdjacent(packageName)
+    } else {
+        standardFallback.launchApp(packageName)
+    }
+
+    private fun updateActiveBackend(backend: ShizukuBackendKind) {
+        synchronized(stateLock) {
+            if (!isOptInEnabled || isCircuitOpen || publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady) {
+                return
+            }
+            if (activeBackend != backend) {
+                activeBackend = backend
+                publishSnapshotLocked()
+            }
+        }
+    }
+
+    private fun markRemoveTaskUnsupported() {
+        synchronized(stateLock) {
+            if (removeTaskSupportedFlag) {
+                removeTaskSupportedFlag = false
+            }
+        }
+    }
+
+    private fun commitRunningTasksCache(
+        snapshot: RunningTasksSnapshot,
+        backend: ShizukuBackendKind,
+        expectedEpoch: Long,
+    ) {
+        synchronized(stateLock) {
+            if (!isOptInEnabled ||
+                isCircuitOpen ||
+                publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady ||
+                stateEpoch != expectedEpoch
+            ) {
+                return
+            }
+            cachedRunningTasksSnapshot = snapshot
+            runningTasksCacheValid = true
+            activeBackend = backend
+            publishSnapshotLocked()
+        }
+    }
+
+    private fun invalidateCacheRemovingPackageLocked(packageName: String) {
+        runningTasksCacheValid = false
+        val prev = cachedRunningTasksSnapshot
+        if (packageName in prev.runningPackages || packageName in prev.taskIdsByPackage || prev.topTaskPackage == packageName) {
+            val nextPkgs = LinkedHashSet(prev.runningPackages).apply { remove(packageName) }
+            val nextTasks = LinkedHashMap(prev.taskIdsByPackage).apply { remove(packageName) }
+            val nextTop = if (prev.topTaskPackage == packageName) nextPkgs.firstOrNull() else prev.topTaskPackage
+            cachedRunningTasksSnapshot = RunningTasksSnapshot(
+                runningPackages = nextPkgs,
+                taskIdsByPackage = nextTasks,
+                topTaskPackage = nextTop,
+                capturedAtUptimeMs = prev.capturedAtUptimeMs,
+            )
+        }
+    }
+
+    private fun clearRunningTasksCacheLocked() {
+        cachedRunningTasksSnapshot = RunningTasksSnapshot()
+        runningTasksCacheValid = false
+    }
+
+    private fun tripCircuitBreaker(
+        reason: String,
+        cause: Throwable?,
+    ): PrivilegedCapabilityState {
+        if (cause != null) {
+            onErrorLogger("Shizuku circuit breaker tripped: $reason", cause)
+        }
+        synchronized(stateLock) {
+            stateEpoch++
+            clearRunningTasksCacheLocked()
+            activeBackend = ShizukuBackendKind.NONE
+            if (!isOptInEnabled) {
+                isCircuitOpen = false
+                circuitTripReason = null
+                publishedCapabilityState = PrivilegedCapabilityState.StandardOnly
+                publishSnapshotLocked()
+                return PrivilegedCapabilityState.StandardOnly
+            }
+            val safeReason = reason.trim().ifEmpty { "shizuku_error" }
+            if (!isCircuitOpen) {
+                isCircuitOpen = true
+                circuitTripCount++
+            }
+            circuitTripReason = safeReason
+            val degraded = PrivilegedCapabilityState.Degraded(safeReason)
+            publishedCapabilityState = degraded
+            publishSnapshotLocked()
+            return degraded
+        }
+    }
+
+    private fun publishSnapshotLocked() {
+        val cap = publishedCapabilityState
+        val cachedCount = if (cap is PrivilegedCapabilityState.ShizukuReady) {
+            cachedRunningTasksSnapshot.runningPackages.size
+        } else {
+            0
+        }
+        val snapshot = ShizukuDiagnosticsSnapshot(
+            isHydrated = isHydratedFlag,
+            isPersistenceDegraded = isPersistenceDegradedFlag,
+            shizukuEnabled = isOptInEnabled,
+            isManagerInstalled = lastObservedInstalled,
+            isBinderAlive = lastObservedBinderAlive,
+            permissionStatus = lastObservedPermStatus,
+            capabilityState = cap,
+            activeBackend = activeBackend,
+            isCircuitBreakerOpen = isCircuitOpen,
+            circuitTripReason = circuitTripReason,
+            circuitTripCount = circuitTripCount,
+            cachedRunningAppCount = cachedCount,
+            removeTaskSupported = removeTaskSupportedFlag,
+        )
+        publishedDiagnostics = snapshot
+        onCapabilityChanged(cap)
+        onDiagnosticsPublished(snapshot)
+    }
+
+    private fun buildSnapshotFromTasks(
+        tasks: List<ObservedRunningTask>,
+        capturedAtUptimeMs: Long,
+    ): RunningTasksSnapshot {
+        val packages = LinkedHashSet<String>(tasks.size)
+        val taskIds = LinkedHashMap<String, Int>(tasks.size)
+        var topPkg: String? = null
+        for (task in tasks) {
+            val pkg = task.packageName.trim()
+            if (pkg.isEmpty() || pkg == ownPackageName || pkg == SYSTEM_UI_PACKAGE) {
+                continue
+            }
+            if (!PackageTokenValidator.isValidPackageName(pkg)) {
+                continue
+            }
+            if (topPkg == null) {
+                topPkg = pkg
+            }
+            packages.add(pkg)
+            if (task.taskId >= 0 && pkg !in taskIds) {
+                taskIds[pkg] = task.taskId
+            }
+        }
+        return RunningTasksSnapshot(
+            runningPackages = packages,
+            taskIdsByPackage = taskIds,
+            topTaskPackage = topPkg,
+            capturedAtUptimeMs = capturedAtUptimeMs,
+        )
+    }
+
+    private fun causalChain(initialThrowable: Throwable): List<Throwable> {
+        val chain = ArrayList<Throwable>(4)
+        val visited = IdentityHashMap<Throwable, Boolean>()
+        var current: Throwable? = initialThrowable
+        var depth = 0
+        while (current != null && depth < MAX_CAUSAL_CHAIN_DEPTH && visited.put(current, true) == null) {
+            chain += current
+            current = if (current is InvocationTargetException) {
+                current.targetException ?: current.cause
+            } else {
+                current.cause
+            }
+            depth++
+        }
+        return chain
+    }
+
+    private fun rethrowVmErrors(chain: List<Throwable>) {
+        for (i in chain.indices) {
+            val node = chain[i]
+            if (node is VirtualMachineError || node is ThreadDeath) {
+                throw node
+            }
+        }
+    }
+
+    private fun isFatalBinderOrPermissionFailure(chain: List<Throwable>): Boolean {
+        for (i in chain.indices) {
+            val node = chain[i]
+            if (node is SecurityException ||
+                node is ShizukuDeadBinderException ||
+                node.javaClass.simpleName == "DeadObjectException"
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun isBinderFallbackEligible(chain: List<Throwable>): Boolean {
+        for (i in chain.indices) {
+            val node = chain[i]
+            if (node is ShizukuHiddenApiRestrictedException ||
+                node is LinkageError ||
+                node is ShizukuRemoteExecutionException ||
+                node is ClassNotFoundException ||
+                node is NoSuchMethodException ||
+                node is IllegalAccessException ||
+                node is NoSuchFieldException ||
+                node.javaClass.simpleName == "RemoteException"
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun reasonFromChain(chain: List<Throwable>): String {
+        val leaf = chain.lastOrNull() ?: return "unknown_error"
+        val msg = leaf.message?.trim()?.takeIf { it.isNotEmpty() }
+        return if (msg != null) {
+            "${leaf.javaClass.simpleName}: $msg"
+        } else {
+            leaf.javaClass.simpleName
+        }
+    }
+
+    private data class ProbeOutcome(
+        val installed: Boolean,
+        val binderAlive: Boolean,
+        val permStatus: ShizukuPermissionStatus,
+        val capability: PrivilegedCapabilityState,
+    )
+
+    companion object {
+        const val DEFAULT_RUNNING_TASKS_TTL_MS: Long = 2_000L
+        const val DEFAULT_SHELL_TIMEOUT_MS: Long = 2_500L
+        const val DEFAULT_PERMISSION_REQUEST_CODE: Int = 1007
+        const val MAX_RUNNING_TASKS_QUERY: Int = 32
+        const val LAUNCH_FLAGS: Int = 0x10200000
+        const val ADJACENT_LAUNCH_FLAGS: Int = 0x10201000
+        const val SYSTEM_UI_PACKAGE: String = "com.android.systemui"
+        const val ANDROID_FRAMEWORK_PACKAGE: String = "android"
+        const val SHIZUKU_MANAGER_PACKAGE: String = "moe.shizuku.privileged.api"
+        private const val MAX_CAUSAL_CHAIN_DEPTH: Int = 16
+
+        private val TASK_ID_LINE_REGEX = Regex("""\btaskId=(\d+):\s*([a-zA-Z0-9_.]+)/""")
+        private val STACK_TASK_REGEX = Regex("""Task\{[^}]*#(\d+)\b[^}]*\bA=\d+:([a-zA-Z0-9_.]+)""")
+
+        internal fun parseShellStackList(stdout: String): List<ObservedRunningTask> {
+            if (stdout.isBlank()) return emptyList()
+            val tasks = ArrayList<ObservedRunningTask>()
+            for (line in stdout.lineSequence()) {
+                val m1 = TASK_ID_LINE_REGEX.find(line)
+                val m2 = if (m1 == null) STACK_TASK_REGEX.find(line) else null
+                val match = m1 ?: m2 ?: continue
+                val tid = match.groupValues[1].toIntOrNull() ?: continue
+                val pkg = match.groupValues[2].trim()
+                if (tid >= 0 && PackageTokenValidator.isValidPackageName(pkg)) {
+                    tasks += ObservedRunningTask(taskId = tid, packageName = pkg, isVisible = true)
+                }
+            }
+            return tasks
+        }
+    }
+}

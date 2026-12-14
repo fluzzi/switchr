@@ -16,6 +16,7 @@
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.HOME" />
         </intent>
+        <package android:name="moe.shizuku.privileged.api" />
 
         <!-- Direct action Icon Pack queries -->
         <intent>
@@ -88,6 +89,14 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/switchr_accessibility_service" />
         </service>
+
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
     </application>
 
 </manifest>

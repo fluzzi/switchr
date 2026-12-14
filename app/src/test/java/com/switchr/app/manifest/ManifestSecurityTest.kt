@@ -227,6 +227,28 @@ class ManifestSecurityTest {
             ),
             "missing BIND_ACCESSIBILITY_SERVICE",
         )
+        assertManifestRejected(
+            validManifest.replace("moe.shizuku.privileged.api", "com.evil.shizuku"),
+            "missing Shizuku manager package query",
+        )
+        assertManifestRejected(
+            validManifest.replace("rikka.shizuku.ShizukuProvider", "com.evil.FakeProvider"),
+            "missing ShizukuProvider",
+        )
+        assertManifestRejected(
+            validManifest.replace(
+                """android:multiprocess="false"""",
+                """android:multiprocess="true"""",
+            ),
+            "ShizukuProvider multiprocess=true",
+        )
+        assertManifestRejected(
+            validManifest.replace(
+                """android:permission="android.permission.INTERACT_ACROSS_USERS_FULL"""",
+                "",
+            ),
+            "ShizukuProvider missing INTERACT_ACROSS_USERS_FULL",
+        )
 
         for (token in REQUIRED_ICON_PACK_QUERY_TOKENS) {
             assertManifestRejected(
@@ -404,6 +426,13 @@ class ManifestSecurityTest {
             )
         }
 
+        val hasShizukuQuery = queries.any { q ->
+            childElements(q, "package").any { pkg ->
+                androidAttr(pkg, "name") == "moe.shizuku.privileged.api"
+            }
+        }
+        assertTrue("$label <queries> must allow moe.shizuku.privileged.api visibility", hasShizukuQuery)
+
         val a11yService = elementsByTag(doc, "service").firstOrNull { el ->
             val name = androidAttr(el, "name")
             name == ".service.SwitchrAccessibilityService" ||
@@ -429,6 +458,31 @@ class ManifestSecurityTest {
                 androidAttr(meta, "resource") == "@xml/switchr_accessibility_service"
         }
         assertTrue("$label SwitchrAccessibilityService missing @xml/switchr_accessibility_service meta-data", hasA11yMeta)
+
+        val shizukuProvider = elementsByTag(doc, "provider").firstOrNull { el ->
+            androidAttr(el, "name") == "rikka.shizuku.ShizukuProvider"
+        } ?: throw AssertionError("$label missing rikka.shizuku.ShizukuProvider declaration")
+        assertTrue(
+            "$label ShizukuProvider must have exported=\"true\"",
+            androidAttr(shizukuProvider, "exported") == "true",
+        )
+        assertTrue(
+            "$label ShizukuProvider must have enabled=\"true\"",
+            androidAttr(shizukuProvider, "enabled") != "false",
+        )
+        assertTrue(
+            "$label ShizukuProvider must have multiprocess=\"false\"",
+            androidAttr(shizukuProvider, "multiprocess") == "false",
+        )
+        assertTrue(
+            "$label ShizukuProvider must require INTERACT_ACROSS_USERS_FULL",
+            androidAttr(shizukuProvider, "permission") == "android.permission.INTERACT_ACROSS_USERS_FULL",
+        )
+        val providerAuthorities = androidAttr(shizukuProvider, "authorities")
+        assertTrue(
+            "$label ShizukuProvider authorities unexpected: '$providerAuthorities'",
+            providerAuthorities == "com.switchr.app.shizuku" || providerAuthorities == "\${applicationId}.shizuku",
+        )
     }
 
     private fun assertDataExtractionRulesValid(xml: String) {

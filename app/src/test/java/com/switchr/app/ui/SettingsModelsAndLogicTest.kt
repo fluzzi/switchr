@@ -542,4 +542,55 @@ class SettingsModelsAndLogicTest {
         assertTrue(pinnedOnlyPreview.visibleSlidebarMruWindow.isEmpty())
         assertEquals(-1, pinnedOnlyPreview.highlightedVisibleMruIndex)
     }
+
+    @Test
+    fun switcherLivePreviewAndOnboardingStep4PropagateScaleFactorsAndShizukuReadiness() {
+        val customCfg = SwitcherConfig(
+            slideCardScale = 1.32f,
+            slideIconScale = 1.24f,
+            slideTextScale = 0.88f,
+            slidebarWidthScale = 1.28f,
+            slidebarMaxHeightFraction = 0.90f,
+            slidebarItemScale = 1.18f,
+            slidebarTextScale = 1.22f,
+        )
+        val preview = SwitcherLivePreviewModel.build(
+            config = customCfg,
+            capability = PrivilegedCapabilityState.ShizukuReady,
+            mruSnapshot = MruRuntimeSnapshot(),
+        )
+        assertEquals(1.32f, preview.slideCardScale, 0.0001f)
+        assertEquals(1.24f, preview.slideIconScale, 0.0001f)
+        assertEquals(0.88f, preview.slideTextScale, 0.0001f)
+        assertEquals(1.28f, preview.slidebarWidthScale, 0.0001f)
+        assertEquals(0.90f, preview.slidebarMaxHeightFraction, 0.0001f)
+        assertEquals(1.18f, preview.slidebarItemScale, 0.0001f)
+        assertEquals(1.22f, preview.slidebarTextScale, 0.0001f)
+        assertTrue(preview.closeActionSupported)
+
+        assertFalse(
+            OnboardingUiStateResolver.isStepSatisfied(
+                step = OnboardingStep.SHIZUKU_OPTIONAL,
+                isServiceConnected = true,
+                usageStatsPermission = UsageStatsPermissionState.GRANTED,
+                privilegedCapability = PrivilegedCapabilityState.StandardOnly,
+            ),
+        )
+        assertFalse(
+            OnboardingUiStateResolver.isStepSatisfied(
+                step = OnboardingStep.SHIZUKU_OPTIONAL,
+                isServiceConnected = true,
+                usageStatsPermission = UsageStatsPermissionState.GRANTED,
+                privilegedCapability = PrivilegedCapabilityState.Degraded("binder_dead"),
+            ),
+        )
+        assertTrue(
+            OnboardingUiStateResolver.isStepSatisfied(
+                step = OnboardingStep.SHIZUKU_OPTIONAL,
+                isServiceConnected = false,
+                usageStatsPermission = UsageStatsPermissionState.DENIED,
+                privilegedCapability = PrivilegedCapabilityState.ShizukuReady,
+            ),
+        )
+    }
 }

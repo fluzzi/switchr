@@ -33,10 +33,13 @@ import com.switchr.app.mru.MruEngine
 import com.switchr.app.mru.MruRuntimeCommand
 import com.switchr.app.mru.MruRuntimeHub
 import com.switchr.app.mru.MruRuntimeSnapshot
+import com.switchr.app.mru.PrivilegedMruSyncCoordinator
 import com.switchr.app.mru.SwitchrMruStoreProvider
 import com.switchr.app.mru.TriggerMruSyncCoordinator
 import com.switchr.app.privileged.PrivilegedCapabilityState
-import com.switchr.app.privileged.StandardController
+import com.switchr.app.privileged.ShizukuController
+import com.switchr.app.privileged.ShizukuDiagnosticsSnapshot
+import com.switchr.app.privileged.SwitchrPrivilegedStoreProvider
 import com.switchr.app.render.AndroidLraHapticsPerformer
 import com.switchr.app.render.AndroidOverScrollerAdapter
 import com.switchr.app.render.AndroidWindowSwitcherRenderer
@@ -46,6 +49,7 @@ import com.switchr.app.render.HandlerGestureTimerScheduler
 import com.switchr.app.render.NoOpSwitcherRenderer
 import com.switchr.app.render.OverlayTouchListener
 import com.switchr.app.render.SlidebarViewportSnapshot
+import com.switchr.app.render.SwitcherActionExecutor
 import com.switchr.app.render.SwitcherClock
 import com.switchr.app.render.SwitcherConfig
 import com.switchr.app.render.SwitcherConfigRepository
@@ -73,6 +77,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -241,6 +248,9 @@ class SwitchrAccessibilityService : AccessibilityService() {
     private var mruEngine: MruEngine? = null
     private var iconPackRepository: IconPackRepository<Bitmap>? = null
     private var actionCoordinator: AppSwitcherActionCoordinator? = null
+    private var shizukuController: ShizukuController? = null
+    private var actionChannel: Channel<() -> Unit>? = null
+    private var privilegedRefreshFlow: MutableSharedFlow<Unit>? = null
     private var registeredLauncherApps: LauncherApps? = null
     private var launcherAppsCallback: LauncherApps.Callback? = null
     private val tempBoundsRect = Rect()
@@ -290,8 +300,38 @@ class SwitchrAccessibilityService : AccessibilityService() {
             configRepo.hydrate()
         }
 
-        val localPrivilegedController = StandardController(applicationContext)
+        val localPrivilegedController = SwitchrPrivilegedStoreProvider.getOrCreateController(applicationContext)
+        shizukuController = localPrivilegedController
+        val localPrivilegedRepo = SwitchrPrivilegedStoreProvider.getOrCreateRepository(applicationContext)
         switcherRuntimeHub.publishPrivilegedCapability(localPrivilegedController.capabilityState)
+        switcherRuntimeHub.publishShizukuDiagnostics(localPrivilegedController.diagnosticsSnapshot)
+        scope.launch(Dispatchers.IO) {
+            if (instanceSessionId == sessionId) {
+                localPrivilegedRepo.hydrate()
+                if (instanceSessionId == sessionId) {
+                    localPrivilegedController.refreshStatus()
+                }
+            }
+        }
+
+        val mainHandler = Handler(Looper.getMainLooper())
+        val localActionChannel = Channel<() -> Unit>(Channel.UNLIMITED)
+        actionChannel = localActionChannel
+        scope.launch(Dispatchers.IO) {
+            for (task in localActionChannel) {
+                if (instanceSessionId != sessionId) break
+                runCatching { task() }.onFailure { err ->
+                    Log.e(TAG, "Serialized switcher action task failed", err)
+                }
+            }
+        }
+
+        val localRefreshFlow = MutableSharedFlow<Unit>(
+            replay = 0,
+            extraBufferCapacity = 1,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        )
+        privilegedRefreshFlow = localRefreshFlow
 
         val localActionCoordinator = AppSwitcherActionCoordinator(
             sessionId = sessionId,
@@ -338,6 +378,59 @@ class SwitchrAccessibilityService : AccessibilityService() {
             mruSnapshotProvider = { engine.state.value },
             homePackagesProvider = { cachedHomePackages },
             onErrorLogger = { message, error -> Log.e(TAG, message, error) },
+            actionExecutor = SwitcherActionExecutor { task ->
+                instanceSessionId == sessionId && localActionChannel.trySend(task).isSuccess
+            },
+            uiThreadPoster = { uiBlock ->
+                mainHandler.post {
+                    if (instanceSessionId == sessionId) {
+                        uiBlock()
+                    }
+                }
+            },
+            ownPackageName = resolvedOwnPackage,
+            liveForegroundPackageProvider = {
+                val curr = currentForegroundPackage?.trim()?.takeIf { it.isNotEmpty() }
+                val tier1 = curr?.takeIf { pkg ->
+                    pkg != resolvedOwnPackage && pkg !in knownNonAppPackages
+                }
+                if (tier1 != null) {
+                    tier1
+                } else {
+                    val tier2 = shizukuController?.peekCachedRunningTasksSnapshot()?.topTaskPackage
+                        ?.trim()
+                        ?.takeIf { pkg ->
+                            pkg.isNotEmpty() && pkg != resolvedOwnPackage && pkg !in knownNonAppPackages
+                        }
+                    tier2 ?: engine.state.value.currentExternalForegroundPackage
+                }
+            },
+            onGestureStarted = {
+                val ctrl = shizukuController
+                if (ctrl != null &&
+                    ctrl.capabilityState is PrivilegedCapabilityState.ShizukuReady &&
+                    ctrl.isRunningTasksCacheExpired()
+                ) {
+                    localRefreshFlow.tryEmit(Unit)
+                }
+            },
+            onItemClosed = { closedItem ->
+                val activeFg = currentForegroundPackage
+                if (activeFg != null &&
+                    (activeFg == closedItem.packageName || activeFg == closedItem.secondaryPackageName)
+                ) {
+                    currentForegroundPackage = null
+                }
+                scope.launch(Dispatchers.IO) {
+                    if (instanceSessionId == sessionId) {
+                        engine.onAppForceClosed(closedItem.packageName)
+                        if (closedItem.secondaryPackageName != null) {
+                            engine.onAppForceClosed(closedItem.secondaryPackageName)
+                        }
+                        localRefreshFlow.tryEmit(Unit)
+                    }
+                }
+            },
         )
         switcherCoordinator = localSwitcherCoordinator
 
@@ -396,6 +489,15 @@ class SwitchrAccessibilityService : AccessibilityService() {
             iconPackRepo = iconRepo,
             isSessionValid = { instanceSessionId == sessionId },
         )
+        PrivilegedMruSyncCoordinator.start(
+            scope = scope,
+            ioDispatcher = Dispatchers.IO,
+            mruEngine = engine,
+            privilegedController = localPrivilegedController,
+            diagnosticsFlow = shizukuDiagnosticsState,
+            externalRefreshSignals = localRefreshFlow,
+            isSessionValid = { instanceSessionId == sessionId },
+        )
 
         scope.launch {
             runtimeHub.configFlow.collect {
@@ -431,29 +533,45 @@ class SwitchrAccessibilityService : AccessibilityService() {
                 val activeActions = actionCoordinator ?: return@collect
                 when (command) {
                     is MruRuntimeCommand.PerformGlobalAction -> {
-                        val result = activeActions.performSystemAction(command.action)
-                        Log.i(MRU_TAG, "globalAction=${command.action} result=$result")
+                        localActionChannel.trySend {
+                            if (instanceSessionId == sessionId) {
+                                val result = activeActions.performSystemAction(command.action)
+                                Log.i(MRU_TAG, "globalAction=${command.action} result=$result")
+                            }
+                        }
                     }
 
                     is MruRuntimeCommand.QuickSwitchPrevious -> {
-                        val result = activeActions.quickSwitchToPrevious(engine.state.value)
-                        Log.i(MRU_TAG, "quickSwitch result=$result")
+                        localActionChannel.trySend {
+                            if (instanceSessionId == sessionId) {
+                                val result = activeActions.quickSwitchToPrevious(engine.state.value)
+                                Log.i(MRU_TAG, "quickSwitch result=$result")
+                            }
+                        }
                     }
 
                     is MruRuntimeCommand.SwitchToPackage -> {
-                        val result = activeActions.switchToApp(command.packageName)
-                        Log.i(MRU_TAG, "switchTo pkg=${command.packageName} result=$result")
+                        localActionChannel.trySend {
+                            if (instanceSessionId == sessionId) {
+                                val result = activeActions.switchToApp(command.packageName)
+                                Log.i(MRU_TAG, "switchTo pkg=${command.packageName} result=$result")
+                            }
+                        }
                     }
 
                     is MruRuntimeCommand.LaunchAdjacentPackage -> {
-                        val result = activeActions.launchAdjacent(
-                            packageName = command.packageName,
-                            requestSplitScreenFirst = command.requestSplitScreenFirst,
-                        )
-                        Log.i(
-                            MRU_TAG,
-                            "launchAdjacent pkg=${command.packageName} splitFirst=${command.requestSplitScreenFirst} result=$result",
-                        )
+                        localActionChannel.trySend {
+                            if (instanceSessionId == sessionId) {
+                                val result = activeActions.launchAdjacent(
+                                    packageName = command.packageName,
+                                    requestSplitScreenFirst = command.requestSplitScreenFirst,
+                                )
+                                Log.i(
+                                    MRU_TAG,
+                                    "launchAdjacent pkg=${command.packageName} splitFirst=${command.requestSplitScreenFirst} result=$result",
+                                )
+                            }
+                        }
                     }
 
                     is MruRuntimeCommand.RefreshBootstrap -> {
@@ -519,6 +637,13 @@ class SwitchrAccessibilityService : AccessibilityService() {
                 observedWindows = observedWindows,
                 dynamicImePackages = knownNonAppPackages,
             )
+            val ctrl = shizukuController
+            if (ctrl != null &&
+                ctrl.capabilityState is PrivilegedCapabilityState.ShizukuReady &&
+                ctrl.isRunningTasksCacheExpired()
+            ) {
+                privilegedRefreshFlow?.tryEmit(Unit)
+            }
         }
 
         refreshOverlayEnvironment(preloadedWindows = observedWindows)
@@ -781,10 +906,15 @@ class SwitchrAccessibilityService : AccessibilityService() {
         registeredLauncherApps = null
         launcherAppsCallback = null
         actionCoordinator = null
+        shizukuController = null
+        privilegedRefreshFlow = null
+        val channelToClose = actionChannel
+        actionChannel = null
         mruEngine = null
         iconPackRepository = null
 
         try {
+            channelToClose?.close()
             if (launcherAppsToUnregister != null && callbackToUnregister != null) {
                 runCatching { launcherAppsToUnregister.unregisterCallback(callbackToUnregister) }
             }
@@ -822,6 +952,8 @@ class SwitchrAccessibilityService : AccessibilityService() {
         val switcherTelemetry: StateFlow<SwitcherTelemetryState> = switcherRuntimeHub.telemetryFlow.asStateFlow()
         val privilegedCapabilityState: StateFlow<PrivilegedCapabilityState> =
             switcherRuntimeHub.privilegedCapabilityFlow.asStateFlow()
+        val shizukuDiagnosticsState: StateFlow<ShizukuDiagnosticsSnapshot> =
+            switcherRuntimeHub.shizukuDiagnosticsFlow.asStateFlow()
 
         fun dispatchMruCommand(command: MruRuntimeCommand): Boolean =
             mruRuntimeHub.tryDispatch(command)

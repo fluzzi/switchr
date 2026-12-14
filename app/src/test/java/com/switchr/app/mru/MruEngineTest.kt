@@ -3,6 +3,12 @@
 package com.switchr.app.mru
 
 import com.switchr.app.model.EdgeSide
+import com.switchr.app.privileged.CloseAppResult
+import com.switchr.app.privileged.LaunchAppResult
+import com.switchr.app.privileged.PrivilegedCapabilityState
+import com.switchr.app.privileged.PrivilegedController
+import com.switchr.app.privileged.RunningTasksSnapshot
+import com.switchr.app.privileged.ShizukuDiagnosticsSnapshot
 import com.switchr.app.trigger.EdgeBehaviorConfig
 import com.switchr.app.trigger.EdgeExclusionMode
 import com.switchr.app.trigger.EdgeTriggerConfig
@@ -19,6 +25,7 @@ import com.switchr.app.trigger.WindowSnapshotAnalyzer
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -27,6 +34,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -1221,6 +1231,319 @@ class MruEngineTest {
         assertTrue(ioRes2 is MruMutationResult.PersistenceFailed)
         assertEquals(beforeError, engine.state.value.pinnedApps.leftPinned)
         assertEquals(beforeError, store.state.pinnedApps.leftPinned)
+        engine.close()
+    }
+
+    @Test
+    fun foregroundFailsafeDemotesActiveAppToEndPreservesChronologicalHistorySupportsHomeAndBootstrapAndGuardsClockSkew() = runTest {
+        val ownPkg = "com.switchr.app"
+        val homePkg = "com.teslacoilsw.launcher"
+        val app0 = "com.app.zero"
+        val app1 = "com.app.one"
+        val app2 = "com.app.two"
+        var nowMs = 10_000L
+
+        // 1. Live transition App2 -> App1 -> App0 preserves [App0, App1, App2] in mruHistory while
+        //    demoting current foreground App0 to the LAST position of Switcher items ([App1, App2, App0]).
+        val persistence = FakePersistenceStore()
+        val engine = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(standardCatalog(app0, app1, app2, homePkg)),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(packages = setOf(homePkg)),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = persistence,
+            clock = MruClock { nowMs },
+            engineScope = backgroundScope,
+        )
+        engine.hydrate()
+
+        nowMs = 11_000L
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 1, app2)
+        nowMs = 12_000L
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 2, app1)
+        nowMs = 13_000L
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 3, app0)
+
+        val inAppSnap = engine.state.value
+        assertEquals(listOf(app0, app1, app2), inAppSnap.mruHistory.map { it.packageName })
+        assertEquals(app0, inAppSnap.currentExternalForegroundPackage)
+        assertEquals(listOf(app1, app2, app0), inAppSnap.leftSwitcherItems.map { it.packageName })
+        assertEquals(listOf(app1, app2, app0), inAppSnap.rightSwitcherItems.map { it.packageName })
+        assertEquals(app1, inAppSnap.quickSwitchTarget?.packageName)
+
+        // 2. Returning to CATEGORY_HOME launcher must NOT demote App0 (stays first so user can switch right back)
+        nowMs = 14_000L
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 4, homePkg)
+        val onHomeSnap = engine.state.value
+        assertEquals(homePkg, onHomeSnap.currentExternalForegroundPackage)
+        assertEquals(listOf(app0, app1, app2), onHomeSnap.mruHistory.map { it.packageName })
+        assertEquals(listOf(app0, app1, app2), onHomeSnap.leftSwitcherItems.map { it.packageName })
+        assertEquals(app0, onHomeSnap.quickSwitchTarget?.packageName)
+
+        // 3. Clock-skew guard: switching to App2 even if clock reports timestamp < existing head promotes App2 to MRU head
+        nowMs = 9_000L
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 5, app2)
+        val afterSkewSnap = engine.state.value
+        assertEquals(listOf(app2, app0, app1), afterSkewSnap.mruHistory.map { it.packageName })
+        assertEquals(app2, afterSkewSnap.currentExternalForegroundPackage)
+        assertEquals(listOf(app0, app1, app2), afterSkewSnap.leftSwitcherItems.map { it.packageName })
+
+        // 4. Boundary sizes (0 and 1 unpinned MRU item) stay intact without errors
+        val catMap = standardCatalog(app0, homePkg).appsByPackage
+        assertEquals(
+            emptyList<String>(),
+            MruListCombiner.buildItems(
+                pinnedSlot = PinnedSetSlot.SHARED,
+                pinnedApps = PinnedAppsConfig(),
+                mruEntries = emptyList(),
+                blacklistedPackages = emptySet(),
+                catalog = catMap,
+                ownPackageName = ownPkg,
+                homePackages = setOf(homePkg),
+                currentExternalForegroundPackage = app0,
+            ).map { it.packageName },
+        )
+        assertEquals(
+            listOf(app0),
+            MruListCombiner.buildItems(
+                pinnedSlot = PinnedSetSlot.SHARED,
+                pinnedApps = PinnedAppsConfig(),
+                mruEntries = listOf(MruEntry(app0, lastActiveEpochMs = 1000L)),
+                blacklistedPackages = emptySet(),
+                catalog = catMap,
+                ownPackageName = ownPkg,
+                homePackages = setOf(homePkg),
+                currentExternalForegroundPackage = app0,
+            ).map { it.packageName },
+        )
+        engine.close()
+
+        // 5. Cold-start bootstrap from UsageStatsManager sets currentExternalForegroundPackage to latest app OR Home
+        val appBootstrapEngine = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(standardCatalog(app0, app1, app2, homePkg)),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(packages = setOf(homePkg)),
+            usageStatsGateway = FakeUsageStatsGateway(
+                permissionState = UsageStatsPermissionState.GRANTED,
+                events = listOf(
+                    UsageResumeEvent(app0, timestampEpochMs = 5_000L),
+                    UsageResumeEvent(app2, timestampEpochMs = 6_000L),
+                ),
+            ),
+            persistence = FakePersistenceStore(),
+            clock = MruClock { 7_000L },
+            engineScope = backgroundScope,
+        )
+        val bootAppSnap = appBootstrapEngine.hydrate()
+        assertEquals(app2, bootAppSnap.currentExternalForegroundPackage)
+        assertEquals(listOf(app0, app2), bootAppSnap.leftSwitcherItems.map { it.packageName })
+        appBootstrapEngine.close()
+
+        val homeBootstrapEngine = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(standardCatalog(app0, app1, app2, homePkg)),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(packages = setOf(homePkg)),
+            usageStatsGateway = FakeUsageStatsGateway(
+                permissionState = UsageStatsPermissionState.GRANTED,
+                events = listOf(
+                    UsageResumeEvent(app0, timestampEpochMs = 5_000L),
+                    UsageResumeEvent(app2, timestampEpochMs = 6_000L),
+                    UsageResumeEvent(homePkg, timestampEpochMs = 6_500L),
+                ),
+            ),
+            persistence = FakePersistenceStore(),
+            clock = MruClock { 7_000L },
+            engineScope = backgroundScope,
+        )
+        val bootHomeSnap = homeBootstrapEngine.hydrate()
+        assertEquals(homePkg, bootHomeSnap.currentExternalForegroundPackage)
+        assertEquals(listOf(app2, app0), bootHomeSnap.leftSwitcherItems.map { it.packageName })
+        homeBootstrapEngine.close()
+    }
+
+    @Test
+    fun onAppForceClosedRemovesFromMruAndRunningMetadataPreservesPinsAndHandlesPersistenceErrors() = runTest {
+        val ownPkg = "com.switchr.app"
+        val appA = "com.app.a"
+        val appB = "com.app.b"
+        val appC = "com.app.c"
+        val store = FakePersistenceStore(
+            MruPersistedState(
+                mruEntries = listOf(
+                    MruEntry(appA, lastActiveEpochMs = 3_000L),
+                    MruEntry(appB, lastActiveEpochMs = 2_000L),
+                    MruEntry(appC, lastActiveEpochMs = 1_000L),
+                ),
+                pinnedApps = PinnedAppsConfig(sharedPinned = listOf(PinnedItemSpec(appA))),
+            ),
+        )
+        val engine = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(standardCatalog(appA, appB, appC)),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = store,
+            clock = MruClock { 4_000L },
+            engineScope = backgroundScope,
+        )
+        engine.hydrate()
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 1, appB)
+        engine.updateRunningTasksSnapshot(
+            runningPackages = setOf(appA, appB, appC),
+            taskIdsByPackage = mapOf(appA to 10, appB to 20, appC to 30),
+        )
+        assertEquals(appB, engine.state.value.currentExternalForegroundPackage)
+
+        // Force-close AppB (current foreground + running): removed from MRU, running set, taskIds, and foreground
+        engine.onAppForceClosed(appB)
+        val afterCloseB = engine.state.value
+        assertNull(afterCloseB.currentExternalForegroundPackage)
+        assertFalse(afterCloseB.mruHistory.any { it.packageName == appB })
+        assertFalse(afterCloseB.leftSwitcherItems.any { it.packageName == appB })
+        assertFalse(store.state.mruEntries.any { it.packageName == appB })
+
+        // Force-close AppA (also pinned): removed from running/taskId & MRU, while PinnedAppsConfig stays intact!
+        engine.onAppForceClosed(appA)
+        val afterCloseA = engine.state.value
+        assertEquals(listOf(PinnedItemSpec(appA)), afterCloseA.pinnedApps.sharedPinned)
+        val pinnedItemA = afterCloseA.leftSwitcherItems.first { it.packageName == appA }
+        assertTrue(pinnedItemA.isPinned)
+        assertFalse(pinnedItemA.isRunningInMemory)
+        assertNull(pinnedItemA.taskId)
+
+        // Counterexample: IOException on write sets isPersistenceDegraded without losing in-memory prune
+        store.writeMruError = IOException("disk_io_error")
+        engine.onAppForceClosed(appC)
+        assertTrue(engine.state.value.isPersistenceDegraded)
+        assertTrue(engine.state.value.mruHistory.isEmpty())
+
+        // Counterexample: CancellationException re-throws cleanly
+        store.writeMruError = null
+        store.writeStateError = CancellationException("cancelled_force_close")
+        var caughtCancel = false
+        try {
+            engine.onAppForceClosed("com.app.other")
+        } catch (_: CancellationException) {
+            caughtCancel = true
+        }
+        assertTrue(caughtCancel)
+        engine.close()
+    }
+
+    @Test
+    fun privilegedMruSyncCoordinatorSyncs4BReactivelyAndClearsMetadataOnLeavingShizukuReady() = runTest {
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        val appA = "com.app.a"
+        val appB = "com.app.b"
+        val persistence = FakePersistenceStore(
+            MruPersistedState(
+                mruEntries = listOf(
+                    MruEntry(appA, lastActiveEpochMs = 2_000L),
+                    MruEntry(appB, lastActiveEpochMs = 1_000L),
+                ),
+            ),
+        )
+        val syncSupervisor = SupervisorJob(coroutineContext[Job])
+        val syncScope = CoroutineScope(coroutineContext + syncSupervisor)
+        val engine = MruEngine(
+            catalog = FakeCatalog(standardCatalog(appA, appB)),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = persistence,
+            engineScope = syncScope,
+        )
+        engine.hydrate()
+
+        var nextRunningSnap = RunningTasksSnapshot(
+            runningPackages = setOf(appA),
+            taskIdsByPackage = mapOf(appA to 101),
+            topTaskPackage = appA,
+            capturedAtUptimeMs = 500L,
+        )
+        val fakePriv = object : PrivilegedController {
+            override val capabilityState: PrivilegedCapabilityState = PrivilegedCapabilityState.ShizukuReady
+            override val isForceCloseSupported: Boolean = true
+            override fun launchApp(packageName: String): LaunchAppResult = LaunchAppResult.Launched(true)
+            override fun launchAppAdjacent(packageName: String): LaunchAppResult = LaunchAppResult.Launched(true)
+            override fun queryRunningPackages(): Set<String> = nextRunningSnap.runningPackages
+            override fun queryRunningTasksSnapshot(): RunningTasksSnapshot = nextRunningSnap
+            override fun closeApp(packageName: String, taskId: Int?): CloseAppResult =
+                CloseAppResult.UnsupportedInStandardMode(packageName)
+        }
+
+        val diagnosticsFlow = MutableStateFlow(ShizukuDiagnosticsSnapshot())
+        val externalSignals = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+        var sessionValid = true
+
+        val syncJob = PrivilegedMruSyncCoordinator.start(
+            scope = syncScope,
+            ioDispatcher = testDispatcher,
+            mruEngine = engine,
+            privilegedController = fakePriv,
+            diagnosticsFlow = diagnosticsFlow,
+            externalRefreshSignals = externalSignals,
+            isSessionValid = { sessionValid },
+        )
+
+        // 1. Starts StandardOnly -> zero running indicators
+        advanceUntilIdle()
+        assertTrue(engine.state.value.leftSwitcherItems.none { it.isRunningInMemory || it.taskId != null })
+
+        // 2. Transition -> ShizukuReady wakes coordinator and hydrates 4B taskId / isRunningInMemory
+        diagnosticsFlow.value = ShizukuDiagnosticsSnapshot(
+            shizukuEnabled = true,
+            capabilityState = PrivilegedCapabilityState.ShizukuReady,
+        )
+        advanceUntilIdle()
+        val readyItemA = engine.state.value.leftSwitcherItems.first { it.packageName == appA }
+        val readyItemB = engine.state.value.leftSwitcherItems.first { it.packageName == appB }
+        assertTrue(readyItemA.isRunningInMemory)
+        assertEquals(101, readyItemA.taskId)
+        assertFalse(readyItemB.isRunningInMemory)
+
+        // 3. External refresh signal updates 4B metadata
+        nextRunningSnap = RunningTasksSnapshot(
+            runningPackages = setOf(appA, appB),
+            taskIdsByPackage = mapOf(appA to 101, appB to 202),
+            topTaskPackage = appB,
+            capturedAtUptimeMs = 2_600L,
+        )
+        assertTrue(externalSignals.tryEmit(Unit))
+        advanceUntilIdle()
+        assertEquals(202, engine.state.value.leftSwitcherItems.first { it.packageName == appB }.taskId)
+
+        // 4. Leaving ShizukuReady (e.g. Circuit Breaker -> Degraded) clears running indicators immediately
+        diagnosticsFlow.value = ShizukuDiagnosticsSnapshot(
+            shizukuEnabled = true,
+            capabilityState = PrivilegedCapabilityState.Degraded("binder_dead"),
+            isCircuitBreakerOpen = true,
+        )
+        advanceUntilIdle()
+        assertTrue(engine.state.value.leftSwitcherItems.none { it.isRunningInMemory || it.taskId != null })
+
+        // 5. Recover -> ShizukuReady then opt-out -> StandardOnly also clears immediately
+        diagnosticsFlow.value = ShizukuDiagnosticsSnapshot(
+            shizukuEnabled = true,
+            capabilityState = PrivilegedCapabilityState.ShizukuReady,
+        )
+        advanceUntilIdle()
+        assertTrue(engine.state.value.leftSwitcherItems.any { it.isRunningInMemory })
+
+        diagnosticsFlow.value = ShizukuDiagnosticsSnapshot(
+            shizukuEnabled = false,
+            capabilityState = PrivilegedCapabilityState.StandardOnly,
+        )
+        advanceUntilIdle()
+        assertTrue(engine.state.value.leftSwitcherItems.none { it.isRunningInMemory || it.taskId != null })
+
+        sessionValid = false
+        syncJob.cancelAndJoin()
+        syncSupervisor.cancelAndJoin()
         engine.close()
     }
 }

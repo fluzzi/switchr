@@ -216,4 +216,10 @@ class StandardControllerTest {
             startedActivityCalls,
         )
     }
+
+    @Test
+    fun launchFlagsMatchShizukuControllerPrivilegedConstants() {
+        assertEquals(StandardController.LAUNCH_FLAGS, ShizukuController.LAUNCH_FLAGS)
+        assertEquals(StandardController.ADJACENT_LAUNCH_FLAGS, ShizukuController.ADJACENT_LAUNCH_FLAGS)
+    }
 }

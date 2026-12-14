@@ -502,6 +502,13 @@ object SwitcherLivePreviewModel {
         val activeSlidePreviewItem: SwitcherItemModel? = null,
         val visibleSlidebarMruWindow: List<SwitcherItemModel> = emptyList(),
         val highlightedVisibleMruIndex: Int = -1,
+        val slideCardScale: Float = SwitcherConfig.DEFAULT_SLIDE_CARD_SCALE,
+        val slideIconScale: Float = SwitcherConfig.DEFAULT_SLIDE_ICON_SCALE,
+        val slideTextScale: Float = SwitcherConfig.DEFAULT_SLIDE_TEXT_SCALE,
+        val slidebarWidthScale: Float = SwitcherConfig.DEFAULT_SLIDEBAR_WIDTH_SCALE,
+        val slidebarMaxHeightFraction: Float = SwitcherConfig.DEFAULT_SLIDEBAR_MAX_HEIGHT_FRACTION,
+        val slidebarItemScale: Float = SwitcherConfig.DEFAULT_SLIDEBAR_ITEM_SCALE,
+        val slidebarTextScale: Float = SwitcherConfig.DEFAULT_SLIDEBAR_TEXT_SCALE,
     )
 
     private val fallbackItems: List<SwitcherItemModel> = java.util.List.of(
@@ -606,6 +613,13 @@ object SwitcherLivePreviewModel {
             activeSlidePreviewItem = activeSlideItem,
             visibleSlidebarMruWindow = visibleWindow,
             highlightedVisibleMruIndex = highlightedIdx,
+            slideCardScale = config.slideCardScale,
+            slideIconScale = config.slideIconScale,
+            slideTextScale = config.slideTextScale,
+            slidebarWidthScale = config.slidebarWidthScale,
+            slidebarMaxHeightFraction = config.slidebarMaxHeightFraction,
+            slidebarItemScale = config.slidebarItemScale,
+            slidebarTextScale = config.slidebarTextScale,
         )
     }
 }

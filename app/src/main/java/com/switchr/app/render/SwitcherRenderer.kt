@@ -52,6 +52,13 @@ class SwitcherConfig private constructor(
     val slidebarTransitionAnimationEnabled: Boolean,
     val slidebarHomeButtonEnabled: Boolean,
     val thumbAnchorEnabled: Boolean,
+    val slideCardScale: Float,
+    val slideIconScale: Float,
+    val slideTextScale: Float,
+    val slidebarWidthScale: Float,
+    val slidebarMaxHeightFraction: Float,
+    val slidebarItemScale: Float,
+    val slidebarTextScale: Float,
 ) {
     init {
         require(overlayOpacity.isFinite() && overlayOpacity in MIN_OVERLAY_OPACITY..MAX_OVERLAY_OPACITY) {
@@ -59,6 +66,31 @@ class SwitcherConfig private constructor(
         }
         require(slidebarDwellMs in MIN_SLIDEBAR_DWELL_MS..MAX_SLIDEBAR_DWELL_MS) {
             "slidebarDwellMs ($slidebarDwellMs) must be in $MIN_SLIDEBAR_DWELL_MS..$MAX_SLIDEBAR_DWELL_MS"
+        }
+        require(slideCardScale.isFinite() && slideCardScale in MIN_SLIDE_CARD_SCALE..MAX_SLIDE_CARD_SCALE) {
+            "slideCardScale ($slideCardScale) must be finite and in $MIN_SLIDE_CARD_SCALE..$MAX_SLIDE_CARD_SCALE"
+        }
+        require(slideIconScale.isFinite() && slideIconScale in MIN_SLIDE_ICON_SCALE..MAX_SLIDE_ICON_SCALE) {
+            "slideIconScale ($slideIconScale) must be finite and in $MIN_SLIDE_ICON_SCALE..$MAX_SLIDE_ICON_SCALE"
+        }
+        require(slideTextScale.isFinite() && slideTextScale in MIN_SLIDE_TEXT_SCALE..MAX_SLIDE_TEXT_SCALE) {
+            "slideTextScale ($slideTextScale) must be finite and in $MIN_SLIDE_TEXT_SCALE..$MAX_SLIDE_TEXT_SCALE"
+        }
+        require(slidebarWidthScale.isFinite() && slidebarWidthScale in MIN_SLIDEBAR_WIDTH_SCALE..MAX_SLIDEBAR_WIDTH_SCALE) {
+            "slidebarWidthScale ($slidebarWidthScale) must be finite and in $MIN_SLIDEBAR_WIDTH_SCALE..$MAX_SLIDEBAR_WIDTH_SCALE"
+        }
+        require(
+            slidebarMaxHeightFraction.isFinite() &&
+                slidebarMaxHeightFraction in MIN_SLIDEBAR_MAX_HEIGHT_FRACTION..MAX_SLIDEBAR_MAX_HEIGHT_FRACTION,
+        ) {
+            "slidebarMaxHeightFraction ($slidebarMaxHeightFraction) must be finite and in " +
+                "$MIN_SLIDEBAR_MAX_HEIGHT_FRACTION..$MAX_SLIDEBAR_MAX_HEIGHT_FRACTION"
+        }
+        require(slidebarItemScale.isFinite() && slidebarItemScale in MIN_SLIDEBAR_ITEM_SCALE..MAX_SLIDEBAR_ITEM_SCALE) {
+            "slidebarItemScale ($slidebarItemScale) must be finite and in $MIN_SLIDEBAR_ITEM_SCALE..$MAX_SLIDEBAR_ITEM_SCALE"
+        }
+        require(slidebarTextScale.isFinite() && slidebarTextScale in MIN_SLIDEBAR_TEXT_SCALE..MAX_SLIDEBAR_TEXT_SCALE) {
+            "slidebarTextScale ($slidebarTextScale) must be finite and in $MIN_SLIDEBAR_TEXT_SCALE..$MAX_SLIDEBAR_TEXT_SCALE"
         }
     }
 
@@ -75,6 +107,13 @@ class SwitcherConfig private constructor(
         slidebarTransitionAnimationEnabled: Boolean = this.slidebarTransitionAnimationEnabled,
         slidebarHomeButtonEnabled: Boolean = this.slidebarHomeButtonEnabled,
         thumbAnchorEnabled: Boolean = this.thumbAnchorEnabled,
+        slideCardScale: Float = this.slideCardScale,
+        slideIconScale: Float = this.slideIconScale,
+        slideTextScale: Float = this.slideTextScale,
+        slidebarWidthScale: Float = this.slidebarWidthScale,
+        slidebarMaxHeightFraction: Float = this.slidebarMaxHeightFraction,
+        slidebarItemScale: Float = this.slidebarItemScale,
+        slidebarTextScale: Float = this.slidebarTextScale,
     ): SwitcherConfig = invoke(
         slidePreset = slidePreset,
         swipeDownAction = swipeDownAction,
@@ -88,6 +127,13 @@ class SwitcherConfig private constructor(
         slidebarTransitionAnimationEnabled = slidebarTransitionAnimationEnabled,
         slidebarHomeButtonEnabled = slidebarHomeButtonEnabled,
         thumbAnchorEnabled = thumbAnchorEnabled,
+        slideCardScale = slideCardScale,
+        slideIconScale = slideIconScale,
+        slideTextScale = slideTextScale,
+        slidebarWidthScale = slidebarWidthScale,
+        slidebarMaxHeightFraction = slidebarMaxHeightFraction,
+        slidebarItemScale = slidebarItemScale,
+        slidebarTextScale = slidebarTextScale,
     )
 
     override fun equals(other: Any?): Boolean {
@@ -104,7 +150,14 @@ class SwitcherConfig private constructor(
             dynamicAppAccentEnabled == other.dynamicAppAccentEnabled &&
             slidebarTransitionAnimationEnabled == other.slidebarTransitionAnimationEnabled &&
             slidebarHomeButtonEnabled == other.slidebarHomeButtonEnabled &&
-            thumbAnchorEnabled == other.thumbAnchorEnabled
+            thumbAnchorEnabled == other.thumbAnchorEnabled &&
+            slideCardScale == other.slideCardScale &&
+            slideIconScale == other.slideIconScale &&
+            slideTextScale == other.slideTextScale &&
+            slidebarWidthScale == other.slidebarWidthScale &&
+            slidebarMaxHeightFraction == other.slidebarMaxHeightFraction &&
+            slidebarItemScale == other.slidebarItemScale &&
+            slidebarTextScale == other.slidebarTextScale
     }
 
     override fun hashCode(): Int {
@@ -120,6 +173,13 @@ class SwitcherConfig private constructor(
         result = 31 * result + slidebarTransitionAnimationEnabled.hashCode()
         result = 31 * result + slidebarHomeButtonEnabled.hashCode()
         result = 31 * result + thumbAnchorEnabled.hashCode()
+        result = 31 * result + slideCardScale.hashCode()
+        result = 31 * result + slideIconScale.hashCode()
+        result = 31 * result + slideTextScale.hashCode()
+        result = 31 * result + slidebarWidthScale.hashCode()
+        result = 31 * result + slidebarMaxHeightFraction.hashCode()
+        result = 31 * result + slidebarItemScale.hashCode()
+        result = 31 * result + slidebarTextScale.hashCode()
         return result
     }
 
@@ -131,7 +191,11 @@ class SwitcherConfig private constructor(
             "dynamicAppAccentEnabled=$dynamicAppAccentEnabled, " +
             "slidebarTransitionAnimationEnabled=$slidebarTransitionAnimationEnabled, " +
             "slidebarHomeButtonEnabled=$slidebarHomeButtonEnabled, " +
-            "thumbAnchorEnabled=$thumbAnchorEnabled)"
+            "thumbAnchorEnabled=$thumbAnchorEnabled, slideCardScale=$slideCardScale, " +
+            "slideIconScale=$slideIconScale, slideTextScale=$slideTextScale, " +
+            "slidebarWidthScale=$slidebarWidthScale, " +
+            "slidebarMaxHeightFraction=$slidebarMaxHeightFraction, " +
+            "slidebarItemScale=$slidebarItemScale, slidebarTextScale=$slidebarTextScale)"
 
     companion object {
         const val MIN_OVERLAY_OPACITY: Float = 0.40f
@@ -140,6 +204,34 @@ class SwitcherConfig private constructor(
         const val MIN_SLIDEBAR_DWELL_MS: Long = 180L
         const val MAX_SLIDEBAR_DWELL_MS: Long = 800L
         const val DEFAULT_SLIDEBAR_DWELL_MS: Long = 320L
+
+        const val MIN_SLIDE_CARD_SCALE: Float = 0.70f
+        const val MAX_SLIDE_CARD_SCALE: Float = 1.40f
+        const val DEFAULT_SLIDE_CARD_SCALE: Float = 1.0f
+
+        const val MIN_SLIDE_ICON_SCALE: Float = 0.70f
+        const val MAX_SLIDE_ICON_SCALE: Float = 1.35f
+        const val DEFAULT_SLIDE_ICON_SCALE: Float = 1.0f
+
+        const val MIN_SLIDE_TEXT_SCALE: Float = 0.75f
+        const val MAX_SLIDE_TEXT_SCALE: Float = 1.40f
+        const val DEFAULT_SLIDE_TEXT_SCALE: Float = 1.0f
+
+        const val MIN_SLIDEBAR_WIDTH_SCALE: Float = 0.75f
+        const val MAX_SLIDEBAR_WIDTH_SCALE: Float = 1.40f
+        const val DEFAULT_SLIDEBAR_WIDTH_SCALE: Float = 1.0f
+
+        const val MIN_SLIDEBAR_MAX_HEIGHT_FRACTION: Float = 0.45f
+        const val MAX_SLIDEBAR_MAX_HEIGHT_FRACTION: Float = 0.92f
+        const val DEFAULT_SLIDEBAR_MAX_HEIGHT_FRACTION: Float = 0.78f
+
+        const val MIN_SLIDEBAR_ITEM_SCALE: Float = 0.75f
+        const val MAX_SLIDEBAR_ITEM_SCALE: Float = 1.35f
+        const val DEFAULT_SLIDEBAR_ITEM_SCALE: Float = 1.0f
+
+        const val MIN_SLIDEBAR_TEXT_SCALE: Float = 0.75f
+        const val MAX_SLIDEBAR_TEXT_SCALE: Float = 1.40f
+        const val DEFAULT_SLIDEBAR_TEXT_SCALE: Float = 1.0f
 
         operator fun invoke(
             slidePreset: SlideVisualPreset = SlideVisualPreset.MATERIAL_YOU_TONAL,
@@ -154,6 +246,13 @@ class SwitcherConfig private constructor(
             slidebarTransitionAnimationEnabled: Boolean = true,
             slidebarHomeButtonEnabled: Boolean = true,
             thumbAnchorEnabled: Boolean = true,
+            slideCardScale: Float = DEFAULT_SLIDE_CARD_SCALE,
+            slideIconScale: Float = DEFAULT_SLIDE_ICON_SCALE,
+            slideTextScale: Float = DEFAULT_SLIDE_TEXT_SCALE,
+            slidebarWidthScale: Float = DEFAULT_SLIDEBAR_WIDTH_SCALE,
+            slidebarMaxHeightFraction: Float = DEFAULT_SLIDEBAR_MAX_HEIGHT_FRACTION,
+            slidebarItemScale: Float = DEFAULT_SLIDEBAR_ITEM_SCALE,
+            slidebarTextScale: Float = DEFAULT_SLIDEBAR_TEXT_SCALE,
         ): SwitcherConfig = SwitcherConfig(
             slidePreset = slidePreset,
             swipeDownAction = swipeDownAction,
@@ -167,6 +266,13 @@ class SwitcherConfig private constructor(
             slidebarTransitionAnimationEnabled = slidebarTransitionAnimationEnabled,
             slidebarHomeButtonEnabled = slidebarHomeButtonEnabled,
             thumbAnchorEnabled = thumbAnchorEnabled,
+            slideCardScale = slideCardScale,
+            slideIconScale = slideIconScale,
+            slideTextScale = slideTextScale,
+            slidebarWidthScale = slidebarWidthScale,
+            slidebarMaxHeightFraction = slidebarMaxHeightFraction,
+            slidebarItemScale = slidebarItemScale,
+            slidebarTextScale = slidebarTextScale,
         )
     }
 }

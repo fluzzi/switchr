@@ -25,6 +25,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -41,6 +42,8 @@ import androidx.compose.ui.unit.dp
 import com.switchr.app.R
 import com.switchr.app.mru.UsageStatsPermissionState
 import com.switchr.app.privileged.PrivilegedCapabilityState
+import com.switchr.app.privileged.ShizukuDiagnosticsSnapshot
+import com.switchr.app.privileged.ShizukuPermissionStatus
 import com.switchr.app.service.ServiceConnectionState
 
 @Composable
@@ -48,6 +51,10 @@ fun OnboardingSheet(
     connectionState: ServiceConnectionState,
     usageStatsPermission: UsageStatsPermissionState,
     privilegedCapability: PrivilegedCapabilityState,
+    shizukuDiagnostics: ShizukuDiagnosticsSnapshot = ShizukuDiagnosticsSnapshot(),
+    onSetShizukuEnabled: (Boolean) -> Unit = {},
+    onRequestShizukuPermission: () -> Unit = {},
+    onResetShizukuCircuitBreaker: () -> Unit = {},
     onOpenAppDetailsSettings: () -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
     onOpenUsageAccessSettings: () -> Unit,
@@ -269,6 +276,21 @@ fun OnboardingSheet(
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.shizuku_toggle_opt_in),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Switch(
+                                    checked = shizukuDiagnostics.shizukuEnabled,
+                                    onCheckedChange = onSetShizukuEnabled,
+                                )
+                            }
                             val capText = when (privilegedCapability) {
                                 PrivilegedCapabilityState.StandardOnly ->
                                     stringResource(R.string.onboarding_shizuku_status_standard)
@@ -285,6 +307,25 @@ fun OnboardingSheet(
                                 style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.primary,
                             )
+                            if (shizukuDiagnostics.shizukuEnabled &&
+                                shizukuDiagnostics.isBinderAlive &&
+                                shizukuDiagnostics.permissionStatus == ShizukuPermissionStatus.PERMISSION_REQUIRED
+                            ) {
+                                FilledTonalButton(
+                                    onClick = onRequestShizukuPermission,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(stringResource(R.string.shizuku_btn_request_permission))
+                                }
+                            }
+                            if (shizukuDiagnostics.isCircuitBreakerOpen) {
+                                OutlinedButton(
+                                    onClick = onResetShizukuCircuitBreaker,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(stringResource(R.string.shizuku_btn_reset_breaker))
+                                }
+                            }
                         }
                     }
                 }

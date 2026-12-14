@@ -65,6 +65,8 @@ import com.switchr.app.iconpack.NormalizedComponent
 import com.switchr.app.mru.LaunchableAppInfo
 import com.switchr.app.mru.MruRuntimeSnapshot
 import com.switchr.app.mru.SystemGlobalAction
+import com.switchr.app.privileged.ShizukuDiagnosticsSnapshot
+import com.switchr.app.privileged.ShizukuPermissionStatus
 import com.switchr.app.render.SwitcherTelemetryState
 import com.switchr.app.trigger.EdgeTriggerConfig
 import com.switchr.app.trigger.EdgeTriggerDiagnosticsState
@@ -85,6 +87,11 @@ fun IconPacksAndDiagnosticsScreen(
     triggerDiagnostics: EdgeTriggerDiagnosticsState,
     switcherTelemetry: SwitcherTelemetryState,
     serviceConnected: Boolean,
+    shizukuDiagnostics: ShizukuDiagnosticsSnapshot = ShizukuDiagnosticsSnapshot(),
+    onSetShizukuEnabled: (Boolean) -> Unit = {},
+    onRequestShizukuPermission: () -> Unit = {},
+    onResetShizukuCircuitBreaker: () -> Unit = {},
+    onRefreshShizukuDiagnostics: () -> Unit = {},
     onSelectIconPack: (String?) -> Unit,
     onRescanPacks: () -> Unit,
     onSetMonochromeFallback: (Boolean) -> Unit,
@@ -284,6 +291,114 @@ fun IconPacksAndDiagnosticsScreen(
                     onForceSystem = onForceSystemOverride,
                     onClear = onClearOverride,
                 )
+            }
+        }
+
+        // 2B. Shizuku Optional Mode (4A-4C + Circuit Breaker)
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.shizuku_section_title),
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.shizuku_toggle_opt_in),
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Switch(
+                            checked = shizukuDiagnostics.shizukuEnabled,
+                            onCheckedChange = onSetShizukuEnabled,
+                        )
+                    }
+
+                    Text(
+                        text = stringResource(
+                            R.string.shizuku_status_manager_label,
+                            if (shizukuDiagnostics.isManagerInstalled) yesLabel else noLabel,
+                            if (shizukuDiagnostics.isBinderAlive) yesLabel else noLabel,
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+
+                    val permLabelRes = when (shizukuDiagnostics.permissionStatus) {
+                        ShizukuPermissionStatus.NOT_INSTALLED -> R.string.shizuku_status_perm_not_installed
+                        ShizukuPermissionStatus.BINDER_NOT_RUNNING -> R.string.shizuku_status_perm_binder_dead
+                        ShizukuPermissionStatus.PERMISSION_REQUIRED -> R.string.shizuku_status_perm_required
+                        ShizukuPermissionStatus.GRANTED -> R.string.shizuku_status_perm_granted
+                    }
+                    Text(
+                        text = stringResource(permLabelRes),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (shizukuDiagnostics.permissionStatus == ShizukuPermissionStatus.GRANTED) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+
+                    Text(
+                        text = stringResource(
+                            R.string.shizuku_status_backend,
+                            shizukuDiagnostics.activeBackend.name,
+                            shizukuDiagnostics.cachedRunningAppCount,
+                            if (shizukuDiagnostics.removeTaskSupported) yesLabel else noLabel,
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+
+                    Text(
+                        text = if (shizukuDiagnostics.isCircuitBreakerOpen) {
+                            stringResource(
+                                R.string.shizuku_circuit_open,
+                                shizukuDiagnostics.circuitTripCount,
+                                shizukuDiagnostics.circuitTripReason ?: noneLabel,
+                            )
+                        } else {
+                            stringResource(
+                                R.string.shizuku_circuit_closed,
+                                shizukuDiagnostics.circuitTripCount,
+                            )
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (shizukuDiagnostics.isCircuitBreakerOpen) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (shizukuDiagnostics.shizukuEnabled &&
+                            shizukuDiagnostics.isBinderAlive &&
+                            shizukuDiagnostics.permissionStatus == ShizukuPermissionStatus.PERMISSION_REQUIRED
+                        ) {
+                            FilledTonalButton(onClick = onRequestShizukuPermission) {
+                                Text(stringResource(R.string.shizuku_btn_request_permission))
+                            }
+                        }
+                        if (shizukuDiagnostics.isCircuitBreakerOpen) {
+                            OutlinedButton(onClick = onResetShizukuCircuitBreaker) {
+                                Text(stringResource(R.string.shizuku_btn_reset_breaker))
+                            }
+                        }
+                        OutlinedButton(onClick = onRefreshShizukuDiagnostics) {
+                            Text(stringResource(R.string.shizuku_btn_refresh))
+                        }
+                    }
+                }
             }
         }
 
