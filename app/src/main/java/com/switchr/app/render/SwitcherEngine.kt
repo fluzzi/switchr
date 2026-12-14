@@ -352,6 +352,7 @@ object SlideCardGeometryMath {
 object SlidebarGeometryMath {
     const val CAPSULE_EDGE_MARGIN_DP: Float = 12f
     const val CAPSULE_WIDTH_DP: Float = 76f
+    const val LATCHED_CAPSULE_WIDTH_DP: Float = 216f
     const val CAPSULE_PADDING_VERTICAL_DP: Float = 10f
     const val ITEM_SLOT_HEIGHT_DP: Float = 64f
     const val SECTION_DIVIDER_HEIGHT_DP: Float = 9f
@@ -392,13 +393,20 @@ object SlidebarGeometryMath {
         screenBounds: ScreenRect,
         density: Float,
         mruAnchorItemIndex: Int = -1,
+        isLatched: Boolean = false,
     ): SlidebarLayoutMetrics {
         val safeDensity = if (density.isFinite() && density > 0f) density else 1f
         val itemSlotHeightPx = ITEM_SLOT_HEIGHT_DP * safeDensity
         val dividerHeightPx = SECTION_DIVIDER_HEIGHT_DP * safeDensity
         val paddingPx = CAPSULE_PADDING_VERTICAL_DP * safeDensity
         val homeFooterHeightPx = HOME_FOOTER_HEIGHT_DP * safeDensity
-        val capsuleWidthPx = CAPSULE_WIDTH_DP * safeDensity
+        val narrowWidthPx = CAPSULE_WIDTH_DP * safeDensity
+        val availableWidthPx = (screenBounds.width.toFloat() - 24f * safeDensity).coerceAtLeast(narrowWidthPx)
+        val capsuleWidthPx = if (isLatched) {
+            minOf(LATCHED_CAPSULE_WIDTH_DP * safeDensity, availableWidthPx)
+        } else {
+            narrowWidthPx
+        }
         val edgeMarginPx = CAPSULE_EDGE_MARGIN_DP * safeDensity
 
         val capsuleLeftPx: Float
@@ -566,6 +574,7 @@ object SlidebarGeometryMath {
             density = safeDensity,
             isCircular = false,
             cycleHeightPx = 0f,
+            isLatched = isLatched,
             mruAnchorItemIndex = resolvedMruAnchorItemIndex,
             midMruDisplayPos = midPos,
             initialScrollOffsetPx = initialScrollOffsetPx,
@@ -610,6 +619,7 @@ data class SlidebarLayoutMetrics(
     val density: Float = 1f,
     val isCircular: Boolean = false,
     val cycleHeightPx: Float = 0f,
+    val isLatched: Boolean = false,
     val mruAnchorItemIndex: Int = -1,
     val midMruDisplayPos: Int = 0,
     val initialScrollOffsetPx: Float = 0f,
@@ -651,6 +661,7 @@ data class SlidebarLayoutMetrics(
             density == other.density &&
             isCircular == other.isCircular &&
             cycleHeightPx == other.cycleHeightPx &&
+            isLatched == other.isLatched &&
             mruAnchorItemIndex == other.mruAnchorItemIndex &&
             midMruDisplayPos == other.midMruDisplayPos &&
             initialScrollOffsetPx == other.initialScrollOffsetPx &&
@@ -669,6 +680,7 @@ data class SlidebarLayoutMetrics(
         result = 31 * result + mruCount
         result = 31 * result + hasDivider.hashCode()
         result = 31 * result + bottomUpOrder.hashCode()
+        result = 31 * result + isLatched.hashCode()
         result = 31 * result + mruAnchorItemIndex
         result = 31 * result + pinnedItemIndices.contentHashCode()
         result = 31 * result + rotatedMruItemIndices.contentHashCode()
@@ -718,6 +730,8 @@ internal class SlidebarScrollEngine(
         private set
 
     private var overscrollPx: Float = 0f
+    private var lastEdge: EdgeSide = EdgeSide.LEFT
+    private var lastScreenBounds: ScreenRect = ScreenRect.EMPTY
     private var latchedDownX: Float = 0f
     private var latchedDownY: Float = 0f
     private var latchedLastMoveY: Float = 0f
@@ -736,6 +750,8 @@ internal class SlidebarScrollEngine(
     fun reset() {
         scrollerPort.forceFinished(true)
         metrics = SlidebarLayoutMetrics()
+        lastEdge = EdgeSide.LEFT
+        lastScreenBounds = ScreenRect.EMPTY
         scrollOffsetPx = 0f
         overscrollPx = 0f
         topOverscrollPull = 0f
@@ -758,7 +774,10 @@ internal class SlidebarScrollEngine(
         density: Float,
         resetScroll: Boolean,
         mruAnchorItemIndex: Int = -1,
+        isLatched: Boolean = isLatchedInteractive,
     ) {
+        lastEdge = edge
+        lastScreenBounds = screenBounds
         val next = SlidebarGeometryMath.computeMetrics(
             edge = edge,
             items = items,
@@ -767,6 +786,7 @@ internal class SlidebarScrollEngine(
             screenBounds = screenBounds,
             density = density,
             mruAnchorItemIndex = mruAnchorItemIndex,
+            isLatched = isLatched,
         )
         metrics = next
         if (resetScroll) {
@@ -790,6 +810,7 @@ internal class SlidebarScrollEngine(
     }
 
     fun setLatchedInteractive(latched: Boolean) {
+        val prevLatched = isLatchedInteractive
         isLatchedInteractive = latched
         if (latched) {
             autoScrollVelocityPxPerSec = 0f
@@ -797,6 +818,43 @@ internal class SlidebarScrollEngine(
         } else {
             latchedTouchActive = false
             latchedIsDragging = false
+        }
+        val m = metrics
+        if ((prevLatched != latched || m.isLatched != latched) && m.capsuleRightPx > m.capsuleLeftPx) {
+            val d = m.density
+            val narrowWidthPx = SlidebarGeometryMath.CAPSULE_WIDTH_DP * d
+            val edgeMarginPx = SlidebarGeometryMath.CAPSULE_EDGE_MARGIN_DP * d
+            val boundsLeft = lastScreenBounds.left.toFloat()
+            val boundsRight = if (lastScreenBounds.width > 0) {
+                lastScreenBounds.right.toFloat()
+            } else {
+                m.capsuleRightPx + edgeMarginPx
+            }
+            val boundsW = if (lastScreenBounds.width > 0) {
+                lastScreenBounds.width.toFloat()
+            } else {
+                (boundsRight - boundsLeft).coerceAtLeast(narrowWidthPx + 24f * d)
+            }
+            val targetWidthPx = if (latched) {
+                val availableWidthPx = (boundsW - 24f * d).coerceAtLeast(narrowWidthPx)
+                minOf(SlidebarGeometryMath.LATCHED_CAPSULE_WIDTH_DP * d, availableWidthPx)
+            } else {
+                narrowWidthPx
+            }
+            val newLeft: Float
+            val newRight: Float
+            if (lastEdge == EdgeSide.LEFT) {
+                newLeft = boundsLeft + edgeMarginPx
+                newRight = newLeft + targetWidthPx
+            } else {
+                newRight = boundsRight - edgeMarginPx
+                newLeft = (newRight - targetWidthPx).coerceAtLeast(boundsLeft)
+            }
+            metrics = m.copy(
+                capsuleLeftPx = newLeft,
+                capsuleRightPx = newRight,
+                isLatched = latched,
+            )
         }
     }
 
@@ -1661,7 +1719,7 @@ class SwitcherStateMachine(
                     wallContactRearmed = true
                 }
 
-                // Fixed 1/4 top and bottom screen vertical bands with 48 dp origin guard.
+                // Asymmetric 1/3 top and 1/5 bottom screen vertical bands with reachability-clamped 48 dp origin guard.
                 syncVerticalActionForMove(
                     rawY = rawY,
                     eventTimeMs = eventTimeMs,
@@ -2040,6 +2098,7 @@ class SwitcherStateMachine(
             density = density,
             resetScroll = false,
             mruAnchorItemIndex = remappedMruAnchor,
+            isLatched = slidebarScrollEngine.isLatchedInteractive,
         )
         publishRenderAndTelemetry(counter = null)
     }
@@ -2072,6 +2131,7 @@ class SwitcherStateMachine(
                 density = density,
                 resetScroll = prevBottomUp != config.bottomUpOrder,
                 mruAnchorItemIndex = slidebarScrollEngine.metrics.mruAnchorItemIndex,
+                isLatched = slidebarScrollEngine.isLatchedInteractive,
             )
             publishRenderAndTelemetry(counter = null)
         }
@@ -2182,6 +2242,7 @@ class SwitcherStateMachine(
             density = density,
             resetScroll = true,
             mruAnchorItemIndex = resolveMruAnchorItemIndex(gestureItems, selectedIndex),
+            isLatched = latched,
         )
         slidebarScrollEngine.setLatchedInteractive(latched)
         stopFrameClock()
@@ -2301,23 +2362,30 @@ class SwitcherStateMachine(
     }
 
     private fun topZoneBottomPx(): Float =
-        screenBounds.top + screenBounds.height * VERTICAL_ZONE_SCREEN_FRACTION
+        screenBounds.top + screenBounds.height * VERTICAL_UP_SCREEN_FRACTION
 
     private fun bottomZoneTopPx(): Float =
-        screenBounds.bottom - screenBounds.height * VERTICAL_ZONE_SCREEN_FRACTION
+        screenBounds.bottom - screenBounds.height * VERTICAL_DOWN_SCREEN_FRACTION
 
     private fun updateVerticalOriginGuard(rawY: Float) {
         if (!rawY.isFinite()) return
         val topBoundary = topZoneBottomPx()
         val bottomBoundary = bottomZoneTopPx()
-        val pushPx = dpToPx(VERTICAL_ORIGIN_GUARD_PUSH_DP)
         if (verticalUpOriginGuarded) {
-            if (rawY >= topBoundary || (verticalGuardOriginY - rawY) >= pushPx) {
+            val effectiveUpPushPx = minOf(
+                dpToPx(VERTICAL_ORIGIN_GUARD_PUSH_DP),
+                (verticalGuardOriginY - (screenBounds.top + dpToPx(12f))).coerceAtLeast(dpToPx(16f)),
+            )
+            if (rawY >= topBoundary || (verticalGuardOriginY - rawY) >= effectiveUpPushPx) {
                 verticalUpOriginGuarded = false
             }
         }
         if (verticalDownOriginGuarded) {
-            if (rawY <= bottomBoundary || (rawY - verticalGuardOriginY) >= pushPx) {
+            val effectiveDownPushPx = minOf(
+                dpToPx(VERTICAL_ORIGIN_GUARD_PUSH_DP),
+                ((screenBounds.bottom - dpToPx(12f)) - verticalGuardOriginY).coerceAtLeast(dpToPx(16f)),
+            )
+            if (rawY <= bottomBoundary || (rawY - verticalGuardOriginY) >= effectiveDownPushPx) {
                 verticalDownOriginGuarded = false
             }
         }
@@ -2397,7 +2465,8 @@ class SwitcherStateMachine(
         const val DWELL_COMPLETE_MS: Long = 320L
         const val DWELL_PRE_MORPH_TARGET: Float = 0.38f
         const val LIVE_SWITCH_DEBOUNCE_MS: Long = 110L
-        const val VERTICAL_ZONE_SCREEN_FRACTION: Float = 0.25f
+        const val VERTICAL_UP_SCREEN_FRACTION: Float = 1f / 3f
+        const val VERTICAL_DOWN_SCREEN_FRACTION: Float = 0.20f
         const val VERTICAL_ORIGIN_GUARD_PUSH_DP: Float = 48f
         const val VERTICAL_HAPTIC_REARM_MARGIN_DP: Float = 6f
         const val SLIDEBAR_SCRUB_SLOP_DP: Float = 16f

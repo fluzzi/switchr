@@ -585,8 +585,8 @@ class SwitcherEngineTest {
         assertTrue(h.stateMachine.isLatchedInteractive)
         assertTrue(h.renderer.isOverlayInteractive)
 
-        // Tap outside capsule -> cancels cleanly
-        assertTrue(h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, 600f, 1200f, 1100L))
+        // Tap outside expanded 216 dp capsule (12..228 dp) -> cancels cleanly
+        assertTrue(h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, dp(240f), 1200f, 1100L))
         assertEquals(SwitcherGesturePhase.IDLE, h.stateMachine.phase)
         assertFalse(h.renderer.isOverlayInteractive)
 
@@ -1686,10 +1686,10 @@ class SwitcherEngineTest {
         val items = sampleItems(4)
         val snap = mruSnapshot(items, foreground = "com.app.item0", quickSwitchTarget = items[1])
         val liveDefaultCfg = SwitcherConfig(liveSwitchingEnabled = true, quickFlipEnabled = false)
-        val topZoneBottom = pixel9Screen.top + pixel9Screen.height * SwitcherStateMachine.VERTICAL_ZONE_SCREEN_FRACTION
-        val bottomZoneTop = pixel9Screen.bottom - pixel9Screen.height * SwitcherStateMachine.VERTICAL_ZONE_SCREEN_FRACTION
+        val topZoneBottom = pixel9Screen.top + pixel9Screen.height * SwitcherStateMachine.VERTICAL_UP_SCREEN_FRACTION
+        val bottomZoneTop = pixel9Screen.bottom - pixel9Screen.height * SwitcherStateMachine.VERTICAL_DOWN_SCREEN_FRACTION
 
-        // 1. Inside central 50% neutral band [topZoneBottom .. bottomZoneTop] -> activeVerticalActionPreview == NONE and release commits App_1
+        // 1. Inside central neutral band [topZoneBottom .. bottomZoneTop] -> activeVerticalActionPreview == NONE and release commits App_1
         h.stateMachine.onEdgeTouchDown(
             EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 1000L, pixel9Screen, pixel9Density, snap, emptySet(), liveDefaultCfg,
         )
@@ -1707,7 +1707,7 @@ class SwitcherEngineTest {
         h.stateMachine.onEdgeTouchUp(dp(120f), bottomZoneTop - dp(2f), 1050L)
         assertEquals(listOf("com.app.item1"), h.launchedApps)
 
-        // 2. Above top 1/4 boundary (< topZoneBottom) arms CANCEL, cancels LIVE_SWITCH_DEBOUNCE, throttles haptic jitter, and rolls back on release
+        // 2. Above top 1/3 boundary (< topZoneBottom) arms CANCEL, cancels LIVE_SWITCH_DEBOUNCE, throttles haptic jitter, and rolls back on release
         h.launchedApps.clear()
         h.haptics.clear()
         h.stateMachine.onEdgeTouchDown(
@@ -1728,11 +1728,11 @@ class SwitcherEngineTest {
         h.stateMachine.onEdgeTouchMove(dp(120f), topZoneBottom - dp(5f), 2170L)
         assertEquals(1, h.haptics.count { it == SwitcherHapticCue.DIRECTIONAL_ARM_TICK })
 
-        // Release in top 1/4 zone -> CANCEL + rollback to App_0
+        // Release in top 1/3 zone -> CANCEL + rollback to App_0
         h.stateMachine.onEdgeTouchUp(dp(120f), topZoneBottom - dp(5f), 2180L)
         assertEquals(listOf("com.app.item1", "com.app.item0"), h.launchedApps)
 
-        // 3. Below bottom 1/4 boundary (> bottomZoneTop) arms HOME and commits SystemGlobalAction.HOME on release
+        // 3. Below bottom 1/5 boundary (> bottomZoneTop) arms HOME and commits SystemGlobalAction.HOME on release
         h.globalActions.clear()
         h.stateMachine.onEdgeTouchDown(
             EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 3000L, pixel9Screen, pixel9Density, snap, emptySet(), SwitcherConfig(),
@@ -2337,7 +2337,7 @@ class SwitcherEngineTest {
         val snap = mruSnapshot(items, foreground = "com.app.item0", quickSwitchTarget = items[1])
         val liveCfg = SwitcherConfig(liveSwitchingEnabled = true, quickFlipEnabled = false)
 
-        // 1. Starting inside top 25% (450f < 606f): horizontal pull + < 48 dp upward drift does NOT arm CANCEL; commits App_1
+        // 1. Starting inside top 1/3 (450f < 808f): horizontal pull + < 48 dp upward drift does NOT arm CANCEL; commits App_1
         val hTop = Harness()
         hTop.stateMachine.onEdgeTouchDown(
             EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 450f, 1000L, pixel9Screen, pixel9Density, snap, emptySet(), liveCfg,
@@ -2351,7 +2351,7 @@ class SwitcherEngineTest {
         hTop.stateMachine.onEdgeTouchUp(dp(130f), 450f - dp(40f), 1060L)
         assertEquals(listOf("com.app.item1"), hTop.launchedApps)
 
-        // 2. Starting inside top 25% and pushing >= 48 dp further up unlocks guard -> arms CANCEL & rolls back Live Switch
+        // 2. Starting inside top 1/3 and pushing >= 48 dp further up unlocks guard -> arms CANCEL & rolls back Live Switch
         val hTopPush = Harness()
         hTopPush.stateMachine.onEdgeTouchDown(
             EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 450f, 1000L, pixel9Screen, pixel9Density, snap, emptySet(), liveCfg,
@@ -2366,15 +2366,15 @@ class SwitcherEngineTest {
         hTopPush.stateMachine.onEdgeTouchUp(dp(120f), 450f - dp(48f), 1170L)
         assertEquals(listOf("com.app.item1", "com.app.item0"), hTopPush.launchedApps)
 
-        // 3. Starting inside top 25%, entering central neutral band unlocks guard, then re-entering top 25% arms CANCEL and returning to center reschedules Live Switching
+        // 3. Starting inside top 1/3, entering central neutral band unlocks guard, then re-entering top 1/3 arms CANCEL and returning to center reschedules Live Switching
         val hTopCenter = Harness()
         hTopCenter.stateMachine.onEdgeTouchDown(
             EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 450f, 1000L, pixel9Screen, pixel9Density, snap, emptySet(), liveCfg,
         )
         hTopCenter.stateMachine.onEdgeTouchMove(dp(120f), 450f, 1020L)
-        hTopCenter.stateMachine.onEdgeTouchMove(dp(120f), 1200f, 1040L) // enters central 50% band
+        hTopCenter.stateMachine.onEdgeTouchMove(dp(120f), 1200f, 1040L) // enters central neutral band
         assertEquals(SlideVerticalAction.NONE, hTopCenter.viewportHistory.last().activeVerticalActionPreview)
-        hTopCenter.stateMachine.onEdgeTouchMove(dp(120f), 500f, 1060L) // returns to top 25% -> NOW armed!
+        hTopCenter.stateMachine.onEdgeTouchMove(dp(120f), 500f, 1060L) // returns to top 1/3 -> NOW armed!
         assertEquals(SlideVerticalAction.CANCEL, hTopCenter.viewportHistory.last().activeVerticalActionPreview)
         assertFalse(hTopCenter.timers.isScheduled(TimerToken.LIVE_SWITCH_DEBOUNCE))
         hTopCenter.stateMachine.onEdgeTouchMove(dp(120f), 1200f, 1080L) // returns to center -> reschedules Live Switching
@@ -2385,7 +2385,7 @@ class SwitcherEngineTest {
         )
         hTopCenter.stateMachine.onEdgeTouchCancel()
 
-        // 4. Alt-Tab wall contact inside top 25% (even after guard was previously unlocked) refreshes origin guard so horizontal exit commits shuffled app cleanly
+        // 4. Alt-Tab wall contact inside top 1/3 (even after guard was previously unlocked) refreshes origin guard so horizontal exit commits shuffled app cleanly
         val hAltTabTop = Harness()
         hAltTabTop.stateMachine.onEdgeTouchDown(
             EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 1000L, pixel9Screen, pixel9Density, snap, emptySet(),
@@ -2402,7 +2402,7 @@ class SwitcherEngineTest {
         hAltTabTop.stateMachine.onEdgeTouchUp(dp(120f), 450f, 1080L)
         assertEquals(listOf("com.app.item2"), hAltTabTop.launchedApps)
 
-        // 5. Symmetrically for bottom 25% (1950f > 1818f): < 48 dp push commits App_1; >= 48 dp push arms and commits HOME
+        // 5. Symmetrically for bottom 1/5 (1950f > 1939.2f): < 48 dp push commits App_1; >= 48 dp push arms and commits HOME
         val hBottom = Harness()
         hBottom.stateMachine.onEdgeTouchDown(
             EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1950f, 1000L, pixel9Screen, pixel9Density, snap, emptySet(), liveCfg,
@@ -2466,6 +2466,337 @@ class SwitcherEngineTest {
             assertTrue(nz.closeDisarmPx < nz.oppositeLimitInwardPx)
             assertTrue((nz.oppositeLimitInwardPx - nz.closeRampStartPx) >= 1f)
         }
+    }
+
+    @Test
+    fun asymmetricOneThirdTopOneFifthBottomZonesWithReachabilityClampedOriginGuard() {
+        assertEquals(1f / 3f, SwitcherStateMachine.VERTICAL_UP_SCREEN_FRACTION, 0.0001f)
+        assertEquals(0.20f, SwitcherStateMachine.VERTICAL_DOWN_SCREEN_FRACTION, 0.0001f)
+
+        val items = sampleItems(4)
+        val snap = mruSnapshot(items, foreground = "com.app.item0", quickSwitchTarget = items[1])
+        val liveCfg = SwitcherConfig(liveSwitchingEnabled = true, quickFlipEnabled = false)
+        val topZoneBottom = pixel9Screen.top + pixel9Screen.height * (1f / 3f) // 808.0 px
+        val bottomZoneTop = pixel9Screen.bottom - pixel9Screen.height * 0.20f // 1939.2 px
+
+        // 1. Asymmetric boundary counterexamples vs old symmetric 25% (606..1818):
+        //    - 700f (28.9%) is INSIDE top 1/3 -> arms CANCEL and rolls back
+        //    - 1850f (76.3%) is OUTSIDE bottom 1/5 -> stays NONE and commits App_1
+        val hTopThird = Harness()
+        hTopThird.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 1000L, pixel9Screen, pixel9Density, snap, emptySet(), liveCfg,
+        )
+        hTopThird.stateMachine.onEdgeTouchMove(dp(120f), 1200f, 1020L)
+        hTopThird.advanceTo(1130L)
+        assertEquals(listOf("com.app.item1"), hTopThird.launchedApps)
+        hTopThird.stateMachine.onEdgeTouchMove(dp(120f), 700f, 1150L)
+        assertEquals(SlideVerticalAction.CANCEL, hTopThird.viewportHistory.last().activeVerticalActionPreview)
+        hTopThird.stateMachine.onEdgeTouchUp(dp(120f), 700f, 1170L)
+        assertEquals(listOf("com.app.item1", "com.app.item0"), hTopThird.launchedApps)
+        assertTrue(hTopThird.globalActions.isEmpty())
+
+        val hNeutralOldQuarter = Harness()
+        hNeutralOldQuarter.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 2000L, pixel9Screen, pixel9Density, snap, emptySet(), SwitcherConfig(quickFlipEnabled = false),
+        )
+        hNeutralOldQuarter.stateMachine.onEdgeTouchMove(dp(120f), 1200f, 2020L)
+        hNeutralOldQuarter.stateMachine.onEdgeTouchMove(dp(120f), 1850f, 2040L)
+        assertEquals(SlideVerticalAction.NONE, hNeutralOldQuarter.viewportHistory.last().activeVerticalActionPreview)
+        hNeutralOldQuarter.stateMachine.onEdgeTouchMove(dp(120f), bottomZoneTop - 1f, 2050L)
+        assertEquals(SlideVerticalAction.NONE, hNeutralOldQuarter.viewportHistory.last().activeVerticalActionPreview)
+        hNeutralOldQuarter.stateMachine.onEdgeTouchUp(dp(120f), bottomZoneTop - 1f, 2060L)
+        assertEquals(listOf("com.app.item1"), hNeutralOldQuarter.launchedApps)
+        assertTrue(hNeutralOldQuarter.globalActions.isEmpty())
+
+        // Crossing strictly past bottomZoneTop (> 1939.2f) arms HOME and commits HOME
+        val hBottomFifth = Harness()
+        hBottomFifth.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 3000L, pixel9Screen, pixel9Density, snap, emptySet(), SwitcherConfig(quickFlipEnabled = false),
+        )
+        hBottomFifth.stateMachine.onEdgeTouchMove(dp(120f), 1200f, 3020L)
+        hBottomFifth.stateMachine.onEdgeTouchMove(dp(120f), bottomZoneTop + 2f, 3040L)
+        assertEquals(SlideVerticalAction.HOME, hBottomFifth.viewportHistory.last().activeVerticalActionPreview)
+        hBottomFifth.stateMachine.onEdgeTouchUp(dp(120f), bottomZoneTop + 2f, 3060L)
+        assertEquals(listOf(SystemGlobalAction.HOME), hBottomFifth.globalActions)
+
+        // Exact top boundary check (topZoneBottom - 2f -> CANCEL, topZoneBottom + 2f -> NONE)
+        val hExactTop = Harness()
+        hExactTop.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 3500L, pixel9Screen, pixel9Density, snap, emptySet(), SwitcherConfig(quickFlipEnabled = false),
+        )
+        hExactTop.stateMachine.onEdgeTouchMove(dp(120f), topZoneBottom + 2f, 3520L)
+        assertEquals(SlideVerticalAction.NONE, hExactTop.viewportHistory.last().activeVerticalActionPreview)
+        hExactTop.stateMachine.onEdgeTouchMove(dp(120f), topZoneBottom - 2f, 3540L)
+        assertEquals(SlideVerticalAction.CANCEL, hExactTop.viewportHistory.last().activeVerticalActionPreview)
+        hExactTop.stateMachine.onEdgeTouchCancel()
+
+        // 2. Reachability-clamped origin guard near top bezel (downRawY = 24 dp, where 48 dp push is offscreen):
+        //    effectiveUpPushPx = min(48 dp, max(16 dp, 24 dp - 12 dp)) = 16 dp!
+        val topBezelY = dp(24f)
+        val hTopBezelHorizontal = Harness()
+        hTopBezelHorizontal.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, topBezelY, 4000L, pixel9Screen, pixel9Density, snap, emptySet(), liveCfg,
+        )
+        hTopBezelHorizontal.stateMachine.onEdgeTouchMove(dp(120f), topBezelY, 4020L)
+        assertEquals(SlideVerticalAction.NONE, hTopBezelHorizontal.viewportHistory.last().activeVerticalActionPreview)
+        hTopBezelHorizontal.stateMachine.onEdgeTouchMove(dp(130f), dp(12f), 4040L) // only 12 dp up (< 16 dp)
+        assertEquals(SlideVerticalAction.NONE, hTopBezelHorizontal.viewportHistory.last().activeVerticalActionPreview)
+        hTopBezelHorizontal.stateMachine.onEdgeTouchUp(dp(130f), dp(12f), 4060L)
+        assertEquals(listOf("com.app.item1"), hTopBezelHorizontal.launchedApps)
+
+        val hTopBezelUnlock = Harness()
+        hTopBezelUnlock.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, topBezelY, 5000L, pixel9Screen, pixel9Density, snap, emptySet(), liveCfg,
+        )
+        hTopBezelUnlock.stateMachine.onEdgeTouchMove(dp(120f), topBezelY, 5020L)
+        hTopBezelUnlock.advanceTo(5130L)
+        assertEquals(listOf("com.app.item1"), hTopBezelUnlock.launchedApps)
+        hTopBezelUnlock.stateMachine.onEdgeTouchMove(dp(120f), dp(8f), 5150L) // 16 dp up -> unlocks guard!
+        assertEquals(SlideVerticalAction.CANCEL, hTopBezelUnlock.viewportHistory.last().activeVerticalActionPreview)
+        assertFalse(hTopBezelUnlock.timers.isScheduled(TimerToken.LIVE_SWITCH_DEBOUNCE))
+        hTopBezelUnlock.stateMachine.onEdgeTouchUp(dp(120f), dp(8f), 5170L)
+        assertEquals(listOf("com.app.item1", "com.app.item0"), hTopBezelUnlock.launchedApps)
+
+        // 3. Symmetrically near bottom bezel (downRawY = height - 24 dp):
+        //    effectiveDownPushPx = min(48 dp, max(16 dp, (height - 12 dp) - (height - 24 dp))) = 16 dp!
+        val bottomBezelY = pixel9Screen.bottom - dp(24f)
+        val hBottomBezelHorizontal = Harness()
+        hBottomBezelHorizontal.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, bottomBezelY, 6000L, pixel9Screen, pixel9Density, snap, emptySet(), liveCfg,
+        )
+        hBottomBezelHorizontal.stateMachine.onEdgeTouchMove(dp(120f), bottomBezelY, 6020L)
+        assertEquals(SlideVerticalAction.NONE, hBottomBezelHorizontal.viewportHistory.last().activeVerticalActionPreview)
+        hBottomBezelHorizontal.stateMachine.onEdgeTouchMove(dp(130f), pixel9Screen.bottom - dp(12f), 6040L) // 12 dp down (< 16 dp)
+        assertEquals(SlideVerticalAction.NONE, hBottomBezelHorizontal.viewportHistory.last().activeVerticalActionPreview)
+        hBottomBezelHorizontal.stateMachine.onEdgeTouchUp(dp(130f), pixel9Screen.bottom - dp(12f), 6060L)
+        assertEquals(listOf("com.app.item1"), hBottomBezelHorizontal.launchedApps)
+        assertTrue(hBottomBezelHorizontal.globalActions.isEmpty())
+
+        val hBottomBezelUnlock = Harness()
+        hBottomBezelUnlock.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, bottomBezelY, 7000L, pixel9Screen, pixel9Density, snap, emptySet(), liveCfg,
+        )
+        hBottomBezelUnlock.stateMachine.onEdgeTouchMove(dp(120f), bottomBezelY, 7020L)
+        hBottomBezelUnlock.stateMachine.onEdgeTouchMove(dp(120f), pixel9Screen.bottom - dp(8f), 7040L) // 16 dp down -> unlocks guard!
+        assertEquals(SlideVerticalAction.HOME, hBottomBezelUnlock.viewportHistory.last().activeVerticalActionPreview)
+        assertFalse(hBottomBezelUnlock.timers.isScheduled(TimerToken.LIVE_SWITCH_DEBOUNCE))
+        hBottomBezelUnlock.stateMachine.onEdgeTouchUp(dp(120f), pixel9Screen.bottom - dp(8f), 7060L)
+        assertEquals(listOf(SystemGlobalAction.HOME), hBottomBezelUnlock.globalActions)
+    }
+
+    @Test
+    fun latchedSlidebarExpandsCapsuleWidthTo216DpWithFullRowHitTestingWhileContinuousStays76Dp() {
+        assertEquals(216f, SlidebarGeometryMath.LATCHED_CAPSULE_WIDTH_DP, 0.001f)
+        val items = sampleItems(22, pinnedCount = 3)
+        val snap = mruSnapshot(items, foreground = "com.app.item0", quickSwitchTarget = items[5])
+
+        // 1. LEFT edge: continuous stays 76 dp (12..88 dp); releasing to latch expands to 216 dp (12..228 dp) preserving scroll & sections
+        val hLeft = Harness()
+        hLeft.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDEBAR, 10f, 1200f, 1000L, pixel9Screen, pixel9Density, snap, emptySet(),
+            SwitcherConfig(),
+        )
+        hLeft.stateMachine.onEdgeTouchMove(10f + dp(24f), 1200f, 1020L)
+        assertEquals(SwitcherGesturePhase.SLIDEBAR_OPEN, hLeft.stateMachine.phase)
+        val contLeftVp = hLeft.viewportHistory.last()
+        assertFalse(contLeftVp.isLatchedInteractive)
+        assertEquals(dp(12f), contLeftVp.capsuleLeftPx, 0.5f)
+        assertEquals(dp(88f), contLeftVp.capsuleRightPx, 0.5f)
+        assertEquals(dp(76f), contLeftVp.capsuleRightPx - contLeftVp.capsuleLeftPx, 0.5f)
+
+        hLeft.stateMachine.onEdgeTouchUp(dp(200f), 1200f, 1040L)
+        assertTrue(hLeft.stateMachine.isLatchedInteractive)
+        val latchedLeftVp = hLeft.viewportHistory.last()
+        assertTrue(latchedLeftVp.isLatchedInteractive)
+        assertEquals(dp(12f), latchedLeftVp.capsuleLeftPx, 0.5f)
+        assertEquals(dp(228f), latchedLeftVp.capsuleRightPx, 0.5f)
+        assertEquals(dp(216f), latchedLeftVp.capsuleRightPx - latchedLeftVp.capsuleLeftPx, 0.5f)
+        assertEquals(contLeftVp.scrollOffsetPx, latchedLeftVp.scrollOffsetPx, 0.001f)
+        assertEquals(contLeftVp.mruAnchorItemIndex, latchedLeftVp.mruAnchorItemIndex)
+        assertEquals(contLeftVp.capsuleTopPx, latchedLeftVp.capsuleTopPx, 0.001f)
+        assertEquals(contLeftVp.capsuleBottomPx, latchedLeftVp.capsuleBottomPx, 0.001f)
+
+        val leftMetrics = SlidebarGeometryMath.computeMetrics(
+            EdgeSide.LEFT, items, 1200f, false, pixel9Screen, pixel9Density,
+            mruAnchorItemIndex = latchedLeftVp.mruAnchorItemIndex, isLatched = true,
+        )
+        assertTrue(leftMetrics.isLatched)
+        assertEquals(dp(216f), leftMetrics.capsuleRightPx - leftMetrics.capsuleLeftPx, 0.5f)
+
+        // Full-row hit testing in the expanded text column (x = 180 dp)
+        val leftTextColX = dp(180f)
+        // (a) Tap pinned slot 1 in Section A at x = 180 dp -> commits com.app.item1
+        val pinnedRow1Y = leftMetrics.pinnedHeaderTopPx + leftMetrics.pinnedSlotHeightPx * 1.5f
+        assertTrue(hLeft.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, leftTextColX, pinnedRow1Y, 1100L))
+        assertTrue(hLeft.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_UP, leftTextColX, pinnedRow1Y, 1120L))
+        assertEquals(listOf("com.app.item1"), hLeft.launchedApps)
+        assertEquals(SwitcherGesturePhase.IDLE, hLeft.stateMachine.phase)
+
+        // (b) Open via OPEN_SLIDEBAR -> immediately latched at 216 dp; drag & fling in text column, then tap MRU row, then Home, then DismissOutside
+        hLeft.launchedApps.clear()
+        val openBarCfg = SwitcherConfig(swipeDownAction = SlideVerticalAction.OPEN_SLIDEBAR, quickFlipEnabled = false)
+        hLeft.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 2000L, pixel9Screen, pixel9Density, snap, emptySet(), openBarCfg,
+        )
+        hLeft.stateMachine.onEdgeTouchMove(dp(120f), 1200f, 2020L)
+        hLeft.stateMachine.onEdgeTouchMove(dp(120f), pixel9Screen.bottom * 0.88f, 2040L)
+        hLeft.stateMachine.onEdgeTouchUp(dp(120f), pixel9Screen.bottom * 0.88f, 2060L)
+        assertTrue(hLeft.stateMachine.isLatchedInteractive)
+        val openBarVp = hLeft.viewportHistory.last()
+        assertEquals(dp(12f), openBarVp.capsuleLeftPx, 0.5f)
+        assertEquals(dp(228f), openBarVp.capsuleRightPx, 0.5f)
+
+        val mruMidY = (leftMetrics.mruViewportTopPx + leftMetrics.mruViewportBottomPx) * 0.5f
+        assertTrue(hLeft.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, leftTextColX, mruMidY, 2100L))
+        hLeft.clock.nowMs = 2115L
+        hLeft.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_MOVE, leftTextColX, mruMidY - dp(90f), 2115L)
+        val afterDragScroll = hLeft.viewportHistory.last().scrollOffsetPx
+        assertTrue(afterDragScroll > openBarVp.scrollOffsetPx)
+        hLeft.clock.nowMs = 2130L
+        hLeft.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_UP, leftTextColX, mruMidY - dp(90f), 2130L)
+        hLeft.clock.nowMs = 2250L
+        hLeft.frames.stepFrames(15, stepNanos = 16_000_000L)
+        assertTrue(hLeft.viewportHistory.last().scrollOffsetPx > afterDragScroll)
+
+        // Tap MRU slot at x = 180 dp -> launches that app
+        assertTrue(hLeft.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, leftTextColX, mruMidY, 2400L))
+        assertTrue(hLeft.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_UP, leftTextColX, mruMidY, 2420L))
+        assertEquals(1, hLeft.launchedApps.size)
+        assertEquals(SwitcherGesturePhase.IDLE, hLeft.stateMachine.phase)
+
+        // Re-open latched and tap Home footer at x = 180 dp -> executes HOME
+        hLeft.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDEBAR, 10f, 1200f, 3000L, pixel9Screen, pixel9Density, snap, emptySet(), SwitcherConfig(),
+        )
+        hLeft.stateMachine.onEdgeTouchMove(10f + dp(20f), 1200f, 3020L)
+        hLeft.stateMachine.onEdgeTouchUp(10f + dp(20f), 1200f, 3040L)
+        val homeY = leftMetrics.homeFooterTopPx + dp(20f)
+        assertTrue(hLeft.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, leftTextColX, homeY, 3100L))
+        assertTrue(hLeft.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_UP, leftTextColX, homeY, 3120L))
+        assertEquals(listOf(SystemGlobalAction.HOME), hLeft.globalActions)
+
+        // Re-open latched and tap outside 228 dp (x = 235 dp) -> DismissOutside
+        hLeft.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDEBAR, 10f, 1200f, 4000L, pixel9Screen, pixel9Density, snap, emptySet(), SwitcherConfig(),
+        )
+        hLeft.stateMachine.onEdgeTouchMove(10f + dp(20f), 1200f, 4020L)
+        hLeft.stateMachine.onEdgeTouchUp(10f + dp(20f), 1200f, 4040L)
+        assertTrue(hLeft.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, dp(235f), mruMidY, 4100L))
+        assertEquals(SwitcherGesturePhase.IDLE, hLeft.stateMachine.phase)
+
+        // 2. RIGHT edge: continuous 76 dp (width - 88 .. width - 12), latched 216 dp (width - 228 .. width - 12) + text-column hit-testing
+        val hRight = Harness()
+        val rightEdgeX = pixel9Screen.right - 10f
+        hRight.stateMachine.onEdgeTouchDown(
+            EdgeSide.RIGHT, EdgeRole.SLIDEBAR, rightEdgeX, 1200f, 5000L, pixel9Screen, pixel9Density, snap, emptySet(),
+            SwitcherConfig(),
+        )
+        hRight.stateMachine.onEdgeTouchMove(rightEdgeX - dp(24f), 1200f, 5020L)
+        val contRightVp = hRight.viewportHistory.last()
+        assertFalse(contRightVp.isLatchedInteractive)
+        assertEquals(pixel9Screen.width - dp(88f), contRightVp.capsuleLeftPx, 0.5f)
+        assertEquals(pixel9Screen.width - dp(12f), contRightVp.capsuleRightPx, 0.5f)
+
+        hRight.stateMachine.onEdgeTouchUp(rightEdgeX - dp(200f), 1200f, 5040L)
+        assertTrue(hRight.stateMachine.isLatchedInteractive)
+        val latchedRightVp = hRight.viewportHistory.last()
+        assertEquals(pixel9Screen.width - dp(228f), latchedRightVp.capsuleLeftPx, 0.5f)
+        assertEquals(pixel9Screen.width - dp(12f), latchedRightVp.capsuleRightPx, 0.5f)
+        assertEquals(dp(216f), latchedRightVp.capsuleRightPx - latchedRightVp.capsuleLeftPx, 0.5f)
+
+        val rightTextColX = pixel9Screen.width - dp(180f)
+        assertTrue(hRight.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, rightTextColX, pinnedRow1Y, 5100L))
+        assertTrue(hRight.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_UP, rightTextColX, pinnedRow1Y, 5120L))
+        assertEquals(listOf("com.app.item1"), hRight.launchedApps)
+
+        // Tap outside on RIGHT (width - 235 dp < width - 228 dp) -> DismissOutside
+        hRight.stateMachine.onEdgeTouchDown(
+            EdgeSide.RIGHT, EdgeRole.SLIDEBAR, rightEdgeX, 1200f, 6000L, pixel9Screen, pixel9Density, snap, emptySet(),
+            SwitcherConfig(),
+        )
+        hRight.stateMachine.onEdgeTouchMove(rightEdgeX - dp(24f), 1200f, 6020L)
+        hRight.stateMachine.onEdgeTouchUp(rightEdgeX - dp(24f), 1200f, 6040L)
+        assertTrue(
+            hRight.stateMachine.onLatchedOverlayTouch(
+                OverlayTouchListener.ACTION_DOWN, pixel9Screen.width - dp(235f), mruMidY, 6100L,
+            ),
+        )
+        assertEquals(SwitcherGesturePhase.IDLE, hRight.stateMachine.phase)
+    }
+
+    @Test
+    fun latchedSlidebarNarrowScreenClampsExpandedWidthSafelyAndHandlesUninstallWithoutOob() {
+        val narrowScreen = ScreenRect(0, 0, dp(180f).toInt(), 1600)
+        val expectedClampedW = narrowScreen.width.toFloat() - dp(24f) // 156 dp (>= 76 dp, <= 216 dp)
+        val items25 = sampleItems(25, pinnedCount = 3)
+
+        for (edge in listOf(EdgeSide.LEFT, EdgeSide.RIGHT)) {
+            val unlatchedM = SlidebarGeometryMath.computeMetrics(
+                edge = edge, items = items25, anchorY = 800f, bottomUpOrder = false,
+                screenBounds = narrowScreen, density = pixel9Density, mruAnchorItemIndex = 5, isLatched = false,
+            )
+            assertFalse(unlatchedM.isLatched)
+            assertEquals(dp(76f), unlatchedM.capsuleRightPx - unlatchedM.capsuleLeftPx, 0.5f)
+
+            val latchedM = SlidebarGeometryMath.computeMetrics(
+                edge = edge, items = items25, anchorY = 800f, bottomUpOrder = false,
+                screenBounds = narrowScreen, density = pixel9Density, mruAnchorItemIndex = 5, isLatched = true,
+            )
+            assertTrue(latchedM.isLatched)
+            assertEquals(expectedClampedW, latchedM.capsuleRightPx - latchedM.capsuleLeftPx, 0.5f)
+            assertEquals(dp(12f), latchedM.capsuleLeftPx, 0.5f)
+            assertEquals(narrowScreen.width - dp(12f), latchedM.capsuleRightPx, 0.5f)
+        }
+
+        // End-to-end latched narrow-screen live uninstall preserving isLatchedInteractive, clamped 156 dp width, and valid bounds
+        val h = Harness()
+        val snap25 = mruSnapshot(items25, foreground = "com.app.item0", quickSwitchTarget = items25[5])
+        h.stateMachine.onEdgeTouchDown(
+            EdgeSide.RIGHT, EdgeRole.SLIDEBAR, narrowScreen.right - 10f, 800f, 1000L,
+            narrowScreen, pixel9Density, snap25, emptySet(), SwitcherConfig(),
+        )
+        h.stateMachine.onEdgeTouchMove(narrowScreen.right - dp(24f), 800f, 1020L)
+        h.stateMachine.onEdgeTouchUp(narrowScreen.right - dp(24f), 800f, 1040L)
+
+        assertTrue(h.stateMachine.isLatchedInteractive)
+        val latchedVp = h.viewportHistory.last()
+        assertTrue(latchedVp.isLatchedInteractive)
+        assertEquals(dp(12f), latchedVp.capsuleLeftPx, 0.5f)
+        assertEquals(narrowScreen.width - dp(12f), latchedVp.capsuleRightPx, 0.5f)
+        assertEquals(expectedClampedW, latchedVp.capsuleRightPx - latchedVp.capsuleLeftPx, 0.5f)
+
+        // Uninstall anchored/selected item -> 24 items
+        val selectedPkg = items25[h.stateMachine.selectedIndex.coerceIn(0, items25.lastIndex)].packageName
+        val remaining24 = items25.filterNot { it.packageName == selectedPkg }
+        h.stateMachine.onMruSnapshotUpdated(mruSnapshot(remaining24, foreground = "com.app.item0"))
+        val vp24 = h.viewportHistory.last()
+        assertTrue(h.stateMachine.isLatchedInteractive)
+        assertTrue(vp24.isLatchedInteractive)
+        assertEquals(expectedClampedW, vp24.capsuleRightPx - vp24.capsuleLeftPx, 0.5f)
+        assertTrue(h.stateMachine.selectedIndex in remaining24.indices)
+        assertTrue(vp24.scrollOffsetPx in 0f..vp24.maxScrollPx)
+
+        // Shrink to 1 item -> clamped width preserved, 0 scroll, valid index
+        h.stateMachine.onMruSnapshotUpdated(mruSnapshot(sampleItems(1), foreground = "com.app.item0"))
+        val vp1 = h.viewportHistory.last()
+        assertTrue(h.stateMachine.isLatchedInteractive)
+        assertTrue(vp1.isLatchedInteractive)
+        assertEquals(expectedClampedW, vp1.capsuleRightPx - vp1.capsuleLeftPx, 0.5f)
+        assertEquals(0, h.stateMachine.selectedIndex)
+        assertEquals(0f, vp1.scrollOffsetPx, 0.001f)
+
+        // Shrink to 0 items -> clamped width preserved, selectedIndex == -1, 0 OOB
+        h.stateMachine.onMruSnapshotUpdated(mruSnapshot(emptyList(), foreground = null, quickSwitchTarget = null))
+        val vp0 = h.viewportHistory.last()
+        assertTrue(h.stateMachine.isLatchedInteractive)
+        assertTrue(vp0.isLatchedInteractive)
+        assertEquals(expectedClampedW, vp0.capsuleRightPx - vp0.capsuleLeftPx, 0.5f)
+        assertEquals(-1, h.stateMachine.selectedIndex)
+        assertEquals(0f, vp0.scrollOffsetPx, 0.001f)
+
+        // Outside tap in narrow margin (x = 4 dp < 12 dp) dismisses cleanly
+        assertTrue(h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, dp(4f), 800f, 1200L))
+        assertEquals(SwitcherGesturePhase.IDLE, h.stateMachine.phase)
     }
 
     private fun assertThrowsIllegalArgument(caseName: String, block: () -> Unit) {
