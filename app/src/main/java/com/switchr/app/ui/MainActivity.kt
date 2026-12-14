@@ -571,6 +571,16 @@ private fun SwitchrMainShell(
                             } else {
                                 MaterialTheme.colorScheme.errorContainer
                             },
+                            labelColor = if (isServiceConnected) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            },
+                            leadingIconContentColor = if (isServiceConnected) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            },
                         ),
                         leadingIcon = {
                             Icon(

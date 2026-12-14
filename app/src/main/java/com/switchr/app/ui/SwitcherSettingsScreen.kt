@@ -8,9 +8,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -169,20 +171,36 @@ fun SwitcherSettingsScreen(
                         text = stringResource(R.string.switcher_preview_title),
                         style = MaterialTheme.typography.titleMedium,
                     )
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    SingleChoiceSegmentedButtonRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Max),
+                    ) {
                         SegmentedButton(
                             selected = previewSurface == SwitcherPreviewSurface.SLIDE,
                             onClick = { previewSurface = SwitcherPreviewSurface.SLIDE },
                             shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                            modifier = Modifier.fillMaxHeight(),
                         ) {
-                            Text(stringResource(R.string.switcher_preview_tab_slide))
+                            Text(
+                                text = stringResource(R.string.switcher_preview_tab_slide),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                         SegmentedButton(
                             selected = previewSurface == SwitcherPreviewSurface.SLIDEBAR,
                             onClick = { previewSurface = SwitcherPreviewSurface.SLIDEBAR },
                             shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                            modifier = Modifier.fillMaxHeight(),
                         ) {
-                            Text(stringResource(R.string.switcher_preview_tab_slidebar))
+                            Text(
+                                text = stringResource(R.string.switcher_preview_tab_slidebar),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
 
@@ -236,7 +254,11 @@ fun SwitcherSettingsScreen(
                         text = stringResource(R.string.switcher_preset_section),
                         style = MaterialTheme.typography.titleMedium,
                     )
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    SingleChoiceSegmentedButtonRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Max),
+                    ) {
                         val presets = listOf(
                             SlideVisualPreset.MATERIAL_YOU_TONAL to stringResource(R.string.switcher_preset_tonal),
                             SlideVisualPreset.FROSTED_GLASS to stringResource(R.string.switcher_preset_frosted),
@@ -249,8 +271,14 @@ fun SwitcherSettingsScreen(
                                     commitDiscrete { it.copy(slidePreset = preset) }
                                 },
                                 shape = SegmentedButtonDefaults.itemShape(index = idx, count = presets.size),
+                                modifier = Modifier.fillMaxHeight(),
                             ) {
-                                Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    text = label,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                         }
                     }

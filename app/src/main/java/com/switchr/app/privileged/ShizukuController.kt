@@ -77,6 +77,7 @@ data class ObservedRunningTask(
     val taskId: Int,
     val packageName: String,
     val isVisible: Boolean = true,
+    val hasLiveActivities: Boolean = true,
 ) {
     init {
         require(taskId >= 0) { "taskId ($taskId) must be >= 0" }
@@ -617,17 +618,25 @@ class ShizukuController(
         )
         return try {
             val res = shell.executeCommand(argv, shellTimeoutMs)
-            if (!res.timedOut && res.exitCode == 0) {
-                updateActiveBackend(ShizukuBackendKind.SHELL_FALLBACK)
-                LaunchAppResult.Launched(usedPrivilegedBypass = true)
-            } else {
-                val reason = if (res.timedOut) {
-                    "shell_launch_timeout"
-                } else {
-                    "shell_launch_exit_${res.exitCode}"
+            val hasSecurityErr = res.stdout.contains("SecurityException", ignoreCase = true) ||
+                res.stderr.contains("SecurityException", ignoreCase = true)
+            if (res.timedOut || res.exitCode != 0 || hasSecurityErr) {
+                val reason = when {
+                    res.timedOut -> "shell_launch_timeout"
+                    res.exitCode != 0 -> "shell_launch_exit_${res.exitCode}"
+                    else -> "shell_launch_security_exception"
                 }
                 tripCircuitBreaker(reason, null)
                 delegateLaunchToStandard(trimmed, adjacent)
+            } else if (containsShellError(res.stdout, res.stderr)) {
+                val errDetail = ShizukuRemoteExecutionException(
+                    "shell_launch_app_error for $trimmed: ${res.stdout.ifBlank { res.stderr }.take(200)}",
+                )
+                onErrorLogger("Shizuku 4A shell launch error (non-fatal)", errDetail)
+                delegateLaunchToStandard(trimmed, adjacent)
+            } else {
+                updateActiveBackend(ShizukuBackendKind.SHELL_FALLBACK)
+                LaunchAppResult.Launched(usedPrivilegedBypass = true)
             }
         } catch (t: Throwable) {
             val chain = causalChain(t)
@@ -676,22 +685,33 @@ class ShizukuController(
 
         val shell = shellPort
         if (shell == null) {
-            tripCircuitBreaker(reasonFromChain(binderChain), binderFailure)
+            onErrorLogger("Shizuku 4B shell port unavailable after Binder restriction", binderFailure)
             return RunningTasksSnapshot()
         }
 
         return try {
-            val res = shell.executeCommand(listOf("cmd", "activity", "stack", "list"), shellTimeoutMs)
-            if (res.timedOut || res.exitCode != 0) {
-                val reason = if (res.timedOut) {
-                    "shell_stack_list_timeout"
+            val primaryRes = shell.executeCommand(listOf("dumpsys", "activity", "recents"), shellTimeoutMs)
+            val secondaryRes = if (!primaryRes.timedOut && (primaryRes.exitCode != 0 || primaryRes.stdout.isBlank())) {
+                shell.executeCommand(listOf("cmd", "activity", "stack", "list"), shellTimeoutMs)
+            } else {
+                null
+            }
+            val winningRes = when {
+                !primaryRes.timedOut && primaryRes.exitCode == 0 && primaryRes.stdout.isNotBlank() -> primaryRes
+                secondaryRes != null && !secondaryRes.timedOut && secondaryRes.exitCode == 0 -> secondaryRes
+                !primaryRes.timedOut && primaryRes.exitCode == 0 -> primaryRes
+                else -> null
+            }
+            if (winningRes == null) {
+                val reason = if (primaryRes.timedOut) {
+                    "shell_recents_timeout"
                 } else {
-                    "shell_stack_list_exit_${res.exitCode}"
+                    "shell_recents_exit_${primaryRes.exitCode}_stack_${secondaryRes?.exitCode ?: -1}"
                 }
-                tripCircuitBreaker(reason, null)
+                onErrorLogger("Shizuku 4B shell query failed non-fatally", ShizukuRemoteExecutionException(reason))
                 RunningTasksSnapshot()
             } else {
-                val parsedTasks = parseShellStackList(res.stdout)
+                val parsedTasks = parseShellStackList(winningRes.stdout)
                 val snap = buildSnapshotFromTasks(parsedTasks, clock.nowUptimeMs().coerceAtLeast(0L))
                 commitRunningTasksCache(snap, ShizukuBackendKind.SHELL_FALLBACK, startEpoch)
                 snap
@@ -699,7 +719,11 @@ class ShizukuController(
         } catch (t: Throwable) {
             val chain = causalChain(t)
             rethrowVmErrors(chain)
-            tripCircuitBreaker(reasonFromChain(chain), t)
+            if (isFatalBinderOrPermissionFailure(chain)) {
+                tripCircuitBreaker(reasonFromChain(chain), t)
+            } else {
+                onErrorLogger("Shizuku 4B shell query threw non-fatally", t)
+            }
             RunningTasksSnapshot()
         }
     }
@@ -982,6 +1006,7 @@ class ShizukuController(
     ): RunningTasksSnapshot {
         val packages = LinkedHashSet<String>(tasks.size)
         val taskIds = LinkedHashMap<String, Int>(tasks.size)
+        val taskIdFromLive = HashMap<String, Boolean>(tasks.size)
         var topPkg: String? = null
         for (task in tasks) {
             val pkg = task.packageName.trim()
@@ -991,12 +1016,18 @@ class ShizukuController(
             if (!PackageTokenValidator.isValidPackageName(pkg)) {
                 continue
             }
-            if (topPkg == null) {
-                topPkg = pkg
+            if (task.taskId >= 0) {
+                val existingWasLive = taskIdFromLive[pkg] ?: false
+                if (pkg !in taskIds || (!existingWasLive && task.hasLiveActivities)) {
+                    taskIds[pkg] = task.taskId
+                    taskIdFromLive[pkg] = task.hasLiveActivities
+                }
             }
-            packages.add(pkg)
-            if (task.taskId >= 0 && pkg !in taskIds) {
-                taskIds[pkg] = task.taskId
+            if (task.hasLiveActivities) {
+                if (topPkg == null) {
+                    topPkg = pkg
+                }
+                packages.add(pkg)
             }
         }
         return RunningTasksSnapshot(
@@ -1056,6 +1087,9 @@ class ShizukuController(
                 node is NoSuchMethodException ||
                 node is IllegalAccessException ||
                 node is NoSuchFieldException ||
+                node is IllegalArgumentException ||
+                node is UnsupportedOperationException ||
+                node.javaClass.simpleName == "BadParcelableException" ||
                 node.javaClass.simpleName == "RemoteException"
             ) {
                 return true
@@ -1093,20 +1127,70 @@ class ShizukuController(
         const val SHIZUKU_MANAGER_PACKAGE: String = "moe.shizuku.privileged.api"
         private const val MAX_CAUSAL_CHAIN_DEPTH: Int = 16
 
-        private val TASK_ID_LINE_REGEX = Regex("""\btaskId=(\d+):\s*([a-zA-Z0-9_.]+)/""")
-        private val STACK_TASK_REGEX = Regex("""Task\{[^}]*#(\d+)\b[^}]*\bA=\d+:([a-zA-Z0-9_.]+)""")
+        private val TASK_ID_LINE_REGEX = Regex("""\btaskId=(\d+):\s*([^\s/]+)/""")
+        private val TASK_BLOCK_REGEX = Regex("""Task\{([^}]*)\}""")
+        private val HASH_TASK_ID_REGEX = Regex("""#(\d+)\b""")
+        private val A_TOKEN_REGEX = Regex("""\bA=(?:\d+:)?([^\s}]+)""")
+        private val I_TOKEN_REGEX = Regex("""\bI=([^\s/}]+)/""")
+        private val SZ_REGEX = Regex("""\bsz=(\d+)\b""")
+
+        internal fun containsShellError(stdout: String, stderr: String): Boolean {
+            val inputs = arrayOf(stdout, stderr)
+            for (text in inputs) {
+                if (text.isEmpty()) continue
+                if (text.contains("Error:", ignoreCase = true) ||
+                    text.contains("Error type ", ignoreCase = true) ||
+                    text.contains("SecurityException", ignoreCase = true) ||
+                    text.contains("Exception:", ignoreCase = true)
+                ) {
+                    return true
+                }
+            }
+            return false
+        }
 
         internal fun parseShellStackList(stdout: String): List<ObservedRunningTask> {
             if (stdout.isBlank()) return emptyList()
             val tasks = ArrayList<ObservedRunningTask>()
+            val seenTaskIds = HashSet<Int>()
             for (line in stdout.lineSequence()) {
-                val m1 = TASK_ID_LINE_REGEX.find(line)
-                val m2 = if (m1 == null) STACK_TASK_REGEX.find(line) else null
-                val match = m1 ?: m2 ?: continue
-                val tid = match.groupValues[1].toIntOrNull() ?: continue
-                val pkg = match.groupValues[2].trim()
-                if (tid >= 0 && PackageTokenValidator.isValidPackageName(pkg)) {
-                    tasks += ObservedRunningTask(taskId = tid, packageName = pkg, isVisible = true)
+                val taskBlockMatch = TASK_BLOCK_REGEX.find(line)
+                if (taskBlockMatch != null) {
+                    val body = taskBlockMatch.groupValues[1]
+                    val tid = HASH_TASK_ID_REGEX.find(body)?.groupValues?.get(1)?.toIntOrNull()
+                    if (tid != null && tid >= 0) {
+                        val aCandidate = A_TOKEN_REGEX.find(body)?.groupValues?.get(1)?.trim()
+                            ?.takeIf { PackageTokenValidator.isValidPackageName(it) }
+                        val iCandidate = if (aCandidate == null) {
+                            I_TOKEN_REGEX.find(body)?.groupValues?.get(1)?.trim()
+                                ?.takeIf { PackageTokenValidator.isValidPackageName(it) }
+                        } else {
+                            null
+                        }
+                        val pkg = aCandidate ?: iCandidate
+                        if (pkg != null && seenTaskIds.add(tid)) {
+                            val szVal = SZ_REGEX.find(body)?.groupValues?.get(1)?.toIntOrNull()
+                            val hasLive = szVal == null || szVal > 0
+                            tasks += ObservedRunningTask(
+                                taskId = tid,
+                                packageName = pkg,
+                                isVisible = hasLive,
+                                hasLiveActivities = hasLive,
+                            )
+                            continue
+                        }
+                    }
+                }
+                val legacyMatch = TASK_ID_LINE_REGEX.find(line) ?: continue
+                val tid = legacyMatch.groupValues[1].toIntOrNull() ?: continue
+                val pkg = legacyMatch.groupValues[2].trim()
+                if (tid >= 0 && PackageTokenValidator.isValidPackageName(pkg) && seenTaskIds.add(tid)) {
+                    tasks += ObservedRunningTask(
+                        taskId = tid,
+                        packageName = pkg,
+                        isVisible = true,
+                        hasLiveActivities = true,
+                    )
                 }
             }
             return tasks

@@ -2,8 +2,19 @@
 
 package com.switchr.app.privileged
 
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.io.PipedInputStream
+import java.io.PipedOutputStream
 import java.lang.reflect.InvocationTargetException
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,6 +36,7 @@ class ShizukuControllerTest {
 
     private class DeadObjectException(message: String = "dead_object") : Exception(message)
     private class RemoteException(message: String = "remote_exception") : Exception(message)
+    private class BadParcelableException(message: String = "bad_parcelable") : RuntimeException(message)
 
     private class RecordingFallbackController : PrivilegedController {
         override val capabilityState: PrivilegedCapabilityState = PrivilegedCapabilityState.StandardOnly
@@ -343,16 +355,30 @@ class ShizukuControllerTest {
             throw InvocationTargetException(IllegalAccessException("hidden IActivityTaskManager.getTasks blocked"))
         }
         shell.handler = { argv, _ ->
-            assertEquals(listOf("cmd", "activity", "stack", "list"), argv)
-            ShellCommandResult(
-                exitCode = 0,
-                stdout = """
-                    Task{abcd123 #99 visible=true type=standard A=10101:com.spotify.music U=0 StackGap}
-                      * taskId=100: com.google.android.youtube/com.google.android.youtube.HomeActivity bounds=[0,0][1080,2400]
-                """.trimIndent(),
-            )
+            when (argv) {
+                listOf("dumpsys", "activity", "recents") -> ShellCommandResult(
+                    exitCode = 1,
+                    stdout = "",
+                    stderr = "recents disabled",
+                )
+                listOf("cmd", "activity", "stack", "list") -> ShellCommandResult(
+                    exitCode = 0,
+                    stdout = """
+                        Task{abcd123 #99 visible=true type=standard A=10101:com.spotify.music U=0 StackGap}
+                          * taskId=100: com.google.android.youtube/com.google.android.youtube.HomeActivity bounds=[0,0][1080,2400]
+                    """.trimIndent(),
+                )
+                else -> error("Unexpected shell argv: $argv")
+            }
         }
         val snap2 = controller.queryRunningTasksSnapshot()
+        assertEquals(
+            listOf(
+                listOf("dumpsys", "activity", "recents"),
+                listOf("cmd", "activity", "stack", "list"),
+            ),
+            shell.commands.map { it.first },
+        )
         assertEquals(setOf("com.spotify.music", "com.google.android.youtube"), snap2.runningPackages)
         assertEquals(mapOf("com.spotify.music" to 99, "com.google.android.youtube" to 100), snap2.taskIdsByPackage)
         assertEquals(ShizukuBackendKind.SHELL_FALLBACK, controller.diagnosticsSnapshot.activeBackend)
@@ -590,5 +616,478 @@ class ShizukuControllerTest {
         assertFalse(failingRepo.state.value.shizukuEnabled)
         assertFalse(diskValue.shizukuEnabled)
         assertEquals(PrivilegedCapabilityState.StandardOnly, failingController.capabilityState)
+    }
+
+    @Test
+    fun shizukuProcessRunnerSucceedsWithoutCallingBaseWaitForTimeoutOrIsAliveAndDrainsLargeOutput() {
+        val largePayload = "A".repeat(24_576)
+        val pipedIn = PipedInputStream(1024)
+        val pipedOut = PipedOutputStream(pipedIn)
+        val errBytes = ByteArrayInputStream("minor stderr".toByteArray(StandardCharsets.UTF_8))
+        val outClosed = AtomicBoolean(false)
+        val inClosed = AtomicBoolean(false)
+        val errClosed = AtomicBoolean(false)
+        val exited = AtomicBoolean(false)
+        val exitLatch = CountDownLatch(1)
+
+        val wrappedIn = object : InputStream() {
+            override fun read(): Int = pipedIn.read()
+            override fun read(b: ByteArray, off: Int, len: Int): Int = pipedIn.read(b, off, len)
+            override fun close() {
+                inClosed.set(true)
+                pipedIn.close()
+            }
+        }
+        val wrappedErr = object : InputStream() {
+            override fun read(): Int = errBytes.read()
+            override fun read(b: ByteArray, off: Int, len: Int): Int = errBytes.read(b, off, len)
+            override fun close() {
+                errClosed.set(true)
+                errBytes.close()
+            }
+        }
+        val trackedOut = object : OutputStream() {
+            override fun write(b: Int) = Unit
+            override fun close() {
+                outClosed.set(true)
+            }
+        }
+
+        val fakeProcess = object : java.lang.Process() {
+            override fun getOutputStream(): OutputStream = trackedOut
+            override fun getInputStream(): InputStream = wrappedIn
+            override fun getErrorStream(): InputStream = wrappedErr
+            override fun waitFor(): Int {
+                exitLatch.await(3, TimeUnit.SECONDS)
+                return 0
+            }
+            override fun exitValue(): Int {
+                if (!exited.get()) {
+                    // Simulates rikka.shizuku.ShizukuRemoteProcess.exitValue() over Binder
+                    throw IllegalArgumentException("process hasn't exited")
+                }
+                return 0
+            }
+            override fun destroy() = Unit
+            override fun waitFor(timeout: Long, unit: TimeUnit): Boolean =
+                throw AssertionError("Process.waitFor(long, TimeUnit) must NEVER be called")
+            override fun isAlive(): Boolean =
+                throw AssertionError("Process.isAlive() must NEVER be called")
+        }
+
+        val writerThread = Thread {
+            pipedOut.write(largePayload.toByteArray(StandardCharsets.UTF_8))
+            pipedOut.flush()
+            pipedOut.close()
+            exited.set(true)
+            exitLatch.countDown()
+        }.apply {
+            isDaemon = true
+            start()
+        }
+
+        val result = ShizukuProcessRunner.executeManagedProcess(fakeProcess, timeoutMs = 2_000L)
+        writerThread.join(2_000L)
+
+        assertFalse(result.timedOut)
+        assertEquals(0, result.exitCode)
+        assertEquals(largePayload, result.stdout)
+        assertEquals("minor stderr", result.stderr)
+        assertTrue(outClosed.get())
+        assertTrue(inClosed.get())
+        assertTrue(errClosed.get())
+
+        // Overflow > 65_536 chars still drains to EOF without pipe deadlock and truncates cleanly
+        val overflowPayload = "B".repeat(72_000)
+        val overflowIn = PipedInputStream(1024)
+        val overflowOut = PipedOutputStream(overflowIn)
+        val overflowExited = AtomicBoolean(false)
+        val overflowLatch = CountDownLatch(1)
+        val overflowProcess = object : java.lang.Process() {
+            override fun getOutputStream(): OutputStream = ByteArrayOutputStream()
+            override fun getInputStream(): InputStream = overflowIn
+            override fun getErrorStream(): InputStream = ByteArrayInputStream(ByteArray(0))
+            override fun waitFor(): Int {
+                overflowLatch.await(3, TimeUnit.SECONDS)
+                return 0
+            }
+            override fun exitValue(): Int {
+                if (!overflowExited.get()) throw IllegalArgumentException("process hasn't exited")
+                return 0
+            }
+            override fun destroy() = Unit
+            override fun waitFor(timeout: Long, unit: TimeUnit): Boolean =
+                throw AssertionError("Process.waitFor(long, TimeUnit) must NEVER be called")
+            override fun isAlive(): Boolean =
+                throw AssertionError("Process.isAlive() must NEVER be called")
+        }
+        val overflowWriter = Thread {
+            overflowOut.write(overflowPayload.toByteArray(StandardCharsets.UTF_8))
+            overflowOut.flush()
+            overflowOut.close()
+            overflowExited.set(true)
+            overflowLatch.countDown()
+        }.apply {
+            isDaemon = true
+            start()
+        }
+
+        val overflowRes = ShizukuProcessRunner.executeManagedProcess(overflowProcess, timeoutMs = 2_000L)
+        overflowWriter.join(2_000L)
+        assertFalse(overflowWriter.isAlive)
+        assertFalse(overflowRes.timedOut)
+        assertEquals(0, overflowRes.exitCode)
+        assertEquals(ShizukuProcessRunner.MAX_SHELL_OUTPUT_CHARS, overflowRes.stdout.length)
+    }
+
+    @Test
+    fun shizukuProcessRunnerHandlesTimeoutAndHostileFinallyWithoutThrowing() {
+        val pipedIn = PipedInputStream(1024)
+        val pipedOut = PipedOutputStream(pipedIn)
+        val destroyCount = AtomicInteger(0)
+        val destroyLatch = CountDownLatch(1)
+
+        val hungProcess = object : java.lang.Process() {
+            override fun getOutputStream(): OutputStream = ByteArrayOutputStream()
+            override fun getInputStream(): InputStream = pipedIn
+            override fun getErrorStream(): InputStream = ByteArrayInputStream(ByteArray(0))
+            override fun waitFor(): Int {
+                destroyLatch.await(3, TimeUnit.SECONDS)
+                return 137
+            }
+            override fun exitValue(): Int {
+                // Keeps throwing IllegalArgumentException even after destroy to exercise finally path
+                throw IllegalArgumentException("process hasn't exited")
+            }
+            override fun destroy() {
+                destroyCount.incrementAndGet()
+                runCatching { pipedOut.close() }
+                destroyLatch.countDown()
+            }
+            override fun destroyForcibly(): java.lang.Process {
+                destroy()
+                return this
+            }
+            override fun waitFor(timeout: Long, unit: TimeUnit): Boolean =
+                throw AssertionError("Process.waitFor(long, TimeUnit) must NEVER be called")
+            override fun isAlive(): Boolean =
+                throw AssertionError("Process.isAlive() must NEVER be called")
+        }
+
+        val timedOutRes = ShizukuProcessRunner.executeManagedProcess(hungProcess, timeoutMs = 60L)
+        assertTrue(timedOutRes.timedOut)
+        assertEquals(-1, timedOutRes.exitCode)
+        assertTrue(destroyCount.get() >= 1)
+
+        // Counterexample: hostile streams & destroyForcibly throwing in finally must never propagate
+        val hostileDestroyLatch = CountDownLatch(1)
+        val hostileProcess = object : java.lang.Process() {
+            private fun throwingStream(): InputStream = object : InputStream() {
+                override fun read(): Int = -1
+                override fun close() = throw IOException("close_failed")
+            }
+            override fun getOutputStream(): OutputStream = object : OutputStream() {
+                override fun write(b: Int) = Unit
+                override fun close() = throw IOException("stdin_close_failed")
+            }
+            override fun getInputStream(): InputStream = throwingStream()
+            override fun getErrorStream(): InputStream = throwingStream()
+            override fun waitFor(): Int {
+                hostileDestroyLatch.await(2, TimeUnit.SECONDS)
+                return -1
+            }
+            override fun exitValue(): Int = throw IllegalArgumentException("process hasn't exited")
+            override fun destroy() {
+                hostileDestroyLatch.countDown()
+                throw IllegalStateException("destroy_failed")
+            }
+            override fun destroyForcibly(): java.lang.Process {
+                hostileDestroyLatch.countDown()
+                throw IllegalStateException("destroy_forcibly_failed")
+            }
+        }
+        val hostileRes = ShizukuProcessRunner.executeManagedProcess(hostileProcess, timeoutMs = 50L)
+        assertTrue(hostileRes.timedOut)
+        assertEquals(-1, hostileRes.exitCode)
+    }
+
+    @Test
+    fun parseShellStackListAndBuildSnapshotHandlesAndroid15To17DumpsysRecents() {
+        val recentsDump = """
+            ACTIVITY MANAGER RECENT TASKS (dumpsys activity recents)
+              Recent tasks:
+              * Recent #0: Task{a1b2c3d #101 type=standard A=10162:org.telegram.messenger U=0 visible=true sz=1}
+              * Recent #1: Task{b2c3d4e #102 type=standard A=com.android.chrome U=0 visible=false sz=2}
+              * Recent #2: Task{c3d4e5f #103 type=standard A=10200:custom_affinity I=com.spotify.music/.MainActivity sz=1}
+              * Recent #3: Task{d4e5f6a #104 type=standard A=10205:com.google.android.keep U=0 sz=0}
+              * Recent #4: Task{e5f6a7b #105 type=standard A=10000:com.switchr.app U=0 sz=1}
+              * Recent #5: Task{f6a7b8c #106 type=standard A=1000:com.android.systemui U=0 sz=1}
+              * Recent #6: Task{0001112 #107 type=standard A=10210:com.evil;rm I=com.bad!/.Main sz=1}
+              * Recent #7: Task{1112223 #108 type=standard A=10211:com.example.dual U=0 sz=0}
+              * Recent #8: Task{2223334 #109 type=standard A=10211:com.example.dual U=0 sz=1}
+
+              Visible recent tasks (most recent first):
+              * Task{d4e5f6a #104 type=standard A=10205:com.google.android.keep U=0 sz=0}
+              * Task{a1b2c3d #101 type=standard A=10162:org.telegram.messenger U=0 visible=true sz=1}
+        """.trimIndent()
+
+        val parsed = ShizukuController.parseShellStackList(recentsDump)
+        assertEquals(
+            listOf(
+                ObservedRunningTask(101, "org.telegram.messenger", isVisible = true, hasLiveActivities = true),
+                ObservedRunningTask(102, "com.android.chrome", isVisible = true, hasLiveActivities = true),
+                ObservedRunningTask(103, "com.spotify.music", isVisible = true, hasLiveActivities = true),
+                ObservedRunningTask(104, "com.google.android.keep", isVisible = false, hasLiveActivities = false),
+                ObservedRunningTask(105, "com.switchr.app", isVisible = true, hasLiveActivities = true),
+                ObservedRunningTask(106, "com.android.systemui", isVisible = true, hasLiveActivities = true),
+                ObservedRunningTask(108, "com.example.dual", isVisible = false, hasLiveActivities = false),
+                ObservedRunningTask(109, "com.example.dual", isVisible = true, hasLiveActivities = true),
+            ),
+            parsed,
+        )
+
+        val binder = FakeBinderPort(
+            onGetRunningTasks = { throw ShizukuHiddenApiRestrictedException("getTasks blocked on API 37") },
+        )
+        val shell = FakeShellPort { argv, _ ->
+            assertEquals(listOf("dumpsys", "activity", "recents"), argv)
+            ShellCommandResult(exitCode = 0, stdout = recentsDump)
+        }
+        val controller = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = FakeGateway(),
+            binderPort = binder,
+            shellPort = shell,
+            clock = PrivilegedClock { 4_000L },
+        )
+        controller.setOptInEnabled(true)
+
+        val snap = controller.queryRunningTasksSnapshot()
+        assertEquals(1, shell.commands.size)
+        assertEquals("org.telegram.messenger", snap.topTaskPackage)
+        assertEquals(
+            setOf("org.telegram.messenger", "com.android.chrome", "com.spotify.music", "com.example.dual"),
+            snap.runningPackages,
+        )
+        assertFalse("com.google.android.keep" in snap.runningPackages)
+        assertFalse("com.switchr.app" in snap.runningPackages)
+        assertFalse("com.android.systemui" in snap.runningPackages)
+        assertEquals(104, snap.taskIdsByPackage["com.google.android.keep"])
+        assertEquals(109, snap.taskIdsByPackage["com.example.dual"])
+        assertEquals(101, snap.taskIdsByPackage["org.telegram.messenger"])
+    }
+
+    @Test
+    fun privileged4BNonFatalShellFailuresDoNotTripCircuitBreakerAndSkipSecondaryOnTimeout() {
+        var nowMs = 1_000L
+        val binder = FakeBinderPort(
+            onGetRunningTasks = { throw ShizukuHiddenApiRestrictedException("hidden getTasks") },
+        )
+        val shell = FakeShellPort { argv, _ ->
+            when (argv) {
+                listOf("dumpsys", "activity", "recents") -> ShellCommandResult(exitCode = 1, stdout = "", stderr = "error")
+                listOf("cmd", "activity", "stack", "list") -> ShellCommandResult(exitCode = 127, stdout = "", stderr = "unknown")
+                else -> error("Unexpected argv $argv")
+            }
+        }
+        val controller = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = FakeGateway(),
+            binderPort = binder,
+            shellPort = shell,
+            clock = PrivilegedClock { nowMs },
+        )
+        controller.setOptInEnabled(true)
+
+        // 1. Both commands fail non-fatally -> empty snapshot, Circuit Breaker remains closed, 4A still works
+        val snap1 = controller.queryRunningTasksSnapshot()
+        assertTrue(snap1.runningPackages.isEmpty())
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
+        assertTrue(controller.isForceCloseSupported)
+        assertFalse(controller.diagnosticsSnapshot.isCircuitBreakerOpen)
+        assertEquals(LaunchAppResult.Launched(usedPrivilegedBypass = true), controller.launchApp("com.android.chrome"))
+
+        // 2. Primary command times out -> MUST NOT invoke secondary command, still non-fatal for 4B
+        shell.commands.clear()
+        shell.handler = { _, _ -> ShellCommandResult(exitCode = -1, stdout = "", timedOut = true) }
+        val snap2 = controller.queryRunningTasksSnapshot()
+        assertTrue(snap2.runningPackages.isEmpty())
+        assertEquals(listOf(listOf("dumpsys", "activity", "recents")), shell.commands.map { it.first })
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
+        assertTrue(controller.isForceCloseSupported)
+
+        // 3. Non-fatal exception from shellPort does not trip breaker
+        shell.handler = { _, _ -> throw ShizukuRemoteExecutionException("transient stream error") }
+        val snap3 = controller.queryRunningTasksSnapshot()
+        assertTrue(snap3.runningPackages.isEmpty())
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
+
+        // 4. Primary exitCode=0 blank stdout + secondary failure commits empty TTL cache to avoid polling loop
+        shell.commands.clear()
+        shell.handler = { argv, _ ->
+            if (argv.first() == "dumpsys") {
+                ShellCommandResult(exitCode = 0, stdout = "   ")
+            } else {
+                ShellCommandResult(exitCode = 1, stdout = "")
+            }
+        }
+        val snap4 = controller.queryRunningTasksSnapshot()
+        assertTrue(snap4.runningPackages.isEmpty())
+        assertFalse(controller.isRunningTasksCacheExpired())
+        shell.commands.clear()
+        nowMs += 500L
+        controller.queryRunningTasksSnapshot()
+        assertTrue(shell.commands.isEmpty())
+    }
+
+    @Test
+    fun privileged4BFatalShellExceptionTripsCircuitBreaker() {
+        val binder = FakeBinderPort(
+            onGetRunningTasks = { throw ShizukuHiddenApiRestrictedException("hidden getTasks") },
+        )
+        val shell = FakeShellPort { _, _ -> throw SecurityException("shizuku permission denied") }
+        val controller = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = FakeGateway(),
+            binderPort = binder,
+            shellPort = shell,
+        )
+        controller.setOptInEnabled(true)
+
+        val snap = controller.queryRunningTasksSnapshot()
+        assertTrue(snap.runningPackages.isEmpty())
+        assertTrue(controller.capabilityState is PrivilegedCapabilityState.Degraded)
+        assertTrue(controller.diagnosticsSnapshot.isCircuitBreakerOpen)
+        assertFalse(controller.isForceCloseSupported)
+
+        val ctlDead = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = FakeGateway(),
+            binderPort = binder,
+            shellPort = FakeShellPort { _, _ -> throw DeadObjectException("binder died during shell") },
+        )
+        ctlDead.setOptInEnabled(true)
+        assertTrue(ctlDead.queryRunningTasksSnapshot().runningPackages.isEmpty())
+        assertTrue(ctlDead.capabilityState is PrivilegedCapabilityState.Degraded)
+        assertTrue(ctlDead.diagnosticsSnapshot.isCircuitBreakerOpen)
+    }
+
+    @Test
+    fun privileged4AShellInspectsStdoutErrorsWithoutTrippingGlobalBreakerUnlessSecurityException() {
+        assertTrue(ShizukuController.containsShellError("Error: Activity class {com.foo/.Missing} does not exist.", ""))
+        assertTrue(ShizukuController.containsShellError("Error type 3", ""))
+        assertTrue(ShizukuController.containsShellError("", "Exception: failed"))
+        assertTrue(ShizukuController.containsShellError("java.lang.SecurityException: denied", ""))
+        assertFalse(
+            ShizukuController.containsShellError(
+                "Warning: Activity not started, intent has been delivered to currently running top-most instance.",
+                "",
+            ),
+        )
+        assertFalse(
+            ShizukuController.containsShellError(
+                "Starting: Intent { cmp=com.example.ErrorActivity/.Main }",
+                "",
+            ),
+        )
+
+        val fallback = RecordingFallbackController()
+        val binder = FakeBinderPort(
+            onStartActivity = { _, _ -> throw ShizukuHiddenApiRestrictedException("hidden startActivity") },
+        )
+        val shell = FakeShellPort()
+        val controller = ShizukuController(
+            standardFallback = fallback,
+            gateway = FakeGateway(),
+            binderPort = binder,
+            shellPort = shell,
+        )
+        controller.setOptInEnabled(true)
+
+        // 1. Per-app activity error on exitCode=0 delegates to StandardController WITHOUT tripping Circuit Breaker
+        shell.handler = { _, _ ->
+            ShellCommandResult(
+                exitCode = 0,
+                stdout = "Starting: Intent { cmp=com.foo/.Missing }\nError: Activity class {com.foo/.Missing} does not exist.",
+            )
+        }
+        val missingRes = controller.launchApp("com.foo.missing")
+        assertEquals(LaunchAppResult.Launched(usedPrivilegedBypass = false), missingRes)
+        assertEquals(listOf("com.foo.missing" to false), fallback.launched)
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
+        assertFalse(controller.diagnosticsSnapshot.isCircuitBreakerOpen)
+
+        // 2. Warning ("delivered to top-most instance") with exitCode=0 counts as privileged success
+        shell.handler = { _, _ ->
+            ShellCommandResult(
+                exitCode = 0,
+                stdout = "Warning: Activity not started, intent has been delivered to currently running top-most instance.",
+            )
+        }
+        val warnRes = controller.launchApp("com.spotify.music")
+        assertEquals(LaunchAppResult.Launched(usedPrivilegedBypass = true), warnRes)
+        assertEquals(ShizukuBackendKind.SHELL_FALLBACK, controller.diagnosticsSnapshot.activeBackend)
+
+        // 3. SecurityException in stdout/stderr trips Circuit Breaker and falls back to StandardController
+        shell.handler = { _, _ ->
+            ShellCommandResult(exitCode = 0, stdout = "java.lang.SecurityException: Permission Denial")
+        }
+        val secRes = controller.launchApp("com.android.settings")
+        assertEquals(LaunchAppResult.Launched(usedPrivilegedBypass = false), secRes)
+        assertTrue(controller.capabilityState is PrivilegedCapabilityState.Degraded)
+        assertTrue(controller.diagnosticsSnapshot.isCircuitBreakerOpen)
+    }
+
+    @Test
+    fun android17BinderDriftExceptionsTriggerCleanShellFallbackAcross4A4B4C() {
+        val driftExceptions: List<() -> Throwable> = listOf(
+            { IllegalArgumentException("Parcel.readException argument mismatch") },
+            { UnsupportedOperationException("API 37 unsupported Binder op") },
+            { BadParcelableException("Parcelable mismatch") },
+            { InvocationTargetException(BadParcelableException("wrapped parcelable mismatch")) },
+        )
+
+        for (errorFactory in driftExceptions) {
+            val nowMs = 1_000L
+            val binder = FakeBinderPort(
+                onStartActivity = { _, _ -> throw errorFactory() },
+                onGetRunningTasks = { throw errorFactory() },
+                onForceStop = { throw errorFactory() },
+                onRemoveTask = { throw errorFactory() },
+            )
+            val shell = FakeShellPort { argv, _ ->
+                when (argv.first()) {
+                    "dumpsys" -> ShellCommandResult(
+                        exitCode = 0,
+                        stdout = "Task{abc #77 A=10101:org.telegram.messenger sz=1}",
+                    )
+                    "cmd" -> ShellCommandResult(exitCode = 0, stdout = "")
+                    else -> ShellCommandResult(exitCode = 1, stdout = "")
+                }
+            }
+            val controller = ShizukuController(
+                standardFallback = RecordingFallbackController(),
+                gateway = FakeGateway(),
+                binderPort = binder,
+                shellPort = shell,
+                clock = PrivilegedClock { nowMs },
+            )
+            controller.setOptInEnabled(true)
+
+            assertEquals(LaunchAppResult.Launched(usedPrivilegedBypass = true), controller.launchApp("com.android.chrome"))
+            assertEquals(ShizukuBackendKind.SHELL_FALLBACK, controller.diagnosticsSnapshot.activeBackend)
+            assertFalse(controller.diagnosticsSnapshot.isCircuitBreakerOpen)
+
+            val snap = controller.queryRunningTasksSnapshot()
+            assertEquals(setOf("org.telegram.messenger"), snap.runningPackages)
+            assertFalse(controller.diagnosticsSnapshot.isCircuitBreakerOpen)
+
+            assertEquals(
+                CloseAppResult.Closed(removedFromRecents = true),
+                controller.closeApp("org.telegram.messenger", taskId = 77),
+            )
+            assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
+            assertFalse(controller.diagnosticsSnapshot.isCircuitBreakerOpen)
+        }
     }
 }

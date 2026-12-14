@@ -10,9 +10,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -164,21 +166,34 @@ fun AppsManagementScreen(
         SingleChoiceSegmentedButtonRow(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .height(IntrinsicSize.Max),
         ) {
             SegmentedButton(
                 selected = activeSubTab == AppsSubTab.PINNED,
                 onClick = { activeSubTab = AppsSubTab.PINNED },
                 shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                modifier = Modifier.fillMaxHeight(),
             ) {
-                Text(stringResource(R.string.apps_subtab_pinned))
+                Text(
+                    text = stringResource(R.string.apps_subtab_pinned),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
             SegmentedButton(
                 selected = activeSubTab == AppsSubTab.EXCLUSIONS_AND_BLACKLIST,
                 onClick = { activeSubTab = AppsSubTab.EXCLUSIONS_AND_BLACKLIST },
                 shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                modifier = Modifier.fillMaxHeight(),
             ) {
-                Text(stringResource(R.string.apps_subtab_exclusions))
+                Text(
+                    text = stringResource(R.string.apps_subtab_exclusions),
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
 
@@ -194,38 +209,70 @@ fun AppsManagementScreen(
                             modifier = Modifier.padding(16.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            SingleChoiceSegmentedButtonRow(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(IntrinsicSize.Max),
+                            ) {
                                 SegmentedButton(
                                     selected = mruSnapshot.pinnedSetBinding == PinnedSetBinding.SHARED,
                                     onClick = { onSetPinnedSetBinding(PinnedSetBinding.SHARED) },
                                     shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                                    modifier = Modifier.fillMaxHeight(),
                                 ) {
-                                    Text(stringResource(R.string.apps_pinned_binding_shared))
+                                    Text(
+                                        text = stringResource(R.string.apps_pinned_binding_shared),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                 }
                                 SegmentedButton(
                                     selected = mruSnapshot.pinnedSetBinding == PinnedSetBinding.PER_EDGE,
                                     onClick = { onSetPinnedSetBinding(PinnedSetBinding.PER_EDGE) },
                                     shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                                    modifier = Modifier.fillMaxHeight(),
                                 ) {
-                                    Text(stringResource(R.string.apps_pinned_binding_per_edge))
+                                    Text(
+                                        text = stringResource(R.string.apps_pinned_binding_per_edge),
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                 }
                             }
 
                             if (mruSnapshot.pinnedSetBinding == PinnedSetBinding.PER_EDGE) {
-                                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                                SingleChoiceSegmentedButtonRow(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(IntrinsicSize.Max),
+                                ) {
                                     SegmentedButton(
                                         selected = effectiveSlot == PinnedSetSlot.LEFT,
                                         onClick = { selectedSlot = PinnedSetSlot.LEFT },
                                         shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                                        modifier = Modifier.fillMaxHeight(),
                                     ) {
-                                        Text(stringResource(R.string.apps_slot_left))
+                                        Text(
+                                            text = stringResource(R.string.apps_slot_left),
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
                                     }
                                     SegmentedButton(
                                         selected = effectiveSlot == PinnedSetSlot.RIGHT,
                                         onClick = { selectedSlot = PinnedSetSlot.RIGHT },
                                         shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                                        modifier = Modifier.fillMaxHeight(),
                                     ) {
-                                        Text(stringResource(R.string.apps_slot_right))
+                                        Text(
+                                            text = stringResource(R.string.apps_slot_right),
+                                            maxLines = 1,
+                                            softWrap = false,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
                                     }
                                 }
                             }
@@ -579,7 +626,11 @@ fun AppsManagementScreen(
                                     )
                                 }
 
-                                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                                SingleChoiceSegmentedButtonRow(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(IntrinsicSize.Max),
+                                ) {
                                     val modes = listOf(
                                         EdgeExclusionMode.NONE to stringResource(R.string.apps_5a_none),
                                         EdgeExclusionMode.LEFT_ONLY to stringResource(R.string.apps_5a_left),
@@ -594,11 +645,15 @@ fun AppsManagementScreen(
                                                 index = idx,
                                                 count = modes.size,
                                             ),
+                                            modifier = Modifier.fillMaxHeight(),
+                                            icon = {},
                                         ) {
                                             Text(
                                                 text = label,
                                                 style = MaterialTheme.typography.labelSmall,
                                                 maxLines = 1,
+                                                softWrap = false,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
                                         }
                                     }

@@ -23,7 +23,6 @@ import com.switchr.app.mru.AndroidHomePackageResolver
 import com.switchr.app.mru.SwitchrMruStoreProvider
 import com.switchr.app.service.SwitchrAccessibilityService
 import java.io.BufferedReader
-import java.io.Closeable
 import java.io.File
 import java.io.InputStream
 import java.io.InputStreamReader
@@ -32,6 +31,7 @@ import java.lang.reflect.Method
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -39,6 +39,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
 import rikka.shizuku.ShizukuBinderWrapper
+import rikka.shizuku.ShizukuRemoteProcess
 import rikka.shizuku.SystemServiceHelper
 
 object PrivilegedPreferencesCodec {
@@ -387,43 +388,37 @@ class AndroidShizukuBinderAdapter : ShizukuBinderPort {
 }
 
 /**
- * Level-2 pure-argv command adapter wrapping private static `Shizuku.newProcess` via reflection.
- * Never uses `sh -c`, bounds stdout/stderr buffers, and closes all streams plus destroys the
- * process in `finally`.
+ * Pure-process runner managing [java.lang.Process] and [ShizukuRemoteProcess] lifecycles safely.
+ *
+ * Avoids timed `waitFor` and default process-liveness checks on [java.lang.Process] because
+ * [ShizukuRemoteProcess] (`dev.rikka.shizuku:api:13.1.5`) does not override either method, causing
+ * JDK/ART base implementations to treat `IllegalArgumentException("process hasn't exited")` from
+ * Binder `exitValue()` as a fatal error.
  */
-class AndroidShizukuShellAdapter : ShizukuShellPort {
-    private val methodLock = Any()
+internal object ShizukuProcessRunner {
+    internal const val MAX_SHELL_OUTPUT_CHARS = 65_536
+    private const val STREAM_JOIN_WAIT_MS = 250L
 
-    @Volatile
-    private var cachedNewProcessMethod: Method? = null
+    private data class ProcessWaitOutcome(
+        val finished: Boolean,
+        val capturedExitCode: Int?,
+    )
 
-    override fun executeCommand(
-        argv: List<String>,
+    fun executeManagedProcess(
+        process: java.lang.Process,
         timeoutMs: Long,
     ): ShellCommandResult {
-        require(argv.isNotEmpty()) { "argv must not be empty" }
-        val newProcessMethod = resolveNewProcessMethod()
-        val commandArray = argv.toTypedArray()
-        val process: java.lang.Process = try {
-            newProcessMethod.invoke(null, commandArray, null, null) as? java.lang.Process
-                ?: throw ShizukuRemoteExecutionException("Shizuku.newProcess returned null")
-        } catch (e: InvocationTargetException) {
-            throw (e.targetException ?: e.cause ?: e)
-        }
-
         val outBuf = StringBuffer()
         val errBuf = StringBuffer()
         try {
-            closeQuietly(process.outputStream)
-            val outThread = startDrainThread("switchr-shz-out", process.inputStream, outBuf)
-            val errThread = startDrainThread("switchr-shz-err", process.errorStream, errBuf)
-            val finished = process.waitFor(timeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
-            if (!finished) {
-                if (process.isAlive) {
-                    process.destroyForcibly()
-                }
-                outThread.join(STREAM_JOIN_WAIT_MS)
-                errThread.join(STREAM_JOIN_WAIT_MS)
+            runCatching { process.outputStream?.close() }
+            val outThread = startDrainThread("switchr-shz-out", runCatching { process.inputStream }.getOrNull(), outBuf)
+            val errThread = startDrainThread("switchr-shz-err", runCatching { process.errorStream }.getOrNull(), errBuf)
+            val outcome = waitForProcessWithTimeout(process, timeoutMs)
+            if (!outcome.finished) {
+                destroyProcessSafely(process)
+                joinDrainThreadQuietly(outThread)
+                joinDrainThreadQuietly(errThread)
                 return ShellCommandResult(
                     exitCode = -1,
                     stdout = outBuf.toString(),
@@ -431,47 +426,127 @@ class AndroidShizukuShellAdapter : ShizukuShellPort {
                     timedOut = true,
                 )
             }
-            outThread.join(STREAM_JOIN_WAIT_MS)
-            errThread.join(STREAM_JOIN_WAIT_MS)
+            joinDrainThreadQuietly(outThread)
+            joinDrainThreadQuietly(errThread)
+            val exitCode = outcome.capturedExitCode
+                ?: runCatching { process.exitValue() }
+                    .getOrElse { runCatching { process.waitFor() }.getOrDefault(-1) }
             return ShellCommandResult(
-                exitCode = process.exitValue(),
+                exitCode = exitCode,
                 stdout = outBuf.toString(),
                 stderr = errBuf.toString(),
                 timedOut = false,
             )
         } finally {
-            closeQuietly(process.outputStream)
-            closeQuietly(process.inputStream)
-            closeQuietly(process.errorStream)
-            if (process.isAlive) {
-                process.destroyForcibly()
+            runCatching { process.outputStream?.close() }
+            runCatching { process.inputStream?.close() }
+            runCatching { process.errorStream?.close() }
+            runCatching {
+                if (isProcessAliveSafely(process)) {
+                    destroyProcessSafely(process)
+                }
             }
         }
     }
 
-    private fun resolveNewProcessMethod(): Method {
-        cachedNewProcessMethod?.let { return it }
-        return synchronized(methodLock) {
-            cachedNewProcessMethod?.let { return it }
-            val method = Shizuku::class.java.getDeclaredMethod(
-                "newProcess",
-                Array<String>::class.java,
-                Array<String>::class.java,
-                String::class.java,
-            )
-            method.isAccessible = true
-            cachedNewProcessMethod = method
-            method
+    private fun waitForProcessWithTimeout(
+        process: java.lang.Process,
+        timeoutMs: Long,
+    ): ProcessWaitOutcome {
+        val effectiveTimeoutMs = timeoutMs.coerceAtLeast(1L)
+        if (process is ShizukuRemoteProcess) {
+            try {
+                val completed = process.waitForTimeout(effectiveTimeoutMs, TimeUnit.MILLISECONDS)
+                return ProcessWaitOutcome(finished = completed, capturedExitCode = null)
+            } catch (_: NoSuchMethodError) {
+                // Fall through to daemon waiter thread if ShizukuRemoteProcess lacks waitForTimeout.
+            } catch (_: UnsupportedOperationException) {
+                // Fall through to daemon waiter thread.
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return ProcessWaitOutcome(finished = false, capturedExitCode = null)
+            }
+        }
+
+        val capturedCode = AtomicReference<Int?>(null)
+        val waitFailure = AtomicReference<Throwable?>(null)
+        val waitThread = Thread(
+            {
+                try {
+                    capturedCode.set(process.waitFor())
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                } catch (t: Throwable) {
+                    waitFailure.set(t)
+                }
+            },
+            "switchr-shz-wait",
+        ).apply {
+            isDaemon = true
+            start()
+        }
+
+        try {
+            waitThread.join(effectiveTimeoutMs)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            waitThread.interrupt()
+            return ProcessWaitOutcome(finished = false, capturedExitCode = null)
+        }
+
+        if (waitThread.isAlive) {
+            waitThread.interrupt()
+            return ProcessWaitOutcome(finished = false, capturedExitCode = null)
+        }
+
+        waitFailure.get()?.let { throw it }
+        return ProcessWaitOutcome(finished = true, capturedExitCode = capturedCode.get())
+    }
+
+    internal fun isProcessAliveSafely(process: java.lang.Process): Boolean {
+        if (process is ShizukuRemoteProcess) {
+            try {
+                return process.alive()
+            } catch (_: Throwable) {
+                // Fall through to exitValue check.
+            }
+        }
+        return try {
+            process.exitValue()
+            false
+        } catch (_: IllegalThreadStateException) {
+            true
+        } catch (_: IllegalArgumentException) {
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun destroyProcessSafely(process: java.lang.Process) {
+        runCatching {
+            process.destroyForcibly()
+        }.onFailure {
+            runCatching { process.destroy() }
+        }
+    }
+
+    private fun joinDrainThreadQuietly(thread: Thread) {
+        try {
+            thread.join(STREAM_JOIN_WAIT_MS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
         }
     }
 
     private fun startDrainThread(
         threadName: String,
-        stream: InputStream,
+        stream: InputStream?,
         target: StringBuffer,
     ): Thread {
         val thread = Thread(
             {
+                if (stream == null) return@Thread
                 var totalAppended = 0
                 val buffer = CharArray(1024)
                 try {
@@ -497,19 +572,49 @@ class AndroidShizukuShellAdapter : ShizukuShellPort {
         thread.start()
         return thread
     }
+}
 
-    private fun closeQuietly(closeable: Closeable?) {
-        if (closeable == null) return
-        try {
-            closeable.close()
-        } catch (_: Throwable) {
-            // Ignore stream close failures during teardown.
+/**
+ * Level-2 pure-argv command adapter wrapping private static `Shizuku.newProcess` via reflection.
+ * Never uses `sh -c`, bounds stdout/stderr buffers, and delegates safe process teardown to
+ * [ShizukuProcessRunner].
+ */
+class AndroidShizukuShellAdapter : ShizukuShellPort {
+    private val methodLock = Any()
+
+    @Volatile
+    private var cachedNewProcessMethod: Method? = null
+
+    override fun executeCommand(
+        argv: List<String>,
+        timeoutMs: Long,
+    ): ShellCommandResult {
+        require(argv.isNotEmpty()) { "argv must not be empty" }
+        val newProcessMethod = resolveNewProcessMethod()
+        val commandArray = argv.toTypedArray()
+        val process: java.lang.Process = try {
+            newProcessMethod.invoke(null, commandArray, null, null) as? java.lang.Process
+                ?: throw ShizukuRemoteExecutionException("Shizuku.newProcess returned null")
+        } catch (e: InvocationTargetException) {
+            throw (e.targetException ?: e.cause ?: e)
         }
+        return ShizukuProcessRunner.executeManagedProcess(process, timeoutMs)
     }
 
-    companion object {
-        private const val MAX_SHELL_OUTPUT_CHARS = 16_384
-        private const val STREAM_JOIN_WAIT_MS = 250L
+    private fun resolveNewProcessMethod(): Method {
+        cachedNewProcessMethod?.let { return it }
+        return synchronized(methodLock) {
+            cachedNewProcessMethod?.let { return it }
+            val method = Shizuku::class.java.getDeclaredMethod(
+                "newProcess",
+                Array<String>::class.java,
+                Array<String>::class.java,
+                String::class.java,
+            )
+            method.isAccessible = true
+            cachedNewProcessMethod = method
+            method
+        }
     }
 }
 

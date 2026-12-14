@@ -35,7 +35,7 @@
     <string name="onboarding_step3_action">Abrir Acceso de Uso</string>
     <string name="onboarding_step3_refresh">Verificar ahora</string>
     <string name="onboarding_step4_title">4. Modo Avanzado Shizuku (Opcional • 4A–4C)</string>
-    <string name="onboarding_step4_desc">Switchr funciona al 100%% en modo estándar sin privilegios. Al activar Shizuku opcionalmente (TKT-007) se habilitan cierre forzado real (CLOSE_APP), indicadores vivos en RAM y lanzamiento inmediato tras Inicio.</string>
+    <string name="onboarding_step4_desc" formatted="false">Switchr funciona al 100% en modo estándar sin privilegios. Al activar Shizuku opcionalmente (TKT-007) se habilitan cierre forzado real (CLOSE_APP), indicadores vivos en RAM y lanzamiento inmediato tras Inicio.</string>
     <string name="onboarding_shizuku_status_standard">Modo actual: Estándar (sin Shizuku)</string>
     <string name="onboarding_shizuku_status_ready">Modo actual: Shizuku activo</string>
     <string name="onboarding_shizuku_status_degraded">Modo actual: Degradado (%1$s)</string>
@@ -153,9 +153,9 @@
     <string name="switcher_reset_btn">Restaurar Slide &amp; Slidebar</string>
 
     <string name="apps_subtab_pinned">Apps Fijadas</string>
-    <string name="apps_subtab_exclusions">Exclusiones 5A &amp; Blacklist</string>
-    <string name="apps_pinned_binding_shared">Lista compartida (SHARED)</string>
-    <string name="apps_pinned_binding_per_edge">Sets independientes por borde (PER_EDGE)</string>
+    <string name="apps_subtab_exclusions">Exclusiones</string>
+    <string name="apps_pinned_binding_shared">Lista única</string>
+    <string name="apps_pinned_binding_per_edge">Por borde</string>
     <string name="apps_slot_left">Izquierda</string>
     <string name="apps_slot_right">Derecha</string>
     <string name="apps_btn_pin_app">Fijar app</string>

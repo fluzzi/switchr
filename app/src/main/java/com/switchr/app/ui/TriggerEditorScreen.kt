@@ -7,10 +7,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -50,6 +52,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.switchr.app.R
 import com.switchr.app.trigger.BackCoexistenceMode
@@ -181,7 +184,11 @@ fun TriggerEditorScreen(
                         text = stringResource(R.string.trigger_orientation_section),
                         style = MaterialTheme.typography.titleMedium,
                     )
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    SingleChoiceSegmentedButtonRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Max),
+                    ) {
                         SegmentedButton(
                             selected = selectedOrientation == ScreenOrientation.PORTRAIT,
                             onClick = {
@@ -189,8 +196,14 @@ fun TriggerEditorScreen(
                                 selectedOrientation = ScreenOrientation.PORTRAIT
                             },
                             shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                            modifier = Modifier.fillMaxHeight(),
                         ) {
-                            Text(stringResource(R.string.trigger_profile_portrait))
+                            Text(
+                                text = stringResource(R.string.trigger_profile_portrait),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                         SegmentedButton(
                             selected = selectedOrientation == ScreenOrientation.LANDSCAPE,
@@ -199,8 +212,14 @@ fun TriggerEditorScreen(
                                 selectedOrientation = ScreenOrientation.LANDSCAPE
                             },
                             shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                            modifier = Modifier.fillMaxHeight(),
                         ) {
-                            Text(stringResource(R.string.trigger_profile_landscape))
+                            Text(
+                                text = stringResource(R.string.trigger_profile_landscape),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
 
@@ -486,7 +505,11 @@ fun TriggerEditorScreen(
                         text = stringResource(R.string.trigger_coexistence_section),
                         style = MaterialTheme.typography.titleMedium,
                     )
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    SingleChoiceSegmentedButtonRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(IntrinsicSize.Max),
+                    ) {
                         SegmentedButton(
                             selected = effectiveConfig.coexistenceMode == BackCoexistenceMode.STANDARD_200DP_CAP,
                             onClick = {
@@ -495,8 +518,14 @@ fun TriggerEditorScreen(
                                 }
                             },
                             shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                            modifier = Modifier.fillMaxHeight(),
                         ) {
-                            Text(stringResource(R.string.trigger_mode_standard))
+                            Text(
+                                text = stringResource(R.string.trigger_mode_standard),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                         SegmentedButton(
                             selected = effectiveConfig.coexistenceMode == BackCoexistenceMode.EXTENDED_ABOVE_200DP,
@@ -506,8 +535,14 @@ fun TriggerEditorScreen(
                                 }
                             },
                             shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                            modifier = Modifier.fillMaxHeight(),
                         ) {
-                            Text(stringResource(R.string.trigger_mode_extended))
+                            Text(
+                                text = stringResource(R.string.trigger_mode_extended),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
 
@@ -782,7 +817,11 @@ private fun EdgeRoleSelector(
             text = label,
             style = MaterialTheme.typography.labelLarge,
         )
-        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+        SingleChoiceSegmentedButtonRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(IntrinsicSize.Max),
+        ) {
             val roles = listOf(
                 EdgeRole.SLIDE to stringResource(R.string.trigger_role_slide),
                 EdgeRole.SLIDEBAR to stringResource(R.string.trigger_role_slidebar),
@@ -793,8 +832,14 @@ private fun EdgeRoleSelector(
                     selected = selected == role,
                     onClick = { onSelected(role) },
                     shape = SegmentedButtonDefaults.itemShape(index = index, count = roles.size),
+                    modifier = Modifier.fillMaxHeight(),
                 ) {
-                    Text(roleLabel, maxLines = 1)
+                    Text(
+                        text = roleLabel,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
