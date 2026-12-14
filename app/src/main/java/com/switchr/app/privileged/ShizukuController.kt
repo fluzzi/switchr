@@ -110,6 +110,12 @@ interface ShizukuBinderPort {
         adjacent: Boolean,
     ): Int
 
+    fun startActivityPrivileged(
+        target: ResolvedComponentTarget,
+        adjacent: Boolean,
+        transitionMode: AppLaunchTransitionMode,
+    ): Int = startActivityPrivileged(target, adjacent)
+
     fun getRunningTasks(maxTasks: Int): List<ObservedRunningTask>
 
     fun forceStopPackage(packageName: String): Boolean
@@ -237,12 +243,26 @@ class ShizukuController(
     private val onDiagnosticsPublished: (ShizukuDiagnosticsSnapshot) -> Unit = {},
     private val onCapabilityChanged: (PrivilegedCapabilityState) -> Unit = {},
     private val onErrorLogger: (String, Throwable) -> Unit = { _, _ -> },
+    private val isPostHomeBypassNeeded: (() -> Boolean)? = null,
 ) : PrivilegedController {
 
     private val stateLock = Any()
     private val systemBackMutationLock = Any()
+    private val homeTrackerLock = Any()
     private var stateEpoch: Long = 0L
     private var inFlightSuppressionWrites: Int = 0
+
+    @Volatile
+    private var hasHomeTrackerConfigured: Boolean = false
+
+    @Volatile
+    private var hasRecordedHomeVisit: Boolean = false
+
+    @Volatile
+    private var lastHomeVisitedUptimeMs: Long = 0L
+
+    @Volatile
+    private var isCurrentlyAtHome: Boolean = false
 
     @Volatile
     private var publishedCapabilityState: PrivilegedCapabilityState = PrivilegedCapabilityState.StandardOnly
@@ -587,22 +607,91 @@ class ShizukuController(
         return refreshStatus()
     }
 
+    override fun notifyForegroundIsHome(isHome: Boolean, uptimeMs: Long) {
+        val safeUptime = uptimeMs.coerceAtLeast(0L)
+        synchronized(homeTrackerLock) {
+            hasHomeTrackerConfigured = true
+            val wasAtHome = isCurrentlyAtHome
+            isCurrentlyAtHome = isHome
+            if (isHome || wasAtHome) {
+                lastHomeVisitedUptimeMs = safeUptime
+                hasRecordedHomeVisit = true
+            }
+        }
+    }
+
+    override fun notifyGlobalHomeDispatched(uptimeMs: Long) {
+        val safeUptime = uptimeMs.coerceAtLeast(0L)
+        synchronized(homeTrackerLock) {
+            hasHomeTrackerConfigured = true
+            isCurrentlyAtHome = true
+            lastHomeVisitedUptimeMs = safeUptime
+            hasRecordedHomeVisit = true
+        }
+    }
+
+    internal fun effectivePostHomeBypassNeeded(): Boolean {
+        isPostHomeBypassNeeded?.let { return it() }
+        val configured: Boolean
+        val atHome: Boolean
+        val recordedVisit: Boolean
+        val visitedAt: Long
+        synchronized(homeTrackerLock) {
+            configured = hasHomeTrackerConfigured
+            atHome = isCurrentlyAtHome
+            recordedVisit = hasRecordedHomeVisit
+            visitedAt = lastHomeVisitedUptimeMs
+        }
+        if (!configured) return true
+        if (atHome) return true
+        if (!recordedVisit) return false
+        val now = clock.nowUptimeMs()
+        return now >= visitedAt && (now - visitedAt) <= POST_HOME_BYPASS_WINDOW_MS
+    }
+
     override fun launchApp(packageName: String): LaunchAppResult =
-        launchInternal(packageName = packageName, adjacent = false)
+        launchInternal(
+            packageName = packageName,
+            adjacent = false,
+            transitionMode = AppLaunchTransitionMode.SYSTEM_DEFAULT,
+        )
+
+    override fun launchApp(
+        packageName: String,
+        transitionMode: AppLaunchTransitionMode,
+    ): LaunchAppResult = launchInternal(
+        packageName = packageName,
+        adjacent = false,
+        transitionMode = transitionMode,
+    )
 
     override fun launchAppAdjacent(packageName: String): LaunchAppResult =
-        launchInternal(packageName = packageName, adjacent = true)
+        launchInternal(
+            packageName = packageName,
+            adjacent = true,
+            transitionMode = AppLaunchTransitionMode.SYSTEM_DEFAULT,
+        )
+
+    override fun launchAppAdjacent(
+        packageName: String,
+        transitionMode: AppLaunchTransitionMode,
+    ): LaunchAppResult = launchInternal(
+        packageName = packageName,
+        adjacent = true,
+        transitionMode = transitionMode,
+    )
 
     private fun launchInternal(
         packageName: String,
         adjacent: Boolean,
+        transitionMode: AppLaunchTransitionMode,
     ): LaunchAppResult {
         val trimmed = packageName.trim()
         if (trimmed.isEmpty()) {
             return LaunchAppResult.FailedSafe(packageName, "blank_package_name")
         }
         if (publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady) {
-            return delegateLaunchToStandard(trimmed, adjacent)
+            return delegateLaunchToStandard(trimmed, adjacent, transitionMode)
         }
         if (!PackageTokenValidator.isValidPackageName(trimmed)) {
             return LaunchAppResult.FailedSafe(trimmed, "invalid_package_token")
@@ -614,7 +703,7 @@ class ShizukuController(
             val chain = causalChain(t)
             rethrowVmErrors(chain)
             tripCircuitBreaker(reasonFromChain(chain), t)
-            return delegateLaunchToStandard(trimmed, adjacent)
+            return delegateLaunchToStandard(trimmed, adjacent, transitionMode)
         } ?: return LaunchAppResult.NotFound(trimmed)
 
         if (!PackageTokenValidator.isValidPackageName(target.packageName) ||
@@ -624,7 +713,7 @@ class ShizukuController(
         }
 
         val binderOutcome = try {
-            val startStatus = binderPort.startActivityPrivileged(target, adjacent)
+            val startStatus = binderPort.startActivityPrivileged(target, adjacent, transitionMode)
             if (startStatus >= 0) {
                 updateActiveBackend(ShizukuBackendKind.BINDER)
                 return LaunchAppResult.Launched(usedPrivilegedBypass = true)
@@ -638,20 +727,32 @@ class ShizukuController(
         rethrowVmErrors(binderChain)
         if (isFatalBinderOrPermissionFailure(binderChain)) {
             tripCircuitBreaker(reasonFromChain(binderChain), binderOutcome)
-            return delegateLaunchToStandard(trimmed, adjacent)
+            return delegateLaunchToStandard(trimmed, adjacent, transitionMode)
         }
         if (!isBinderFallbackEligible(binderChain)) {
             tripCircuitBreaker(reasonFromChain(binderChain), binderOutcome)
-            return delegateLaunchToStandard(trimmed, adjacent)
+            return delegateLaunchToStandard(trimmed, adjacent, transitionMode)
+        }
+
+        val isCustomPreset = transitionMode == AppLaunchTransitionMode.FADE ||
+            transitionMode == AppLaunchTransitionMode.SLIDE_HORIZONTAL ||
+            transitionMode == AppLaunchTransitionMode.ZOOM_REVEAL
+        if (isCustomPreset && !effectivePostHomeBypassNeeded()) {
+            return delegateLaunchToStandard(trimmed, adjacent, transitionMode)
         }
 
         val shell = shellPort
         if (shell == null) {
             tripCircuitBreaker(reasonFromChain(binderChain), binderOutcome)
-            return delegateLaunchToStandard(trimmed, adjacent)
+            return delegateLaunchToStandard(trimmed, adjacent, transitionMode)
         }
 
-        val flags = if (adjacent) ADJACENT_LAUNCH_FLAGS else LAUNCH_FLAGS
+        val baseFlags = if (adjacent) ADJACENT_LAUNCH_FLAGS else LAUNCH_FLAGS
+        val effectiveFlags = if (transitionMode == AppLaunchTransitionMode.INSTANT_NONE) {
+            baseFlags or NO_ANIMATION_FLAG
+        } else {
+            baseFlags
+        }
         val argv = listOf(
             "cmd",
             "activity",
@@ -663,7 +764,7 @@ class ShizukuController(
             "-c",
             "android.intent.category.LAUNCHER",
             "-f",
-            flags.toString(),
+            effectiveFlags.toString(),
             "-n",
             "${target.packageName}/${target.activityClassName}",
         )
@@ -678,13 +779,13 @@ class ShizukuController(
                     else -> "shell_launch_security_exception"
                 }
                 tripCircuitBreaker(reason, null)
-                delegateLaunchToStandard(trimmed, adjacent)
+                delegateLaunchToStandard(trimmed, adjacent, transitionMode)
             } else if (containsShellError(res.stdout, res.stderr)) {
                 val errDetail = ShizukuRemoteExecutionException(
                     "shell_launch_app_error for $trimmed: ${res.stdout.ifBlank { res.stderr }.take(200)}",
                 )
                 onErrorLogger("Shizuku 4A shell launch error (non-fatal)", errDetail)
-                delegateLaunchToStandard(trimmed, adjacent)
+                delegateLaunchToStandard(trimmed, adjacent, transitionMode)
             } else {
                 updateActiveBackend(ShizukuBackendKind.SHELL_FALLBACK)
                 LaunchAppResult.Launched(usedPrivilegedBypass = true)
@@ -693,7 +794,7 @@ class ShizukuController(
             val chain = causalChain(t)
             rethrowVmErrors(chain)
             tripCircuitBreaker(reasonFromChain(chain), t)
-            delegateLaunchToStandard(trimmed, adjacent)
+            delegateLaunchToStandard(trimmed, adjacent, transitionMode)
         }
     }
 
@@ -1225,10 +1326,11 @@ class ShizukuController(
     private fun delegateLaunchToStandard(
         packageName: String,
         adjacent: Boolean,
+        transitionMode: AppLaunchTransitionMode,
     ): LaunchAppResult = if (adjacent) {
-        standardFallback.launchAppAdjacent(packageName)
+        standardFallback.launchAppAdjacent(packageName, transitionMode)
     } else {
-        standardFallback.launchApp(packageName)
+        standardFallback.launchApp(packageName, transitionMode)
     }
 
     private fun updateActiveBackend(backend: ShizukuBackendKind) {
@@ -1359,7 +1461,8 @@ class ShizukuController(
         val packages = LinkedHashSet<String>(tasks.size)
         val taskIds = LinkedHashMap<String, Int>(tasks.size)
         val taskIdFromLive = HashMap<String, Boolean>(tasks.size)
-        var topPkg: String? = null
+        var firstVisibleLivePkg: String? = null
+        var firstAnyLivePkg: String? = null
         for (task in tasks) {
             val pkg = task.packageName.trim()
             if (pkg.isEmpty() || pkg == ownPackageName || pkg == SYSTEM_UI_PACKAGE) {
@@ -1376,12 +1479,16 @@ class ShizukuController(
                 }
             }
             if (task.hasLiveActivities) {
-                if (topPkg == null) {
-                    topPkg = pkg
+                if (task.isVisible && firstVisibleLivePkg == null) {
+                    firstVisibleLivePkg = pkg
+                }
+                if (firstAnyLivePkg == null) {
+                    firstAnyLivePkg = pkg
                 }
                 packages.add(pkg)
             }
         }
+        val topPkg = firstVisibleLivePkg ?: firstAnyLivePkg
         return RunningTasksSnapshot(
             runningPackages = packages,
             taskIdsByPackage = taskIds,
@@ -1485,6 +1592,8 @@ class ShizukuController(
         const val MAX_RUNNING_TASKS_QUERY: Int = 32
         const val LAUNCH_FLAGS: Int = 0x10200000
         const val ADJACENT_LAUNCH_FLAGS: Int = 0x10201000
+        const val NO_ANIMATION_FLAG: Int = 0x00010000
+        const val POST_HOME_BYPASS_WINDOW_MS: Long = 5_500L
         const val SYSTEM_UI_PACKAGE: String = "com.android.systemui"
         const val ANDROID_FRAMEWORK_PACKAGE: String = "android"
         const val SHIZUKU_MANAGER_PACKAGE: String = "moe.shizuku.privileged.api"
@@ -1499,6 +1608,8 @@ class ShizukuController(
         private val A_TOKEN_REGEX = Regex("""\bA=(?:\d+:)?([^\s}]+)""")
         private val I_TOKEN_REGEX = Regex("""\bI=([^\s/}]+)/""")
         private val SZ_REGEX = Regex("""\bsz=(\d+)\b""")
+        private val VISIBLE_REGEX = Regex("""\bvisible=(true|false)\b""")
+        private val FIELD_ASSIGNED_TASK_REGEX = Regex("""[A-Za-z0-9_]+\s*=\s*Task\{""")
 
         internal fun parseBackGestureInsetValue(stdout: String): Pair<String?, Boolean> {
             val trimmed = stdout.trim()
@@ -1526,10 +1637,74 @@ class ShizukuController(
 
         internal fun parseShellStackList(stdout: String): List<ObservedRunningTask> {
             if (stdout.isBlank()) return emptyList()
+            val hasRecentTasksSection = stdout.lineSequence().any {
+                it.trim().equals("Recent tasks:", ignoreCase = true)
+            }
             val tasks = ArrayList<ObservedRunningTask>()
             val seenTaskIds = HashSet<Int>()
+            var insideHiddenTasksBlock = false
+            var inRecentTasks = !hasRecentTasksSection
+            var recentHeaderIndent = 2
+
             for (line in stdout.lineSequence()) {
-                val taskBlockMatch = TASK_BLOCK_REGEX.find(line)
+                val firstNonWs = line.indexOfFirst { !it.isWhitespace() }
+                if (firstNonWs < 0) continue
+                val leadingSpaces = firstNonWs
+                val trimmed = line.trim()
+
+                if (insideHiddenTasksBlock) {
+                    if (trimmed.contains(']')) {
+                        insideHiddenTasksBlock = false
+                    }
+                    continue
+                }
+                val hiddenEqIdx = trimmed.indexOf("mHiddenTasks=", ignoreCase = true)
+                if (hiddenEqIdx >= 0) {
+                    val openBracket = trimmed.indexOf('[', startIndex = hiddenEqIdx)
+                    if (openBracket >= 0 && trimmed.indexOf(']', startIndex = openBracket) < 0) {
+                        insideHiddenTasksBlock = true
+                    }
+                    continue
+                }
+
+                if (hasRecentTasksSection) {
+                    if (!inRecentTasks) {
+                        if (trimmed.equals("Recent tasks:", ignoreCase = true)) {
+                            inRecentTasks = true
+                            recentHeaderIndent = leadingSpaces
+                        }
+                        continue
+                    } else {
+                        if (leadingSpaces <= recentHeaderIndent &&
+                            !trimmed.startsWith('*') &&
+                            trimmed.endsWith(':') &&
+                            !trimmed.equals("Recent tasks:", ignoreCase = true)
+                        ) {
+                            inRecentTasks = false
+                            continue
+                        }
+                        if (FIELD_ASSIGNED_TASK_REGEX.containsMatchIn(trimmed)) {
+                            continue
+                        }
+                        val isRecentEntryLine = trimmed.startsWith("* Recent #") ||
+                            trimmed.startsWith("* Task{") ||
+                            (leadingSpaces <= recentHeaderIndent && trimmed.startsWith("Task{"))
+                        if (!isRecentEntryLine) {
+                            continue
+                        }
+                    }
+                } else {
+                    if (FIELD_ASSIGNED_TASK_REGEX.containsMatchIn(trimmed) ||
+                        (leadingSpaces >= 4 &&
+                            !trimmed.startsWith('*') &&
+                            !trimmed.startsWith("Task{") &&
+                            !trimmed.startsWith("taskId="))
+                    ) {
+                        continue
+                    }
+                }
+
+                val taskBlockMatch = TASK_BLOCK_REGEX.find(trimmed)
                 if (taskBlockMatch != null) {
                     val body = taskBlockMatch.groupValues[1]
                     val tid = HASH_TASK_ID_REGEX.find(body)?.groupValues?.get(1)?.toIntOrNull()
@@ -1546,24 +1721,27 @@ class ShizukuController(
                         if (pkg != null && seenTaskIds.add(tid)) {
                             val szVal = SZ_REGEX.find(body)?.groupValues?.get(1)?.toIntOrNull()
                             val hasLive = szVal == null || szVal > 0
+                            val explicitVisible = VISIBLE_REGEX.find(body)?.groupValues?.get(1)?.toBooleanStrictOrNull()
+                            val isVisible = hasLive && (explicitVisible ?: true)
                             tasks += ObservedRunningTask(
                                 taskId = tid,
                                 packageName = pkg,
-                                isVisible = hasLive,
+                                isVisible = isVisible,
                                 hasLiveActivities = hasLive,
                             )
                             continue
                         }
                     }
                 }
-                val legacyMatch = TASK_ID_LINE_REGEX.find(line) ?: continue
+                val legacyMatch = TASK_ID_LINE_REGEX.find(trimmed) ?: continue
                 val tid = legacyMatch.groupValues[1].toIntOrNull() ?: continue
                 val pkg = legacyMatch.groupValues[2].trim()
                 if (tid >= 0 && PackageTokenValidator.isValidPackageName(pkg) && seenTaskIds.add(tid)) {
+                    val explicitVisible = VISIBLE_REGEX.find(trimmed)?.groupValues?.get(1)?.toBooleanStrictOrNull() ?: true
                     tasks += ObservedRunningTask(
                         taskId = tid,
                         packageName = pkg,
-                        isVisible = true,
+                        isVisible = explicitVisible,
                         hasLiveActivities = true,
                     )
                 }

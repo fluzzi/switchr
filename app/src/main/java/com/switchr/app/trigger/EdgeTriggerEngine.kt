@@ -48,6 +48,7 @@ object WindowSnapshotAnalyzer {
     const val TYPE_WINDOW_STATE_CHANGED_EVENT: Int = 0x00000020
     const val TYPE_WINDOWS_CHANGED_EVENT: Int = 0x00400000
     const val SYSTEM_UI_PACKAGE: String = "com.android.systemui"
+    const val DEFAULT_OWN_PACKAGE_NAME: String = "com.switchr.app"
     const val MIN_IME_VISIBLE_HEIGHT_DP: Int = 64
     const val MAX_STATUS_BAR_HEIGHT_DP: Int = 72
 
@@ -142,6 +143,8 @@ object WindowSnapshotAnalyzer {
         eventPackageName: String?,
         windows: List<ObservedWindow>,
         knownNonAppPackages: Set<String> = DEFAULT_NON_APP_PACKAGES,
+        ownPackageName: String = DEFAULT_OWN_PACKAGE_NAME,
+        knownValidForegroundPackages: Set<String>? = null,
     ): String? {
         if (eventType != TYPE_WINDOW_STATE_CHANGED_EVENT) return currentForegroundPackage
 
@@ -162,11 +165,17 @@ object WindowSnapshotAnalyzer {
             }
         }
 
-        return if (pkg in knownNonAppPackages) {
-            currentForegroundPackage
-        } else {
-            pkg
+        val normalizedOwn = ownPackageName.trim()
+        if (normalizedOwn.isNotEmpty() && pkg == normalizedOwn) {
+            return currentForegroundPackage
         }
+        if (pkg in knownNonAppPackages) {
+            return currentForegroundPackage
+        }
+        if (knownValidForegroundPackages != null && pkg !in knownValidForegroundPackages) {
+            return currentForegroundPackage
+        }
+        return pkg
     }
 }
 

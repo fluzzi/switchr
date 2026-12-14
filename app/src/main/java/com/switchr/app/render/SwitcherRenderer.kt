@@ -5,6 +5,7 @@ import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.model.SwitcherMode
 import com.switchr.app.model.SwitcherRenderState
 import com.switchr.app.mru.SystemGlobalAction
+import com.switchr.app.privileged.AppLaunchTransitionMode
 
 enum class SlideVisualPreset {
     MATERIAL_YOU_TONAL,
@@ -59,6 +60,8 @@ class SwitcherConfig private constructor(
     val slidebarMaxHeightFraction: Float,
     val slidebarItemScale: Float,
     val slidebarTextScale: Float,
+    val swipeUpThresholdDp: Float,
+    val appLaunchTransitionMode: AppLaunchTransitionMode,
 ) {
     init {
         require(overlayOpacity.isFinite() && overlayOpacity in MIN_OVERLAY_OPACITY..MAX_OVERLAY_OPACITY) {
@@ -92,6 +95,10 @@ class SwitcherConfig private constructor(
         require(slidebarTextScale.isFinite() && slidebarTextScale in MIN_SLIDEBAR_TEXT_SCALE..MAX_SLIDEBAR_TEXT_SCALE) {
             "slidebarTextScale ($slidebarTextScale) must be finite and in $MIN_SLIDEBAR_TEXT_SCALE..$MAX_SLIDEBAR_TEXT_SCALE"
         }
+        require(swipeUpThresholdDp.isFinite() && swipeUpThresholdDp in MIN_SWIPE_UP_THRESHOLD_DP..MAX_SWIPE_UP_THRESHOLD_DP) {
+            "swipeUpThresholdDp ($swipeUpThresholdDp) must be finite and in " +
+                "$MIN_SWIPE_UP_THRESHOLD_DP..$MAX_SWIPE_UP_THRESHOLD_DP"
+        }
     }
 
     fun copy(
@@ -114,6 +121,8 @@ class SwitcherConfig private constructor(
         slidebarMaxHeightFraction: Float = this.slidebarMaxHeightFraction,
         slidebarItemScale: Float = this.slidebarItemScale,
         slidebarTextScale: Float = this.slidebarTextScale,
+        swipeUpThresholdDp: Float = this.swipeUpThresholdDp,
+        appLaunchTransitionMode: AppLaunchTransitionMode = this.appLaunchTransitionMode,
     ): SwitcherConfig = invoke(
         slidePreset = slidePreset,
         swipeDownAction = swipeDownAction,
@@ -134,6 +143,8 @@ class SwitcherConfig private constructor(
         slidebarMaxHeightFraction = slidebarMaxHeightFraction,
         slidebarItemScale = slidebarItemScale,
         slidebarTextScale = slidebarTextScale,
+        swipeUpThresholdDp = swipeUpThresholdDp,
+        appLaunchTransitionMode = appLaunchTransitionMode,
     )
 
     override fun equals(other: Any?): Boolean {
@@ -157,7 +168,9 @@ class SwitcherConfig private constructor(
             slidebarWidthScale == other.slidebarWidthScale &&
             slidebarMaxHeightFraction == other.slidebarMaxHeightFraction &&
             slidebarItemScale == other.slidebarItemScale &&
-            slidebarTextScale == other.slidebarTextScale
+            slidebarTextScale == other.slidebarTextScale &&
+            swipeUpThresholdDp == other.swipeUpThresholdDp &&
+            appLaunchTransitionMode == other.appLaunchTransitionMode
     }
 
     override fun hashCode(): Int {
@@ -180,6 +193,8 @@ class SwitcherConfig private constructor(
         result = 31 * result + slidebarMaxHeightFraction.hashCode()
         result = 31 * result + slidebarItemScale.hashCode()
         result = 31 * result + slidebarTextScale.hashCode()
+        result = 31 * result + swipeUpThresholdDp.hashCode()
+        result = 31 * result + appLaunchTransitionMode.hashCode()
         return result
     }
 
@@ -195,7 +210,9 @@ class SwitcherConfig private constructor(
             "slideIconScale=$slideIconScale, slideTextScale=$slideTextScale, " +
             "slidebarWidthScale=$slidebarWidthScale, " +
             "slidebarMaxHeightFraction=$slidebarMaxHeightFraction, " +
-            "slidebarItemScale=$slidebarItemScale, slidebarTextScale=$slidebarTextScale)"
+            "slidebarItemScale=$slidebarItemScale, slidebarTextScale=$slidebarTextScale, " +
+            "swipeUpThresholdDp=$swipeUpThresholdDp, " +
+            "appLaunchTransitionMode=$appLaunchTransitionMode)"
 
     companion object {
         const val MIN_OVERLAY_OPACITY: Float = 0.40f
@@ -233,6 +250,10 @@ class SwitcherConfig private constructor(
         const val MAX_SLIDEBAR_TEXT_SCALE: Float = 1.40f
         const val DEFAULT_SLIDEBAR_TEXT_SCALE: Float = 1.0f
 
+        const val MIN_SWIPE_UP_THRESHOLD_DP: Float = 64f
+        const val MAX_SWIPE_UP_THRESHOLD_DP: Float = 160f
+        const val DEFAULT_SWIPE_UP_THRESHOLD_DP: Float = 96f
+
         operator fun invoke(
             slidePreset: SlideVisualPreset = SlideVisualPreset.MATERIAL_YOU_TONAL,
             swipeDownAction: SlideVerticalAction = SlideVerticalAction.HOME,
@@ -253,6 +274,8 @@ class SwitcherConfig private constructor(
             slidebarMaxHeightFraction: Float = DEFAULT_SLIDEBAR_MAX_HEIGHT_FRACTION,
             slidebarItemScale: Float = DEFAULT_SLIDEBAR_ITEM_SCALE,
             slidebarTextScale: Float = DEFAULT_SLIDEBAR_TEXT_SCALE,
+            swipeUpThresholdDp: Float = DEFAULT_SWIPE_UP_THRESHOLD_DP,
+            appLaunchTransitionMode: AppLaunchTransitionMode = AppLaunchTransitionMode.SYSTEM_DEFAULT,
         ): SwitcherConfig = SwitcherConfig(
             slidePreset = slidePreset,
             swipeDownAction = swipeDownAction,
@@ -273,6 +296,8 @@ class SwitcherConfig private constructor(
             slidebarMaxHeightFraction = slidebarMaxHeightFraction,
             slidebarItemScale = slidebarItemScale,
             slidebarTextScale = slidebarTextScale,
+            swipeUpThresholdDp = swipeUpThresholdDp,
+            appLaunchTransitionMode = appLaunchTransitionMode,
         )
     }
 }

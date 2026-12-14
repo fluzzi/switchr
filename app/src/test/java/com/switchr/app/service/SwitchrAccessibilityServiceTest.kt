@@ -71,6 +71,7 @@ import com.switchr.app.trigger.EdgeTriggerOverlayCoordinator
 import com.switchr.app.trigger.EdgeTriggerPersistenceSnapshot
 import com.switchr.app.trigger.EdgeTriggerRuntimeHub
 import com.switchr.app.trigger.ExtendedBackDelegationMode
+import com.switchr.app.trigger.ObservedWindow
 import com.switchr.app.trigger.OverlayApplyOutcome
 import com.switchr.app.trigger.OverlayStripPlatformBridge
 import com.switchr.app.trigger.PinnedSetBinding
@@ -78,6 +79,8 @@ import com.switchr.app.trigger.ScreenRect
 import com.switchr.app.trigger.SwipeTargetZone
 import com.switchr.app.trigger.VerticalHitZone
 import com.switchr.app.trigger.WindowEnvironmentSnapshot
+import com.switchr.app.trigger.WindowKind
+import com.switchr.app.trigger.WindowSnapshotAnalyzer
 import java.lang.reflect.Modifier
 import java.util.IdentityHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -1088,6 +1091,365 @@ class SwitchrAccessibilityServiceTest {
         assertTrue(dispatchedEvents.isEmpty())
         while (fifoQueue.isNotEmpty()) fifoQueue.removeFirst().invoke()
         assertEquals(listOf("LAUNCH:com.app.one", "GLOBAL:HOME"), dispatchedEvents)
+        coord.teardown()
+    }
+
+    @Test
+    fun cancelSlideAndDismissLatchedSlidebarNeverClobberLiveForegroundOrOfferCurrentAppNext() {
+        val scheduledTimers = linkedMapOf<TimerToken, Long>()
+        val timerScheduler = object : GestureTimerScheduler {
+            override fun scheduleAt(token: TimerToken, uptimeMs: Long) {
+                scheduledTimers[token] = uptimeMs
+            }
+
+            override fun cancel(token: TimerToken) {
+                scheduledTimers.remove(token)
+            }
+
+            override fun cancelAll() {
+                scheduledTimers.clear()
+            }
+        }
+        val frameDriver = object : FrameClockDriver {
+            override var isRunning: Boolean = false
+            override fun start(callback: FrameTickCallback) {
+                isRunning = true
+            }
+
+            override fun stop() {
+                isRunning = false
+            }
+        }
+
+        val launched = mutableListOf<String>()
+        val fakePrivileged = object : PrivilegedController {
+            override val capabilityState: PrivilegedCapabilityState = PrivilegedCapabilityState.StandardOnly
+            override val isForceCloseSupported: Boolean = false
+            override fun launchApp(packageName: String): LaunchAppResult {
+                launched += packageName
+                return LaunchAppResult.Launched(usedPrivilegedBypass = false)
+            }
+
+            override fun launchAppAdjacent(packageName: String): LaunchAppResult = launchApp(packageName)
+            override fun queryRunningPackages(): Set<String> = emptySet()
+            override fun closeApp(packageName: String, taskId: Int?): CloseAppResult =
+                CloseAppResult.UnsupportedInStandardMode(packageName)
+        }
+        val actionCoord = AppSwitcherActionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            globalActionPerformer = { true },
+            privilegedController = fakePrivileged,
+        )
+        val renderer = NoOpSwitcherRenderer()
+
+        val pinnedSpotify = SwitcherItemModel(packageName = "com.spotify.music", label = "Spotify", isPinned = true)
+        val twitter0 = SwitcherItemModel(packageName = "com.twitter.android", label = "Twitter")
+        val chrome1 = SwitcherItemModel(packageName = "com.android.chrome", label = "Chrome")
+        val telegram2 = SwitcherItemModel(packageName = "org.telegram.messenger", label = "Telegram")
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val ownPkg = "com.switchr.app"
+        val knownNonApps = setOf(
+            WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE,
+            "com.google.android.inputmethod.latin",
+        )
+        val knownValid = setOf(
+            pinnedSpotify.packageName,
+            twitter0.packageName,
+            chrome1.packageName,
+            telegram2.packageName,
+            homePkg,
+        )
+
+        var nowMs = 10_000L
+        var currentForegroundPackage: String? = twitter0.packageName
+        var shizukuTopTaskPackage: String? = null
+        val snapshot = MruRuntimeSnapshot(
+            isHydrated = true,
+            currentExternalForegroundPackage = twitter0.packageName,
+            quickSwitchTarget = chrome1,
+            // Even when raw leftSwitcherItems lists pinned first and active twitter0 ahead of chrome1,
+            // live reconciliation moves active twitter0 to the end of MRU and selects unpinned chrome1 (App_1)
+            leftSwitcherItems = listOf(pinnedSpotify, twitter0, chrome1, telegram2),
+        )
+
+        val switcherHub = SwitcherRuntimeHub().apply {
+            publishConfig(SwitcherConfig(liveSwitchingEnabled = false, quickFlipEnabled = true))
+        }
+        val coord = SwitcherSessionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            renderer = renderer,
+            actionCoordinator = actionCoord,
+            triggerRuntimeHub = EdgeTriggerRuntimeHub(ownPackageName = ownPkg),
+            switcherRuntimeHub = switcherHub,
+            clock = SwitcherClock { nowMs },
+            timerScheduler = timerScheduler,
+            frameClockDriver = frameDriver,
+            hapticPerformer = {},
+            scrollerPort = DeterministicInertialScroller(SwitcherClock { nowMs }),
+            onDelegatedBack = { true },
+            mruSnapshotProvider = { snapshot },
+            homePackagesProvider = { setOf(homePkg) },
+            actionExecutor = SwitcherActionExecutor.INLINE,
+            ownPackageName = ownPkg,
+            liveForegroundPackageProvider = {
+                resolveLiveExternalForegroundPackage(
+                    currentForegroundPackage = currentForegroundPackage,
+                    shizukuTopTaskPackage = shizukuTopTaskPackage,
+                    mruExternalForegroundPackage = snapshot.currentExternalForegroundPackage,
+                    ownPackageName = ownPkg,
+                    knownNonAppPackages = knownNonApps,
+                )
+            },
+        )
+
+        val screen = ScreenRect(0, 0, 1080, 2424)
+        val strip = ScreenRect(0, 500, 53, 1000)
+
+        fun selectedPkg(): String = renderer.currentState.items[renderer.currentState.selectedIndex].packageName
+
+        // 1. User is in Twitter (App_0). Swipe out -> offers Chrome (App_1), return to origin wall & release -> CANCEL.
+        assertTrue(
+            coord.onEdgeTouch(
+                EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+                10f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+            ),
+        )
+        nowMs += 90L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            320f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        assertEquals(chrome1.packageName, selectedPkg())
+
+        nowMs += 40L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            150f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        nowMs += 10L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP,
+            150f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        assertEquals(com.switchr.app.model.SwitcherMode.HIDDEN, renderer.currentState.mode)
+        assertTrue(launched.isEmpty())
+
+        // Android emits View.GONE / detached TYPE_WINDOW_STATE_CHANGED for ownPkg with matchingWindow == null:
+        // Tier 1 foreground MUST stay Twitter (never clobbered to ownPkg).
+        currentForegroundPackage = WindowSnapshotAnalyzer.resolveForegroundAppPackage(
+            currentForegroundPackage = currentForegroundPackage,
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 888,
+            eventPackageName = ownPkg,
+            windows = listOf(ObservedWindow(id = 10, kind = WindowKind.APPLICATION, bounds = screen)),
+            knownNonAppPackages = knownNonApps,
+            ownPackageName = ownPkg,
+            knownValidForegroundPackages = knownValid,
+        )
+        assertEquals(twitter0.packageName, currentForegroundPackage)
+
+        // Next gesture immediately after CANCEL still offers Chrome (App_1), NEVER current app Twitter (App_0)
+        nowMs += 100L
+        assertTrue(
+            coord.onEdgeTouch(
+                EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+                10f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+            ),
+        )
+        nowMs += 90L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            320f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        assertEquals(chrome1.packageName, selectedPkg())
+        nowMs += 20L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP,
+            320f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        assertEquals(listOf(chrome1.packageName), launched)
+
+        // 2. DismissOutside in latched Slidebar + View.GONE ownPkg event still offers App_1 (Chrome) next
+        launched.clear()
+        currentForegroundPackage = twitter0.packageName
+        nowMs += 200L
+        assertTrue(
+            coord.onEdgeTouch(
+                EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+                10f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+            ),
+        )
+        nowMs += 90L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            320f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        nowMs += 30L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            150f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        nowMs = scheduledTimers[TimerToken.EDGE_DWELL_START]!!
+        coord.onTimerTick(TimerToken.EDGE_DWELL_START, nowMs)
+        nowMs = scheduledTimers[TimerToken.EDGE_DWELL_COMPLETE]!!
+        coord.onTimerTick(TimerToken.EDGE_DWELL_COMPLETE, nowMs)
+        nowMs += 40L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP,
+            150f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        assertEquals(com.switchr.app.model.SwitcherMode.SLIDEBAR, renderer.currentState.mode)
+        assertTrue(renderer.isOverlayInteractive)
+
+        nowMs += 100L
+        renderer.overlayTouchListener?.onOverlayTouch(OverlayTouchListener.ACTION_DOWN, 950f, 200f, nowMs)
+        nowMs += 20L
+        renderer.overlayTouchListener?.onOverlayTouch(OverlayTouchListener.ACTION_UP, 950f, 200f, nowMs)
+        assertEquals(com.switchr.app.model.SwitcherMode.HIDDEN, renderer.currentState.mode)
+        assertTrue(launched.isEmpty())
+
+        currentForegroundPackage = WindowSnapshotAnalyzer.resolveForegroundAppPackage(
+            currentForegroundPackage = currentForegroundPackage,
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 889,
+            eventPackageName = ownPkg,
+            windows = listOf(ObservedWindow(id = 10, kind = WindowKind.APPLICATION, bounds = screen)),
+            knownNonAppPackages = knownNonApps,
+            ownPackageName = ownPkg,
+            knownValidForegroundPackages = knownValid,
+        )
+        assertEquals(twitter0.packageName, currentForegroundPackage)
+
+        nowMs += 100L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+            10f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        nowMs += 90L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            320f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        assertEquals(chrome1.packageName, selectedPkg())
+        nowMs += 20L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            150f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        nowMs += 10L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP,
+            150f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+
+        // Counterexample: Tier 2 Shizuku returning ownPkg must be ignored and fall back to Tier 3 MRU
+        val staleSnapshot = snapshot.copy(currentExternalForegroundPackage = telegram2.packageName)
+        assertEquals(
+            telegram2.packageName,
+            resolveLiveExternalForegroundPackage(
+                currentForegroundPackage = null,
+                shizukuTopTaskPackage = ownPkg,
+                mruExternalForegroundPackage = staleSnapshot.currentExternalForegroundPackage,
+                ownPackageName = ownPkg,
+                knownNonAppPackages = knownNonApps,
+            ),
+        )
+        // 3. Tier 2 Shizuku fallback (when Tier 1 is null) also offers Chrome (App_1), overriding stale Tier 3
+        currentForegroundPackage = null
+        shizukuTopTaskPackage = twitter0.packageName
+        assertEquals(
+            twitter0.packageName,
+            resolveLiveExternalForegroundPackage(
+                currentForegroundPackage = currentForegroundPackage,
+                shizukuTopTaskPackage = shizukuTopTaskPackage,
+                mruExternalForegroundPackage = staleSnapshot.currentExternalForegroundPackage,
+                ownPackageName = ownPkg,
+                knownNonAppPackages = knownNonApps,
+            ),
+        )
+        nowMs += 100L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+            10f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        nowMs += 90L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            320f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        assertEquals(chrome1.packageName, selectedPkg())
+        nowMs += 20L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            150f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        nowMs += 10L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP,
+            150f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+
+        // 4. CATEGORY_HOME active preserves App_0 (Twitter), skipping pinned Spotify
+        shizukuTopTaskPackage = null
+        currentForegroundPackage = WindowSnapshotAnalyzer.resolveForegroundAppPackage(
+            currentForegroundPackage = currentForegroundPackage,
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 50,
+            eventPackageName = homePkg,
+            windows = listOf(ObservedWindow(id = 50, kind = WindowKind.APPLICATION, bounds = screen)),
+            knownNonAppPackages = knownNonApps,
+            ownPackageName = ownPkg,
+            knownValidForegroundPackages = knownValid,
+        )
+        assertEquals(homePkg, currentForegroundPackage)
+        nowMs += 100L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+            10f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        nowMs += 90L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            320f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        assertEquals(twitter0.packageName, selectedPkg())
+        nowMs += 20L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            150f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        nowMs += 10L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP,
+            150f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+
+        // 5. Genuine MainActivity (WindowKind.APPLICATION) returns ownPkg in Tier 1 without falling back to stale Tier 3,
+        //    so App_0 (Twitter) stays offered first instead of Chrome
+        currentForegroundPackage = WindowSnapshotAnalyzer.resolveForegroundAppPackage(
+            currentForegroundPackage = homePkg,
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 51,
+            eventPackageName = ownPkg,
+            windows = listOf(ObservedWindow(id = 51, kind = WindowKind.APPLICATION, bounds = screen)),
+            knownNonAppPackages = knownNonApps,
+            ownPackageName = ownPkg,
+            knownValidForegroundPackages = knownValid,
+        )
+        assertEquals(ownPkg, currentForegroundPackage)
+        nowMs += 100L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+            10f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        nowMs += 90L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            320f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        assertEquals(twitter0.packageName, selectedPkg())
         coord.teardown()
     }
 }

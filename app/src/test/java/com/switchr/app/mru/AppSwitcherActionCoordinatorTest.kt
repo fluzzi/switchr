@@ -2,6 +2,7 @@ package com.switchr.app.mru
 
 import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.privileged.AppLaunchStrategy
+import com.switchr.app.privileged.AppLaunchTransitionMode
 import com.switchr.app.privileged.LaunchAppResult
 import com.switchr.app.privileged.PrivilegedCapabilityState
 import com.switchr.app.privileged.PrivilegedController
@@ -298,5 +299,156 @@ class AppSwitcherActionCoordinatorTest {
         assertEquals(LaunchAppResult.NotFound("com.gone.primary"), coordinator.switchToApp("com.gone.primary"))
         assertEquals(LaunchAppResult.NotFound("com.gone.adj"), coordinator.launchAdjacent("com.gone.adj").launchResult)
         assertEquals(listOf("com.gone.primary", "com.gone.adj"), healed)
+    }
+
+    @Test
+    fun actionCoordinatorPropagatesTransitionModeAcrossSingleAppAdjacentAppPairAndQuickSwitch() {
+        data class LaunchCall(
+            val kind: String,
+            val packageName: String,
+            val flags: Int,
+            val mode: AppLaunchTransitionMode,
+        )
+
+        val strategyCalls = mutableListOf<LaunchCall>()
+        val recordingStrategy = object : AppLaunchStrategy {
+            override fun resolveLaunchTarget(packageName: String): Any? = "intent:$packageName"
+            override fun startResolvedTarget(target: Any, flags: Int) {
+                error("Transition-aware overload must be invoked")
+            }
+            override fun startResolvedTarget(target: Any, flags: Int, transitionMode: AppLaunchTransitionMode) {
+                val pkg = (target as String).removePrefix("intent:")
+                val kind = if ((flags and StandardController.ADJACENT_LAUNCH_FLAGS) ==
+                    StandardController.ADJACENT_LAUNCH_FLAGS
+                ) {
+                    "ADJACENT"
+                } else {
+                    "SINGLE"
+                }
+                strategyCalls += LaunchCall(kind, pkg, flags, transitionMode)
+            }
+        }
+        val stdCoordinator = AppSwitcherActionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            globalActionPerformer = { true },
+            privilegedController = StandardController(recordingStrategy),
+        )
+
+        val pairItem = SwitcherItemModel(
+            packageName = "org.telegram.messenger",
+            label = "Telegram + Chrome",
+            isPinned = true,
+            secondaryPackageName = "com.android.chrome",
+        )
+        val singleItem = SwitcherItemModel(packageName = "com.spotify.music", label = "Spotify")
+
+        assertEquals(
+            LaunchAppResult.Launched(false),
+            stdCoordinator.switchToApp("com.example.one", AppLaunchTransitionMode.FADE),
+        )
+        assertEquals(
+            LaunchAppResult.Launched(false),
+            stdCoordinator.launchAdjacent(
+                packageName = "com.example.two",
+                transitionMode = AppLaunchTransitionMode.SLIDE_HORIZONTAL,
+            ).launchResult,
+        )
+        assertEquals(
+            LaunchAppResult.Launched(false),
+            stdCoordinator.switchToItem(singleItem, AppLaunchTransitionMode.ZOOM_REVEAL),
+        )
+        assertEquals(
+            LaunchAppResult.Launched(false),
+            stdCoordinator.switchToItem(pairItem, AppLaunchTransitionMode.INSTANT_NONE),
+        )
+        val quickTarget = SwitcherItemModel(packageName = "com.quick.target", label = "Quick")
+        assertTrue(
+            stdCoordinator.quickSwitchToPrevious(
+                MruRuntimeSnapshot(quickSwitchTarget = quickTarget),
+                AppLaunchTransitionMode.INSTANT_NONE,
+            ) is QuickSwitchOutcome.Switched,
+        )
+
+        assertEquals(
+            listOf(
+                LaunchCall("SINGLE", "com.example.one", StandardController.LAUNCH_FLAGS, AppLaunchTransitionMode.FADE),
+                LaunchCall(
+                    "ADJACENT",
+                    "com.example.two",
+                    StandardController.ADJACENT_LAUNCH_FLAGS,
+                    AppLaunchTransitionMode.SLIDE_HORIZONTAL,
+                ),
+                LaunchCall(
+                    "SINGLE",
+                    "com.spotify.music",
+                    StandardController.LAUNCH_FLAGS,
+                    AppLaunchTransitionMode.ZOOM_REVEAL,
+                ),
+                LaunchCall(
+                    "SINGLE",
+                    "org.telegram.messenger",
+                    StandardController.LAUNCH_FLAGS or StandardController.NO_ANIMATION_FLAG,
+                    AppLaunchTransitionMode.INSTANT_NONE,
+                ),
+                LaunchCall(
+                    "ADJACENT",
+                    "com.android.chrome",
+                    StandardController.ADJACENT_LAUNCH_FLAGS or StandardController.NO_ANIMATION_FLAG,
+                    AppLaunchTransitionMode.INSTANT_NONE,
+                ),
+                LaunchCall(
+                    "SINGLE",
+                    "com.quick.target",
+                    StandardController.LAUNCH_FLAGS or StandardController.NO_ANIMATION_FLAG,
+                    AppLaunchTransitionMode.INSTANT_NONE,
+                ),
+            ),
+            strategyCalls,
+        )
+
+        // Custom PrivilegedController also receives transitionMode without defaulting to SYSTEM_DEFAULT
+        val privCalls = mutableListOf<Triple<String, String, AppLaunchTransitionMode>>()
+        val customPriv = object : PrivilegedController {
+            override val capabilityState: PrivilegedCapabilityState = PrivilegedCapabilityState.ShizukuReady
+            override val isForceCloseSupported: Boolean = true
+            override fun launchApp(packageName: String): LaunchAppResult =
+                launchApp(packageName, AppLaunchTransitionMode.SYSTEM_DEFAULT)
+            override fun launchApp(packageName: String, transitionMode: AppLaunchTransitionMode): LaunchAppResult {
+                privCalls += Triple("SINGLE", packageName, transitionMode)
+                return LaunchAppResult.Launched(usedPrivilegedBypass = true)
+            }
+            override fun launchAppAdjacent(packageName: String): LaunchAppResult =
+                launchAppAdjacent(packageName, AppLaunchTransitionMode.SYSTEM_DEFAULT)
+            override fun launchAppAdjacent(
+                packageName: String,
+                transitionMode: AppLaunchTransitionMode,
+            ): LaunchAppResult {
+                privCalls += Triple("ADJACENT", packageName, transitionMode)
+                return LaunchAppResult.Launched(usedPrivilegedBypass = true)
+            }
+            override fun queryRunningPackages(): Set<String> = emptySet()
+            override fun closeApp(packageName: String, taskId: Int?) =
+                com.switchr.app.privileged.CloseAppResult.UnsupportedInStandardMode(packageName)
+        }
+        val privCoordinator = AppSwitcherActionCoordinator(
+            sessionId = 2L,
+            isSessionActive = { true },
+            globalActionPerformer = { true },
+            privilegedController = customPriv,
+        )
+        privCoordinator.switchToItem(pairItem, AppLaunchTransitionMode.FADE)
+        privCoordinator.quickSwitchToPrevious(
+            MruRuntimeSnapshot(quickSwitchTarget = singleItem),
+            AppLaunchTransitionMode.ZOOM_REVEAL,
+        )
+        assertEquals(
+            listOf(
+                Triple("SINGLE", "org.telegram.messenger", AppLaunchTransitionMode.FADE),
+                Triple("ADJACENT", "com.android.chrome", AppLaunchTransitionMode.FADE),
+                Triple("SINGLE", "com.spotify.music", AppLaunchTransitionMode.ZOOM_REVEAL),
+            ),
+            privCalls,
+        )
     }
 }

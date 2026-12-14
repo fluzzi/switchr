@@ -1,7 +1,10 @@
 package com.switchr.app.privileged
 
+import com.switchr.app.R
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -221,5 +224,120 @@ class StandardControllerTest {
     fun launchFlagsMatchShizukuControllerPrivilegedConstants() {
         assertEquals(StandardController.LAUNCH_FLAGS, ShizukuController.LAUNCH_FLAGS)
         assertEquals(StandardController.ADJACENT_LAUNCH_FLAGS, ShizukuController.ADJACENT_LAUNCH_FLAGS)
+        assertEquals(StandardController.NO_ANIMATION_FLAG, ShizukuController.NO_ANIMATION_FLAG)
+    }
+
+    @Test
+    fun standardControllerAppliesInstantNoAnimationFlagAndPropagatesAllTransitionModes() {
+        assertEquals(0x00010000, StandardController.NO_ANIMATION_FLAG)
+
+        // Custom XML animation pairs resolve cleanly for FADE / SLIDE_HORIZONTAL / ZOOM_REVEAL only
+        assertNull(StandardController.resolveCustomAnimResPair(AppLaunchTransitionMode.SYSTEM_DEFAULT))
+        assertNull(StandardController.resolveCustomAnimResPair(AppLaunchTransitionMode.INSTANT_NONE))
+        assertEquals(
+            R.anim.switchr_fade_enter to R.anim.switchr_fade_exit,
+            StandardController.resolveCustomAnimResPair(AppLaunchTransitionMode.FADE),
+        )
+        assertEquals(
+            R.anim.switchr_slide_horizontal_enter to R.anim.switchr_slide_horizontal_exit,
+            StandardController.resolveCustomAnimResPair(AppLaunchTransitionMode.SLIDE_HORIZONTAL),
+        )
+        assertEquals(
+            R.anim.switchr_zoom_reveal_enter to R.anim.switchr_zoom_reveal_exit,
+            StandardController.resolveCustomAnimResPair(AppLaunchTransitionMode.ZOOM_REVEAL),
+        )
+
+        for (mode in AppLaunchTransitionMode.entries) {
+            val expectedSingle = if (mode == AppLaunchTransitionMode.INSTANT_NONE) {
+                StandardController.LAUNCH_FLAGS or StandardController.NO_ANIMATION_FLAG
+            } else {
+                StandardController.LAUNCH_FLAGS
+            }
+            val expectedAdjacent = if (mode == AppLaunchTransitionMode.INSTANT_NONE) {
+                StandardController.ADJACENT_LAUNCH_FLAGS or StandardController.NO_ANIMATION_FLAG
+            } else {
+                StandardController.ADJACENT_LAUNCH_FLAGS
+            }
+            assertEquals(expectedSingle, StandardController.computeEffectiveFlags(StandardController.LAUNCH_FLAGS, mode))
+            assertEquals(
+                expectedAdjacent,
+                StandardController.computeEffectiveFlags(StandardController.ADJACENT_LAUNCH_FLAGS, mode),
+            )
+            if (mode == AppLaunchTransitionMode.INSTANT_NONE) {
+                assertTrue((expectedSingle and StandardController.NO_ANIMATION_FLAG) != 0)
+            } else {
+                assertEquals(0, expectedSingle and StandardController.NO_ANIMATION_FLAG)
+            }
+        }
+
+        // Application-bound & Activity-bound strategies propagate transitionMode and flags accurately
+        data class Handle(val name: String, val app: Handle? = null)
+        data class RecordedStart(val ctx: Handle, val target: Any, val flags: Int, val mode: AppLaunchTransitionMode)
+
+        val appHandle = Handle("app")
+        val activityHandle = Handle("activity", app = appHandle)
+        val appStarts = mutableListOf<RecordedStart>()
+        val activityStarts = mutableListOf<RecordedStart>()
+
+        val appStrategy = createApplicationBoundStrategy(
+            callerContext = activityHandle,
+            extractAppContext = { it.app ?: it },
+            resolveIntent = { _, pkg -> if (pkg == "com.missing.app") null else "intent:$pkg" },
+            startIntent = { _, _, _ -> error("startIntentWithTransition must be preferred when provided") },
+            startIntentWithTransition = { ctx, target, flags, mode ->
+                appStarts += RecordedStart(ctx, target, flags, mode)
+            },
+        )
+        val activityStrategy = createActivityBoundStrategy(
+            hostActivity = activityHandle,
+            resolveIntent = { _, pkg -> "intent:$pkg" },
+            startIntent = { _, _, _ -> error("startIntentWithTransition must be preferred when provided") },
+            startIntentWithTransition = { ctx, target, flags, mode ->
+                activityStarts += RecordedStart(ctx, target, flags, mode)
+            },
+        )
+
+        val appController = StandardController(appStrategy)
+        val activityController = StandardController(activityStrategy)
+
+        for (mode in AppLaunchTransitionMode.entries) {
+            assertEquals(
+                LaunchAppResult.Launched(usedPrivilegedBypass = false),
+                appController.launchApp("org.telegram.messenger", mode),
+            )
+            assertEquals(
+                LaunchAppResult.Launched(usedPrivilegedBypass = false),
+                appController.launchAppAdjacent("com.android.chrome", mode),
+            )
+            assertEquals(
+                LaunchAppResult.Launched(usedPrivilegedBypass = false),
+                activityController.launchApp("com.spotify.music", mode),
+            )
+        }
+
+        assertEquals(AppLaunchTransitionMode.entries.size * 2, appStarts.size)
+        for (i in AppLaunchTransitionMode.entries.indices) {
+            val mode = AppLaunchTransitionMode.entries[i]
+            val single = appStarts[i * 2]
+            val adjacent = appStarts[i * 2 + 1]
+            val expectedSingleFlags = StandardController.computeEffectiveFlags(StandardController.LAUNCH_FLAGS, mode)
+            val expectedAdjacentFlags =
+                StandardController.computeEffectiveFlags(StandardController.ADJACENT_LAUNCH_FLAGS, mode)
+            assertEquals(RecordedStart(appHandle, "intent:org.telegram.messenger", expectedSingleFlags, mode), single)
+            assertEquals(RecordedStart(appHandle, "intent:com.android.chrome", expectedAdjacentFlags, mode), adjacent)
+
+            val activitySingle = activityStarts[i]
+            assertEquals(
+                RecordedStart(activityHandle, "intent:com.spotify.music", expectedSingleFlags, mode),
+                activitySingle,
+            )
+        }
+
+        assertNotNull(StandardController.resolveCustomAnimResPair(AppLaunchTransitionMode.FADE))
+        assertEquals(
+            LaunchAppResult.NotFound("com.missing.app"),
+            appController.launchApp("com.missing.app", AppLaunchTransitionMode.FADE),
+        )
+        assertTrue(appController.launchApp("   ", AppLaunchTransitionMode.INSTANT_NONE) is LaunchAppResult.FailedSafe)
     }
 }

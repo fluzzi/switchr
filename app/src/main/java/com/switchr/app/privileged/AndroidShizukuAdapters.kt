@@ -5,6 +5,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.BadParcelableException
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
@@ -167,11 +168,23 @@ class AndroidShizukuRuntimeGateway(
  * across all four operations so hidden-API restrictions trigger clean Level-2 shell fallback,
  * while genuine DeadObjectException / SecurityException / LinkageError reach the Circuit Breaker.
  */
-class AndroidShizukuBinderAdapter : ShizukuBinderPort {
+class AndroidShizukuBinderAdapter(
+    private val appContext: Context? = null,
+) : ShizukuBinderPort {
 
     override fun startActivityPrivileged(
         target: ResolvedComponentTarget,
         adjacent: Boolean,
+    ): Int = startActivityPrivileged(
+        target = target,
+        adjacent = adjacent,
+        transitionMode = AppLaunchTransitionMode.SYSTEM_DEFAULT,
+    )
+
+    override fun startActivityPrivileged(
+        target: ResolvedComponentTarget,
+        adjacent: Boolean,
+        transitionMode: AppLaunchTransitionMode,
     ): Int = runBinderReflective("startActivityPrivileged") {
         val rawBinder = getRequiredSystemBinder("activity_task", "activity", "startActivityPrivileged")
         val stubClass = Class.forName("android.app.IActivityTaskManager\$Stub")
@@ -184,15 +197,27 @@ class AndroidShizukuBinderAdapter : ShizukuBinderPort {
         } else {
             SHELL_CALLING_PACKAGE
         }
-        val flags = if (adjacent) {
+        val baseFlags = if (adjacent) {
             ShizukuController.ADJACENT_LAUNCH_FLAGS
         } else {
             ShizukuController.LAUNCH_FLAGS
+        }
+        val flags = if (transitionMode == AppLaunchTransitionMode.INSTANT_NONE) {
+            baseFlags or ShizukuController.NO_ANIMATION_FLAG
+        } else {
+            baseFlags
         }
         val intent = Intent(Intent.ACTION_MAIN).apply {
             addCategory(Intent.CATEGORY_LAUNCHER)
             component = ComponentName(target.packageName, target.activityClassName)
             setFlags(flags)
+        }
+        val optionsBundle: Bundle? = if (transitionMode == AppLaunchTransitionMode.SYSTEM_DEFAULT ||
+            transitionMode == AppLaunchTransitionMode.INSTANT_NONE
+        ) {
+            null
+        } else {
+            StandardController.buildActivityOptionsBundle(appContext, transitionMode)
         }
 
         val appThreadClass = Class.forName("android.app.IApplicationThread")
@@ -211,21 +236,50 @@ class AndroidShizukuBinderAdapter : ShizukuBinderPort {
             profilerInfoClass,
             Bundle::class.java,
         )
-        val res = startActivityMethod.invoke(
-            atm,
-            null,
-            callingPkg,
-            null,
-            intent,
-            null,
-            null,
-            null,
-            0,
-            0,
-            null,
-            null,
-        )
-        (res as? Int) ?: 0
+
+        fun invokeAtmStart(bOptions: Bundle?): Int {
+            val res = startActivityMethod.invoke(
+                atm,
+                null,
+                callingPkg,
+                null,
+                intent,
+                null,
+                null,
+                null,
+                0,
+                0,
+                null,
+                bOptions,
+            )
+            return (res as? Int) ?: 0
+        }
+
+        if (optionsBundle == null) {
+            return@runBinderReflective invokeAtmStart(null)
+        }
+        val statusWithOptions = try {
+            invokeAtmStart(optionsBundle)
+        } catch (e: InvocationTargetException) {
+            val unwrapped = e.targetException ?: e.cause ?: e
+            if (unwrapped is SecurityException ||
+                unwrapped is IllegalArgumentException ||
+                unwrapped is BadParcelableException
+            ) {
+                return@runBinderReflective invokeAtmStart(null)
+            }
+            throw e
+        } catch (_: SecurityException) {
+            return@runBinderReflective invokeAtmStart(null)
+        } catch (_: IllegalArgumentException) {
+            return@runBinderReflective invokeAtmStart(null)
+        } catch (_: BadParcelableException) {
+            return@runBinderReflective invokeAtmStart(null)
+        }
+        if (statusWithOptions < 0) {
+            return@runBinderReflective invokeAtmStart(null)
+        }
+        statusWithOptions
     }
 
     override fun getRunningTasks(maxTasks: Int): List<ObservedRunningTask> =
@@ -728,7 +782,7 @@ object SwitchrPrivilegedStoreProvider {
         val controller = ShizukuController(
             standardFallback = StandardController(appContext),
             gateway = AndroidShizukuRuntimeGateway(appContext),
-            binderPort = AndroidShizukuBinderAdapter(),
+            binderPort = AndroidShizukuBinderAdapter(appContext),
             shellPort = AndroidShizukuShellAdapter(),
             clock = PrivilegedClock { SystemClock.uptimeMillis() },
             ownPackageName = ownPackage,

@@ -523,6 +523,111 @@ class EdgeTriggerEngineTest {
     }
 
     @Test
+    fun resolveForegroundAppPackageRejectsOwnPackageOverlayHideAndTransientUnlaunchablePackagesWhenWindowMissing() {
+        val telegramPkg = "org.telegram.messenger"
+        val chromePkg = "com.android.chrome"
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val transientPkg = "com.android.permissioncontroller"
+        val ownPkg = "com.switchr.app"
+        val knownValid = setOf(telegramPkg, chromePkg, homePkg)
+
+        // 1. Pre-hydration (knownValid = null) and post-hydration (knownValid != null):
+        //    ownPackageName with matchingWindow == null (View.GONE / overlay hide) never clobbers foreground
+        assertEquals(
+            telegramPkg,
+            WindowSnapshotAnalyzer.resolveForegroundAppPackage(
+                currentForegroundPackage = telegramPkg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                eventWindowId = -1,
+                eventPackageName = ownPkg,
+                windows = emptyList(),
+                ownPackageName = ownPkg,
+                knownValidForegroundPackages = null,
+            ),
+        )
+        assertEquals(
+            telegramPkg,
+            WindowSnapshotAnalyzer.resolveForegroundAppPackage(
+                currentForegroundPackage = telegramPkg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                eventWindowId = 900,
+                eventPackageName = ownPkg,
+                windows = listOf(ObservedWindow(id = 10, kind = WindowKind.APPLICATION, bounds = pixel9Portrait)),
+                ownPackageName = ownPkg,
+                knownValidForegroundPackages = knownValid,
+            ),
+        )
+
+        // 2. ACCESSIBILITY_OVERLAY window for ownPackageName never clobbers foreground
+        assertEquals(
+            telegramPkg,
+            WindowSnapshotAnalyzer.resolveForegroundAppPackage(
+                currentForegroundPackage = telegramPkg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                eventWindowId = 901,
+                eventPackageName = ownPkg,
+                windows = listOf(ObservedWindow(id = 901, kind = WindowKind.ACCESSIBILITY_OVERLAY, bounds = pixel9Portrait)),
+                ownPackageName = ownPkg,
+                knownValidForegroundPackages = knownValid,
+            ),
+        )
+
+        // 3. Genuine MainActivity (WindowKind.APPLICATION) DOES update foreground to ownPkg
+        assertEquals(
+            ownPkg,
+            WindowSnapshotAnalyzer.resolveForegroundAppPackage(
+                currentForegroundPackage = telegramPkg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                eventWindowId = 902,
+                eventPackageName = ownPkg,
+                windows = listOf(ObservedWindow(id = 902, kind = WindowKind.APPLICATION, bounds = pixel9Portrait)),
+                ownPackageName = ownPkg,
+                knownValidForegroundPackages = knownValid,
+            ),
+        )
+
+        // 4. Transient unlaunchable package with matchingWindow == null is rejected when catalog is hydrated
+        assertEquals(
+            telegramPkg,
+            WindowSnapshotAnalyzer.resolveForegroundAppPackage(
+                currentForegroundPackage = telegramPkg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                eventWindowId = 903,
+                eventPackageName = transientPkg,
+                windows = emptyList(),
+                ownPackageName = ownPkg,
+                knownValidForegroundPackages = knownValid,
+            ),
+        )
+
+        // 5. Known launchable apps and CATEGORY_HOME launchers with matchingWindow == null are accepted
+        assertEquals(
+            chromePkg,
+            WindowSnapshotAnalyzer.resolveForegroundAppPackage(
+                currentForegroundPackage = telegramPkg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                eventWindowId = 904,
+                eventPackageName = chromePkg,
+                windows = emptyList(),
+                ownPackageName = ownPkg,
+                knownValidForegroundPackages = knownValid,
+            ),
+        )
+        assertEquals(
+            homePkg,
+            WindowSnapshotAnalyzer.resolveForegroundAppPackage(
+                currentForegroundPackage = chromePkg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                eventWindowId = 905,
+                eventPackageName = homePkg,
+                windows = emptyList(),
+                ownPackageName = ownPkg,
+                knownValidForegroundPackages = knownValid,
+            ),
+        )
+    }
+
+    @Test
     fun swipeDetectorZonesMultipleMovesDriftAndNonFiniteCounterexamples() {
         val leftDetector = EdgeSwipeGestureDetector(EdgeSide.LEFT)
         val leftStrip = ScreenRect(0, 0, 53, 1616)

@@ -837,7 +837,7 @@ class ShizukuControllerTest {
         assertEquals(
             listOf(
                 ObservedRunningTask(101, "org.telegram.messenger", isVisible = true, hasLiveActivities = true),
-                ObservedRunningTask(102, "com.android.chrome", isVisible = true, hasLiveActivities = true),
+                ObservedRunningTask(102, "com.android.chrome", isVisible = false, hasLiveActivities = true),
                 ObservedRunningTask(103, "com.spotify.music", isVisible = true, hasLiveActivities = true),
                 ObservedRunningTask(104, "com.google.android.keep", isVisible = false, hasLiveActivities = false),
                 ObservedRunningTask(105, "com.switchr.app", isVisible = true, hasLiveActivities = true),
@@ -1712,5 +1712,289 @@ class ShizukuControllerTest {
         val lastPutIndex = restoreRaceLog.indexOfLast { it[1] == "put" }
         val firstDeleteIndex = restoreRaceLog.indexOfFirst { it[1] == "delete" }
         assertTrue(lastPutIndex >= 0 && firstDeleteIndex > lastPutIndex)
+    }
+
+    @Test
+    fun privileged4ATransitionModesApplyNoAnimationFlagAndHybridFallbackRespectsPostHomeWindowWithoutUnderflow() {
+        var nowMs = 0L
+        val gateway = FakeGateway()
+        val innerBinder = FakeBinderPort()
+        val binderModes = mutableListOf<Triple<String, Boolean, AppLaunchTransitionMode>>()
+        val binder = object : ShizukuBinderPort by innerBinder {
+            override fun startActivityPrivileged(
+                target: ResolvedComponentTarget,
+                adjacent: Boolean,
+                transitionMode: AppLaunchTransitionMode,
+            ): Int {
+                binderModes += Triple(target.packageName, adjacent, transitionMode)
+                return innerBinder.startActivityPrivileged(target, adjacent)
+            }
+        }
+        val shell = FakeShellPort()
+        val fallbackCalls = mutableListOf<Triple<String, Boolean, AppLaunchTransitionMode>>()
+        val fallbackStrategy = object : AppLaunchStrategy {
+            override fun resolveLaunchTarget(packageName: String): Any? = "intent:$packageName"
+            override fun startResolvedTarget(target: Any, flags: Int) {
+                error("Transition-aware overload expected on StandardController")
+            }
+            override fun startResolvedTarget(target: Any, flags: Int, transitionMode: AppLaunchTransitionMode) {
+                val pkg = (target as String).removePrefix("intent:")
+                val adjacent = (flags and StandardController.ADJACENT_LAUNCH_FLAGS) ==
+                    StandardController.ADJACENT_LAUNCH_FLAGS
+                fallbackCalls += Triple(pkg, adjacent, transitionMode)
+            }
+        }
+        val controller = ShizukuController(
+            standardFallback = StandardController(fallbackStrategy),
+            gateway = gateway,
+            binderPort = binder,
+            shellPort = shell,
+            clock = PrivilegedClock { nowMs },
+        )
+
+        // 1. Before any Home tracker signal, bypass defaults to true for compatibility;
+        //    calling notifyForegroundIsHome(false, 0L) must report false with ZERO Long underflow
+        assertTrue(controller.effectivePostHomeBypassNeeded())
+        controller.notifyForegroundIsHome(isHome = false, uptimeMs = 0L)
+        assertFalse(controller.effectivePostHomeBypassNeeded())
+
+        // Entering Home at 10_000L activates window until 10_500L + 5_500L (inclusive boundary)
+        nowMs = 10_000L
+        controller.notifyForegroundIsHome(isHome = true, uptimeMs = 10_000L)
+        assertTrue(controller.effectivePostHomeBypassNeeded())
+
+        nowMs = 10_500L
+        controller.notifyForegroundIsHome(isHome = false, uptimeMs = 10_500L)
+        assertTrue(controller.effectivePostHomeBypassNeeded())
+
+        nowMs = 16_000L
+        assertTrue(controller.effectivePostHomeBypassNeeded())
+
+        nowMs = 16_001L
+        assertFalse(controller.effectivePostHomeBypassNeeded())
+
+        // notifyGlobalHomeDispatched resets window cleanly
+        nowMs = 20_000L
+        controller.notifyGlobalHomeDispatched(uptimeMs = 20_000L)
+        assertTrue(controller.effectivePostHomeBypassNeeded())
+        controller.notifyForegroundIsHome(isHome = false, uptimeMs = 20_200L)
+        nowMs = 25_700L
+        assertTrue(controller.effectivePostHomeBypassNeeded())
+        nowMs = 25_701L
+        assertFalse(controller.effectivePostHomeBypassNeeded())
+
+        // Explicit constructor override takes precedence over tracker
+        val explicitOffController = ShizukuController(
+            standardFallback = StandardController(fallbackStrategy),
+            gateway = FakeGateway(),
+            binderPort = binder,
+            shellPort = shell,
+            clock = PrivilegedClock { 0L },
+            isPostHomeBypassNeeded = { false },
+        )
+        assertFalse(explicitOffController.effectivePostHomeBypassNeeded())
+
+        // 2. Opt-in OFF delegates to StandardController preserving transitionMode
+        assertEquals(LaunchAppResult.Launched(false), controller.launchApp("com.app.std", AppLaunchTransitionMode.FADE))
+        assertEquals(
+            LaunchAppResult.Launched(false),
+            controller.launchAppAdjacent("com.app.adj", AppLaunchTransitionMode.INSTANT_NONE),
+        )
+        assertEquals(
+            listOf(
+                Triple("com.app.std", false, AppLaunchTransitionMode.FADE),
+                Triple("com.app.adj", true, AppLaunchTransitionMode.INSTANT_NONE),
+            ),
+            fallbackCalls,
+        )
+
+        // 3. ShizukuReady Binder Nivel 1 receives all 5 transitionModes
+        fallbackCalls.clear()
+        controller.setOptInEnabled(true)
+        for (mode in AppLaunchTransitionMode.entries) {
+            assertEquals(LaunchAppResult.Launched(true), controller.launchApp("com.app.binder", mode))
+            assertEquals(LaunchAppResult.Launched(true), controller.launchAppAdjacent("com.app.binder.adj", mode))
+        }
+        assertEquals(AppLaunchTransitionMode.entries.size * 2, binderModes.size)
+        for (i in AppLaunchTransitionMode.entries.indices) {
+            val mode = AppLaunchTransitionMode.entries[i]
+            assertEquals(Triple("com.app.binder", false, mode), binderModes[i * 2])
+            assertEquals(Triple("com.app.binder.adj", true, mode), binderModes[i * 2 + 1])
+        }
+
+        // 4. Hybrid strategy on Binder Hidden-API block:
+        //    Outside post-Home window -> FADE/SLIDE_HORIZONTAL/ZOOM_REVEAL delegate cleanly to StandardController
+        //    without Shell or tripping Circuit Breaker; INSTANT_NONE/SYSTEM_DEFAULT run Shell (-f sets NO_ANIMATION_FLAG)
+        innerBinder.onStartActivity = { _, _ -> throw ShizukuHiddenApiRestrictedException("blocked") }
+        shell.commands.clear()
+        fallbackCalls.clear()
+        nowMs = 26_000L // > 5_500ms past 20_200L -> outside post-Home window
+        assertFalse(controller.effectivePostHomeBypassNeeded())
+
+        for (customMode in listOf(
+            AppLaunchTransitionMode.FADE,
+            AppLaunchTransitionMode.SLIDE_HORIZONTAL,
+            AppLaunchTransitionMode.ZOOM_REVEAL,
+        )) {
+            assertEquals(
+                LaunchAppResult.Launched(usedPrivilegedBypass = false),
+                controller.launchApp("com.app.custom", customMode),
+            )
+        }
+        assertTrue("Custom animations outside post-Home must skip Shell", shell.commands.isEmpty())
+        assertEquals(
+            listOf(
+                Triple("com.app.custom", false, AppLaunchTransitionMode.FADE),
+                Triple("com.app.custom", false, AppLaunchTransitionMode.SLIDE_HORIZONTAL),
+                Triple("com.app.custom", false, AppLaunchTransitionMode.ZOOM_REVEAL),
+            ),
+            fallbackCalls,
+        )
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
+        assertFalse(controller.diagnosticsSnapshot.isCircuitBreakerOpen)
+
+        assertEquals(
+            LaunchAppResult.Launched(usedPrivilegedBypass = true),
+            controller.launchApp("com.app.instant", AppLaunchTransitionMode.INSTANT_NONE),
+        )
+        assertEquals(
+            LaunchAppResult.Launched(usedPrivilegedBypass = true),
+            controller.launchApp("com.app.default", AppLaunchTransitionMode.SYSTEM_DEFAULT),
+        )
+        assertEquals(2, shell.commands.size)
+        val instantArgv = shell.commands[0].first
+        val instantFlags = Integer.decode(instantArgv[instantArgv.indexOf("-f") + 1])
+        assertTrue((instantFlags and ShizukuController.NO_ANIMATION_FLAG) != 0)
+
+        val defaultArgv = shell.commands[1].first
+        val defaultFlags = Integer.decode(defaultArgv[defaultArgv.indexOf("-f") + 1])
+        assertEquals(0, defaultFlags and ShizukuController.NO_ANIMATION_FLAG)
+
+        // Inside post-Home window -> even custom animations prioritize 4A Shell bypass
+        shell.commands.clear()
+        fallbackCalls.clear()
+        controller.notifyGlobalHomeDispatched(uptimeMs = 26_100L)
+        nowMs = 26_200L
+        assertTrue(controller.effectivePostHomeBypassNeeded())
+        assertEquals(
+            LaunchAppResult.Launched(usedPrivilegedBypass = true),
+            controller.launchApp("com.app.homebypass", AppLaunchTransitionMode.FADE),
+        )
+        assertEquals(1, shell.commands.size)
+        assertTrue(fallbackCalls.isEmpty())
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
+    }
+
+    @Test
+    fun parseShellStackListIgnoresAndroid17HiddenTasksDetailLinesAndPrioritizesVisibleLiveTopTask() {
+        val android17RecentsDump = """
+            ACTIVITY MANAGER RECENT TASKS (dumpsys activity recents)
+            mHiddenTasks=[Task{39f6b31 #80979 type=standard A=10195:com.android.chrome U=0 visible=true visibleRequested=true mode=fullscreen translucent=false sz=1}, Task{44a1102 #80980 type=standard A=10201:org.telegram.messenger U=0 visible=true sz=1}]
+            Recent tasks:
+            * Recent #0: Task{747a30 #81099 type=standard A=10288:com.twitter.android U=0 visible=false visibleRequested=false mode=fullscreen translucent=true sz=1}
+              Activities:
+                TaskRecord{...}
+                mAdjacentTaskFragment=Task{dead01 #99999 type=standard A=10195:com.stale.adjacent U=0 visible=true sz=1}
+            * Recent #1: Task{918b20 #81105 type=standard A=10195:com.android.chrome U=0 visible=true visibleRequested=true mode=fullscreen translucent=false sz=2}
+            * Recent #2: Task{512c10 #81106 type=standard A=10300:com.spotify.music U=0 visible=true sz=0}
+        """.trimIndent()
+
+        val parsed = ShizukuController.parseShellStackList(android17RecentsDump)
+        assertEquals(
+            listOf(
+                ObservedRunningTask(81099, "com.twitter.android", isVisible = false, hasLiveActivities = true),
+                ObservedRunningTask(81105, "com.android.chrome", isVisible = true, hasLiveActivities = true),
+                ObservedRunningTask(81106, "com.spotify.music", isVisible = false, hasLiveActivities = false),
+            ),
+            parsed,
+        )
+
+        // End-to-end 4B snapshot via Shell fallback prioritizes isVisible && hasLiveActivities (#81105 com.android.chrome)
+        // over hidden #81099 com.twitter.android or empty #81106 com.spotify.music
+        var nowMs = 30_000L
+        val gateway = FakeGateway()
+        val binder = FakeBinderPort(
+            onGetRunningTasks = { throw ShizukuHiddenApiRestrictedException("getTasks blocked") },
+        )
+        var currentDump = android17RecentsDump
+        val shell = FakeShellPort(
+            handler = { argv, _ ->
+                if (argv == listOf("dumpsys", "activity", "recents")) {
+                    ShellCommandResult(exitCode = 0, stdout = currentDump)
+                } else {
+                    ShellCommandResult(exitCode = 0, stdout = "")
+                }
+            },
+        )
+        val controller = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = gateway,
+            binderPort = binder,
+            shellPort = shell,
+            clock = PrivilegedClock { nowMs },
+            homePackagesProvider = { setOf("com.google.android.apps.nexuslauncher") },
+        )
+        controller.setOptInEnabled(true)
+
+        val visibleSnap = controller.queryRunningTasksSnapshot()
+        assertEquals("com.android.chrome", visibleSnap.topTaskPackage)
+        assertEquals(setOf("com.twitter.android", "com.android.chrome"), visibleSnap.runningPackages)
+
+        // Counterexample: literal Android 17 dumpsys with nested ActivityRecord detail lines verifies
+        // mHiddenTasks + mAdjacentTaskFragment exclusion while Activities: does not break #1
+        nowMs += 3_000L
+        currentDump = """
+            ACTIVITY MANAGER RECENT TASKS (dumpsys activity recents)
+              mHiddenTasks=[Task{39f6b31 #80979 type=standard A=10195:com.android.chrome}, Task{44a1b2c #80910 type=standard A=10200:com.spotify.music}]
+              Recent tasks:
+              * Recent #0: Task{747a30 #81099 type=standard A=10288:com.twitter.android}
+                userId=0 effectiveUid=u0a288
+                Activities:
+                  ActivityRecord{112233 u0 com.twitter.android/.MainActivity t81099}
+                mAdjacentTaskFragment=Task{9998887 #81001 type=standard A=10195:com.android.chrome}
+              * Recent #1: Task{91bc23d #81055 type=standard A=10162:org.telegram.messenger U=0 visible=false sz=1}
+        """.trimIndent()
+        val detailParsed = ShizukuController.parseShellStackList(currentDump)
+        assertEquals(
+            listOf(
+                ObservedRunningTask(81099, "com.twitter.android", isVisible = true, hasLiveActivities = true),
+                ObservedRunningTask(81055, "org.telegram.messenger", isVisible = false, hasLiveActivities = true),
+            ),
+            detailParsed,
+        )
+        val detailSnap = controller.queryRunningTasksSnapshot()
+        assertEquals("com.twitter.android", detailSnap.topTaskPackage)
+        assertEquals(setOf("com.twitter.android", "org.telegram.messenger"), detailSnap.runningPackages)
+
+        // Counterexample: when visible live tasks are only ownPackage/SystemUI and all external live tasks
+        // are invisible, buildSnapshotFromTasks skips own/systemui and falls back cleanly to first live task
+        nowMs += 3_000L
+        currentDump = """
+            Recent tasks:
+            * Recent #0: Task{aaa111 #700 type=standard A=10000:com.switchr.app U=0 visible=true sz=1}
+            * Recent #1: Task{bbb111 #701 type=standard A=1000:com.android.systemui U=0 visible=true sz=1}
+            * Recent #2: Task{ccc222 #702 type=standard A=10288:com.twitter.android U=0 visible=false sz=1}
+            * Recent #3: Task{ddd333 #703 type=standard A=10195:com.android.chrome U=0 visible=false sz=2}
+        """.trimIndent()
+        val fallbackLiveSnap = controller.queryRunningTasksSnapshot()
+        assertEquals("com.twitter.android", fallbackLiveSnap.topTaskPackage)
+
+        // Counterexample: multiline mHiddenTasks + empty Recent tasks returns zero tasks & null topTaskPackage
+        val multilineHiddenOnly = """
+            ACTIVITY MANAGER RECENT TASKS (dumpsys activity recents)
+            mHiddenTasks=[
+              Task{39f6b31 #80979 type=standard A=10195:com.android.chrome U=0 visible=true sz=1},
+              Task{44a1102 #80980 type=standard A=10201:org.telegram.messenger U=0 visible=true sz=1}
+            ]
+            Recent tasks:
+            Persisted TaskIds: #100 #101
+        """.trimIndent()
+        assertTrue(ShizukuController.parseShellStackList(multilineHiddenOnly).isEmpty())
+
+        nowMs += 3_000L
+        currentDump = multilineHiddenOnly
+        val emptySnap = controller.queryRunningTasksSnapshot()
+        assertNull(emptySnap.topTaskPackage)
+        assertTrue(emptySnap.runningPackages.isEmpty())
     }
 }

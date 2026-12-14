@@ -5,6 +5,7 @@ import com.switchr.app.mru.LaunchableAppInfo
 import com.switchr.app.mru.MruRuntimeSnapshot
 import com.switchr.app.mru.PinnedItemSpec
 import com.switchr.app.mru.UsageStatsPermissionState
+import com.switchr.app.privileged.AppLaunchTransitionMode
 import com.switchr.app.privileged.PrivilegedCapabilityState
 import com.switchr.app.render.SlideVerticalAction
 import com.switchr.app.render.SlideVisualPreset
@@ -509,6 +510,8 @@ object SwitcherLivePreviewModel {
         val slidebarMaxHeightFraction: Float = SwitcherConfig.DEFAULT_SLIDEBAR_MAX_HEIGHT_FRACTION,
         val slidebarItemScale: Float = SwitcherConfig.DEFAULT_SLIDEBAR_ITEM_SCALE,
         val slidebarTextScale: Float = SwitcherConfig.DEFAULT_SLIDEBAR_TEXT_SCALE,
+        val swipeUpThresholdDp: Float = SwitcherConfig.DEFAULT_SWIPE_UP_THRESHOLD_DP,
+        val appLaunchTransitionMode: AppLaunchTransitionMode = AppLaunchTransitionMode.SYSTEM_DEFAULT,
     )
 
     private val fallbackItems: List<SwitcherItemModel> = java.util.List.of(
@@ -620,6 +623,8 @@ object SwitcherLivePreviewModel {
             slidebarMaxHeightFraction = config.slidebarMaxHeightFraction,
             slidebarItemScale = config.slidebarItemScale,
             slidebarTextScale = config.slidebarTextScale,
+            swipeUpThresholdDp = config.swipeUpThresholdDp,
+            appLaunchTransitionMode = config.appLaunchTransitionMode,
         )
     }
 }

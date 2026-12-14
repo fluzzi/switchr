@@ -98,6 +98,14 @@ class RunningTasksSnapshot private constructor(
     }
 }
 
+enum class AppLaunchTransitionMode {
+    SYSTEM_DEFAULT,
+    INSTANT_NONE,
+    FADE,
+    SLIDE_HORIZONTAL,
+    ZOOM_REVEAL,
+}
+
 enum class SystemBackSuppressionTarget {
     NONE,
     LEFT_ONLY,
@@ -186,7 +194,21 @@ interface PrivilegedController {
 
     fun launchApp(packageName: String): LaunchAppResult
 
+    fun launchApp(
+        packageName: String,
+        transitionMode: AppLaunchTransitionMode,
+    ): LaunchAppResult = launchApp(packageName)
+
     fun launchAppAdjacent(packageName: String): LaunchAppResult
+
+    fun launchAppAdjacent(
+        packageName: String,
+        transitionMode: AppLaunchTransitionMode,
+    ): LaunchAppResult = launchAppAdjacent(packageName)
+
+    fun notifyForegroundIsHome(isHome: Boolean, uptimeMs: Long) {}
+
+    fun notifyGlobalHomeDispatched(uptimeMs: Long) {}
 
     fun queryRunningPackages(): Set<String>
 

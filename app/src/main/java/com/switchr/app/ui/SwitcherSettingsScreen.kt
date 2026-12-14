@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.switchr.app.R
 import com.switchr.app.mru.MruRuntimeSnapshot
+import com.switchr.app.privileged.AppLaunchTransitionMode
 import com.switchr.app.privileged.PrivilegedCapabilityState
 import com.switchr.app.render.SlideVerticalAction
 import com.switchr.app.render.SlideVisualPreset
@@ -211,7 +212,10 @@ fun SwitcherSettingsScreen(
                         ) {
                             val zoneOptions = listOf(
                                 SlidePreviewZone.CENTER to stringResource(R.string.switcher_preview_sim_center),
-                                SlidePreviewZone.TOP_UP to stringResource(R.string.switcher_preview_sim_up),
+                                SlidePreviewZone.TOP_UP to stringResource(
+                                    R.string.switcher_preview_sim_up,
+                                    previewState.swipeUpThresholdDp.roundToInt(),
+                                ),
                                 SlidePreviewZone.BOTTOM_DOWN to stringResource(R.string.switcher_preview_sim_down),
                                 SlidePreviewZone.OPPOSITE_CLOSE to stringResource(R.string.switcher_preview_sim_close),
                             )
@@ -382,6 +386,44 @@ fun SwitcherSettingsScreen(
                         onValueChangeFinished = { commitActiveDraft() },
                         valueRange = SwitcherConfig.MIN_SLIDE_TEXT_SCALE..SwitcherConfig.MAX_SLIDE_TEXT_SCALE,
                     )
+
+                    HorizontalDivider()
+
+                    Text(
+                        text = stringResource(R.string.switcher_launch_transition_section),
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    val transitionOptions = listOf(
+                        AppLaunchTransitionMode.SYSTEM_DEFAULT to
+                            stringResource(R.string.switcher_transition_system_default),
+                        AppLaunchTransitionMode.INSTANT_NONE to
+                            stringResource(R.string.switcher_transition_instant_none),
+                        AppLaunchTransitionMode.FADE to
+                            stringResource(R.string.switcher_transition_fade),
+                        AppLaunchTransitionMode.SLIDE_HORIZONTAL to
+                            stringResource(R.string.switcher_transition_slide_horizontal),
+                        AppLaunchTransitionMode.ZOOM_REVEAL to
+                            stringResource(R.string.switcher_transition_zoom_reveal),
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        transitionOptions.forEach { (mode, label) ->
+                            FilterChip(
+                                selected = effectiveConfig.appLaunchTransitionMode == mode,
+                                onClick = {
+                                    commitDiscrete { it.copy(appLaunchTransitionMode = mode) }
+                                },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+                    Text(
+                        text = stringResource(R.string.switcher_launch_transition_wmshell_note),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
         }
@@ -402,6 +444,24 @@ fun SwitcherSettingsScreen(
                         onSelect = { action ->
                             commitDiscrete { it.copy(swipeUpAction = action) }
                         },
+                    )
+                    val swipeUpThresholdInt = effectiveConfig.swipeUpThresholdDp.roundToInt()
+                    Text(
+                        text = stringResource(R.string.switcher_slider_swipe_up_threshold, swipeUpThresholdInt),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Slider(
+                        value = effectiveConfig.swipeUpThresholdDp,
+                        onValueChange = { thresholdDp ->
+                            if (!thresholdDp.isFinite()) return@Slider
+                            val clamped = thresholdDp.coerceIn(
+                                SwitcherConfig.MIN_SWIPE_UP_THRESHOLD_DP,
+                                SwitcherConfig.MAX_SWIPE_UP_THRESHOLD_DP,
+                            )
+                            updateDraft { live -> live.copy(swipeUpThresholdDp = clamped) }
+                        },
+                        onValueChangeFinished = { commitActiveDraft() },
+                        valueRange = SwitcherConfig.MIN_SWIPE_UP_THRESHOLD_DP..SwitcherConfig.MAX_SWIPE_UP_THRESHOLD_DP,
                     )
 
                     HorizontalDivider()
@@ -695,7 +755,12 @@ private fun SlideLivePreviewCanvas(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = "${stringResource(R.string.switcher_preview_sim_up)}: $upLabel",
+                    text = "${
+                        stringResource(
+                            R.string.switcher_preview_sim_up,
+                            previewState.swipeUpThresholdDp.roundToInt(),
+                        )
+                    }: $upLabel",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

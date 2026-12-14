@@ -28,6 +28,7 @@ import com.switchr.app.model.SwitcherRenderState
 import com.switchr.app.mru.AndroidGlobalActionPerformer
 import com.switchr.app.mru.AndroidHomePackageResolver
 import com.switchr.app.mru.AppSwitcherActionCoordinator
+import com.switchr.app.mru.GlobalActionPerformer
 import com.switchr.app.mru.ImePackageExtractor
 import com.switchr.app.mru.MruEngine
 import com.switchr.app.mru.MruRuntimeCommand
@@ -35,6 +36,7 @@ import com.switchr.app.mru.MruRuntimeHub
 import com.switchr.app.mru.MruRuntimeSnapshot
 import com.switchr.app.mru.PrivilegedMruSyncCoordinator
 import com.switchr.app.mru.SwitchrMruStoreProvider
+import com.switchr.app.mru.SystemGlobalAction
 import com.switchr.app.mru.TriggerMruSyncCoordinator
 import com.switchr.app.privileged.PrivilegedCapabilityState
 import com.switchr.app.privileged.ShizukuController
@@ -263,6 +265,9 @@ class SwitchrAccessibilityService : AccessibilityService() {
     private var cachedHomePackages: Set<String> = emptySet()
 
     @Volatile
+    private var cachedValidForegroundPackages: Set<String>? = null
+
+    @Volatile
     private var currentForegroundPackage: String? = null
 
     override fun onServiceConnected() {
@@ -283,6 +288,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
 
         val engine = SwitchrMruStoreProvider.getOrCreateEngine(applicationContext)
         mruEngine = engine
+        rebuildValidForegroundPackagesCache(engine.state.value)
         val iconRepo = SwitchrIconPackStoreProvider.getOrCreateRepository(applicationContext)
         iconPackRepository = iconRepo
         val configRepo = SwitchrSwitcherConfigStoreProvider.getOrCreateRepository(applicationContext)
@@ -302,6 +308,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
 
         val localPrivilegedController = SwitchrPrivilegedStoreProvider.getOrCreateController(applicationContext)
         shizukuController = localPrivilegedController
+        localPrivilegedController.notifyForegroundIsHome(isHome = false, uptimeMs = SystemClock.uptimeMillis())
         val localPrivilegedRepo = SwitchrPrivilegedStoreProvider.getOrCreateRepository(applicationContext)
         switcherRuntimeHub.publishPrivilegedCapability(localPrivilegedController.capabilityState)
         switcherRuntimeHub.publishShizukuDiagnostics(localPrivilegedController.diagnosticsSnapshot)
@@ -338,10 +345,17 @@ class SwitchrAccessibilityService : AccessibilityService() {
         )
         privilegedRefreshFlow = localRefreshFlow
 
+        val rawGlobalActionPerformer = AndroidGlobalActionPerformer(this)
         val localActionCoordinator = AppSwitcherActionCoordinator(
             sessionId = sessionId,
             isSessionActive = { id -> instanceSessionId == id },
-            globalActionPerformer = AndroidGlobalActionPerformer(this),
+            globalActionPerformer = GlobalActionPerformer { action ->
+                val performed = rawGlobalActionPerformer.perform(action)
+                if (performed && action == SystemGlobalAction.HOME) {
+                    localPrivilegedController.notifyGlobalHomeDispatched(SystemClock.uptimeMillis())
+                }
+                performed
+            },
             privilegedController = localPrivilegedController,
             onPackageNotFound = { missingPkg ->
                 scope.launch {
@@ -395,20 +409,13 @@ class SwitchrAccessibilityService : AccessibilityService() {
             },
             ownPackageName = resolvedOwnPackage,
             liveForegroundPackageProvider = {
-                val curr = currentForegroundPackage?.trim()?.takeIf { it.isNotEmpty() }
-                val tier1 = curr?.takeIf { pkg ->
-                    pkg != resolvedOwnPackage && pkg !in knownNonAppPackages
-                }
-                if (tier1 != null) {
-                    tier1
-                } else {
-                    val tier2 = shizukuController?.peekCachedRunningTasksSnapshot()?.topTaskPackage
-                        ?.trim()
-                        ?.takeIf { pkg ->
-                            pkg.isNotEmpty() && pkg != resolvedOwnPackage && pkg !in knownNonAppPackages
-                        }
-                    tier2 ?: engine.state.value.currentExternalForegroundPackage
-                }
+                resolveLiveExternalForegroundPackage(
+                    currentForegroundPackage = currentForegroundPackage,
+                    shizukuTopTaskPackage = shizukuController?.peekCachedRunningTasksSnapshot()?.topTaskPackage,
+                    mruExternalForegroundPackage = engine.state.value.currentExternalForegroundPackage,
+                    ownPackageName = resolvedOwnPackage,
+                    knownNonAppPackages = knownNonAppPackages,
+                )
             },
             onGestureStarted = {
                 val ctrl = shizukuController
@@ -521,6 +528,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
         scope.launch {
             engine.state.collect { snapshot ->
                 if (instanceSessionId == sessionId) {
+                    rebuildValidForegroundPackagesCache(snapshot)
                     localSwitcherCoordinator.onMruSnapshotUpdated(snapshot)
                 }
             }
@@ -547,29 +555,39 @@ class SwitchrAccessibilityService : AccessibilityService() {
                     }
 
                     is MruRuntimeCommand.QuickSwitchPrevious -> {
+                        val transitionMode = switcherRuntimeHub.configFlow.value.appLaunchTransitionMode
                         localActionChannel.trySend {
                             if (instanceSessionId == sessionId) {
-                                val result = activeActions.quickSwitchToPrevious(engine.state.value)
+                                val result = activeActions.quickSwitchToPrevious(
+                                    engine.state.value,
+                                    transitionMode = transitionMode,
+                                )
                                 Log.i(MRU_TAG, "quickSwitch result=$result")
                             }
                         }
                     }
 
                     is MruRuntimeCommand.SwitchToPackage -> {
+                        val transitionMode = switcherRuntimeHub.configFlow.value.appLaunchTransitionMode
                         localActionChannel.trySend {
                             if (instanceSessionId == sessionId) {
-                                val result = activeActions.switchToApp(command.packageName)
+                                val result = activeActions.switchToApp(
+                                    command.packageName,
+                                    transitionMode = transitionMode,
+                                )
                                 Log.i(MRU_TAG, "switchTo pkg=${command.packageName} result=$result")
                             }
                         }
                     }
 
                     is MruRuntimeCommand.LaunchAdjacentPackage -> {
+                        val transitionMode = switcherRuntimeHub.configFlow.value.appLaunchTransitionMode
                         localActionChannel.trySend {
                             if (instanceSessionId == sessionId) {
                                 val result = activeActions.launchAdjacent(
                                     packageName = command.packageName,
                                     requestSplitScreenFirst = command.requestSplitScreenFirst,
+                                    transitionMode = transitionMode,
                                 )
                                 Log.i(
                                     MRU_TAG,
@@ -633,6 +651,13 @@ class SwitchrAccessibilityService : AccessibilityService() {
                 eventPackageName = eventPackageName,
                 windows = observedWindows,
                 knownNonAppPackages = knownNonAppPackages,
+                ownPackageName = resolvedOwnPackage,
+                knownValidForegroundPackages = cachedValidForegroundPackages,
+            )
+            val fgPkg = currentForegroundPackage
+            shizukuController?.notifyForegroundIsHome(
+                isHome = fgPkg != null && fgPkg in cachedHomePackages,
+                uptimeMs = SystemClock.uptimeMillis(),
             )
             mruEngine?.enqueueWindowStateChanged(
                 eventType = eventType,
@@ -768,6 +793,32 @@ class SwitchrAccessibilityService : AccessibilityService() {
         cachedHomePackages = runCatching {
             AndroidHomePackageResolver(applicationContext, resolvedOwnPackage).queryHomePackages()
         }.getOrDefault(emptySet())
+        rebuildValidForegroundPackagesCache(mruEngine?.state?.value)
+    }
+
+    private fun rebuildValidForegroundPackagesCache(snapshot: MruRuntimeSnapshot?) {
+        if (snapshot == null || !snapshot.isHydrated || snapshot.launchableApps.isEmpty()) {
+            cachedValidForegroundPackages = null
+            return
+        }
+        val combined = LinkedHashSet<String>(snapshot.launchableApps.size + cachedHomePackages.size)
+        for (app in snapshot.launchableApps) {
+            val pkg = app.packageName.trim()
+            if (pkg.isNotEmpty() && pkg != resolvedOwnPackage) {
+                combined.add(pkg)
+            }
+        }
+        for (home in cachedHomePackages) {
+            val pkg = home.trim()
+            if (pkg.isNotEmpty() && pkg != resolvedOwnPackage) {
+                combined.add(pkg)
+            }
+        }
+        cachedValidForegroundPackages = if (combined.isEmpty()) {
+            null
+        } else {
+            java.util.Set.copyOf(combined)
+        }
     }
 
     private fun refreshKnownNonAppPackages() {
@@ -896,6 +947,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
         val closingId = instanceSessionId
         instanceSessionId = 0L
         currentForegroundPackage = null
+        cachedValidForegroundPackages = null
         val scopeToCancel = serviceScope
         serviceScope = null
         val coordinatorToTeardown = overlayCoordinator
@@ -985,5 +1037,38 @@ class SwitchrAccessibilityService : AccessibilityService() {
         fun resetSwipeTelemetry() {
             runtimeHub.resetSwipeTelemetry()
         }
+    }
+}
+
+internal fun resolveLiveExternalForegroundPackage(
+    currentForegroundPackage: String?,
+    shizukuTopTaskPackage: String?,
+    mruExternalForegroundPackage: String?,
+    ownPackageName: String,
+    knownNonAppPackages: Set<String>,
+): String? {
+    val normalizedOwn = ownPackageName.trim()
+    val tier1 = currentForegroundPackage?.trim()?.takeIf { pkg ->
+        pkg.isNotEmpty() &&
+            pkg != WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE &&
+            pkg !in knownNonAppPackages
+    }
+    if (tier1 != null) {
+        return tier1
+    }
+    val tier2 = shizukuTopTaskPackage?.trim()?.takeIf { pkg ->
+        pkg.isNotEmpty() &&
+            pkg != normalizedOwn &&
+            pkg != WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE &&
+            pkg !in knownNonAppPackages
+    }
+    if (tier2 != null) {
+        return tier2
+    }
+    return mruExternalForegroundPackage?.trim()?.takeIf { pkg ->
+        pkg.isNotEmpty() &&
+            pkg != normalizedOwn &&
+            pkg != WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE &&
+            pkg !in knownNonAppPackages
     }
 }

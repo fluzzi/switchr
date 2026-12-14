@@ -1,6 +1,7 @@
 package com.switchr.app.mru
 
 import com.switchr.app.model.SwitcherItemModel
+import com.switchr.app.privileged.AppLaunchTransitionMode
 import com.switchr.app.privileged.CloseAppResult
 import com.switchr.app.privileged.LaunchAppResult
 import com.switchr.app.privileged.PrivilegedController
@@ -62,8 +63,11 @@ class AppSwitcherActionCoordinator(
         }
     }
 
-    fun switchToApp(packageName: String): LaunchAppResult {
-        val result = privilegedController.launchApp(packageName)
+    fun switchToApp(
+        packageName: String,
+        transitionMode: AppLaunchTransitionMode = AppLaunchTransitionMode.SYSTEM_DEFAULT,
+    ): LaunchAppResult {
+        val result = privilegedController.launchApp(packageName, transitionMode)
         if (result is LaunchAppResult.NotFound) {
             onPackageNotFound(result.packageName)
         }
@@ -73,6 +77,7 @@ class AppSwitcherActionCoordinator(
     fun launchAdjacent(
         packageName: String,
         requestSplitScreenFirst: Boolean = false,
+        transitionMode: AppLaunchTransitionMode = AppLaunchTransitionMode.SYSTEM_DEFAULT,
     ): AdjacentLaunchOutcome {
         val trimmed = packageName.trim()
         val shouldAttemptSplit = requestSplitScreenFirst && trimmed.isNotEmpty()
@@ -81,7 +86,7 @@ class AppSwitcherActionCoordinator(
         } else {
             null
         }
-        val launchResult = privilegedController.launchAppAdjacent(packageName)
+        val launchResult = privilegedController.launchAppAdjacent(packageName, transitionMode)
         if (launchResult is LaunchAppResult.NotFound) {
             onPackageNotFound(launchResult.packageName)
         }
@@ -92,25 +97,31 @@ class AppSwitcherActionCoordinator(
         )
     }
 
-    fun switchToItem(item: SwitcherItemModel): LaunchAppResult {
+    fun switchToItem(
+        item: SwitcherItemModel,
+        transitionMode: AppLaunchTransitionMode = AppLaunchTransitionMode.SYSTEM_DEFAULT,
+    ): LaunchAppResult {
         if (!item.isAppPair) {
-            return switchToApp(item.packageName)
+            return switchToApp(item.packageName, transitionMode)
         }
-        val primaryResult = switchToApp(item.packageName)
+        val primaryResult = switchToApp(item.packageName, transitionMode)
         if (primaryResult !is LaunchAppResult.Launched) {
             return primaryResult
         }
         val secondaryPkg = item.secondaryPackageName ?: return primaryResult
-        val secondaryResult = privilegedController.launchAppAdjacent(secondaryPkg)
+        val secondaryResult = privilegedController.launchAppAdjacent(secondaryPkg, transitionMode)
         if (secondaryResult is LaunchAppResult.NotFound) {
             onPackageNotFound(secondaryResult.packageName)
         }
         return secondaryResult
     }
 
-    fun quickSwitchToPrevious(snapshot: MruRuntimeSnapshot): QuickSwitchOutcome {
+    fun quickSwitchToPrevious(
+        snapshot: MruRuntimeSnapshot,
+        transitionMode: AppLaunchTransitionMode = AppLaunchTransitionMode.SYSTEM_DEFAULT,
+    ): QuickSwitchOutcome {
         val target = snapshot.quickSwitchTarget ?: return QuickSwitchOutcome.NoRecentTarget
-        val result = switchToItem(target)
+        val result = switchToItem(target, transitionMode)
         return QuickSwitchOutcome.Switched(target = target, result = result)
     }
 

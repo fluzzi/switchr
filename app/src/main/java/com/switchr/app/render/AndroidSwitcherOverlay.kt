@@ -51,6 +51,7 @@ import com.switchr.app.model.EdgeSide
 import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.model.SwitcherMode
 import com.switchr.app.model.SwitcherRenderState
+import com.switchr.app.privileged.AppLaunchTransitionMode
 import com.switchr.app.service.SwitchrAccessibilityService
 import java.io.File
 import kotlin.math.abs
@@ -280,6 +281,9 @@ object SwitcherPreferencesCodec {
     val KEY_SLIDEBAR_MAX_HEIGHT_FRACTION: Preferences.Key<Float> = floatPreferencesKey("slidebar_max_height_fraction_v1")
     val KEY_SLIDEBAR_ITEM_SCALE: Preferences.Key<Float> = floatPreferencesKey("slidebar_item_scale_v1")
     val KEY_SLIDEBAR_TEXT_SCALE: Preferences.Key<Float> = floatPreferencesKey("slidebar_text_scale_v1")
+    val KEY_SWIPE_UP_THRESHOLD_DP: Preferences.Key<Float> = floatPreferencesKey("swipe_up_threshold_dp_v1")
+    val KEY_APP_LAUNCH_TRANSITION_MODE: Preferences.Key<String> =
+        stringPreferencesKey("app_launch_transition_mode_v1")
 
     private fun decodeBoundedFloat(
         prefs: Preferences,
@@ -315,6 +319,10 @@ object SwitcherPreferencesCodec {
 
         val slidebarDwellMs = (prefs[KEY_SLIDEBAR_DWELL_MS] ?: SwitcherConfig.DEFAULT_SLIDEBAR_DWELL_MS)
             .coerceIn(SwitcherConfig.MIN_SLIDEBAR_DWELL_MS, SwitcherConfig.MAX_SLIDEBAR_DWELL_MS)
+
+        val transitionToken = prefs[KEY_APP_LAUNCH_TRANSITION_MODE]?.trim().orEmpty()
+        val transitionMode = AppLaunchTransitionMode.entries.firstOrNull { it.name == transitionToken }
+            ?: AppLaunchTransitionMode.SYSTEM_DEFAULT
 
         return SwitcherConfig(
             slidePreset = preset,
@@ -378,6 +386,14 @@ object SwitcherPreferencesCodec {
                 SwitcherConfig.MAX_SLIDEBAR_TEXT_SCALE,
                 SwitcherConfig.DEFAULT_SLIDEBAR_TEXT_SCALE,
             ),
+            swipeUpThresholdDp = decodeBoundedFloat(
+                prefs,
+                KEY_SWIPE_UP_THRESHOLD_DP,
+                SwitcherConfig.MIN_SWIPE_UP_THRESHOLD_DP,
+                SwitcherConfig.MAX_SWIPE_UP_THRESHOLD_DP,
+                SwitcherConfig.DEFAULT_SWIPE_UP_THRESHOLD_DP,
+            ),
+            appLaunchTransitionMode = transitionMode,
         )
     }
 
@@ -401,6 +417,8 @@ object SwitcherPreferencesCodec {
         prefs[KEY_SLIDEBAR_MAX_HEIGHT_FRACTION] = config.slidebarMaxHeightFraction
         prefs[KEY_SLIDEBAR_ITEM_SCALE] = config.slidebarItemScale
         prefs[KEY_SLIDEBAR_TEXT_SCALE] = config.slidebarTextScale
+        prefs[KEY_SWIPE_UP_THRESHOLD_DP] = config.swipeUpThresholdDp
+        prefs[KEY_APP_LAUNCH_TRANSITION_MODE] = config.appLaunchTransitionMode.name
     }
 }
 

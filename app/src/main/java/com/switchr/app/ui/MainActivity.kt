@@ -440,7 +440,10 @@ class MainActivity : ComponentActivity() {
                                     )
                                 } else {
                                     mruState.quickSwitchTarget?.let { target ->
-                                        fallbackController.launchApp(target.packageName)
+                                        fallbackController.launchApp(
+                                            target.packageName,
+                                            persistedSwitcherConfig.appLaunchTransitionMode,
+                                        )
                                     }
                                 }
                             },

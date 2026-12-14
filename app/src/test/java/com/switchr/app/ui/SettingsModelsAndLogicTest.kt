@@ -6,6 +6,7 @@ import com.switchr.app.mru.MruRuntimeSnapshot
 import com.switchr.app.mru.PinnedAppsConfig
 import com.switchr.app.mru.PinnedItemSpec
 import com.switchr.app.mru.UsageStatsPermissionState
+import com.switchr.app.privileged.AppLaunchTransitionMode
 import com.switchr.app.privileged.PrivilegedCapabilityState
 import com.switchr.app.render.SlideVerticalAction
 import com.switchr.app.render.SlideVisualPreset
@@ -553,6 +554,8 @@ class SettingsModelsAndLogicTest {
             slidebarMaxHeightFraction = 0.90f,
             slidebarItemScale = 1.18f,
             slidebarTextScale = 1.22f,
+            swipeUpThresholdDp = 128f,
+            appLaunchTransitionMode = AppLaunchTransitionMode.FADE,
         )
         val preview = SwitcherLivePreviewModel.build(
             config = customCfg,
@@ -566,6 +569,8 @@ class SettingsModelsAndLogicTest {
         assertEquals(0.90f, preview.slidebarMaxHeightFraction, 0.0001f)
         assertEquals(1.18f, preview.slidebarItemScale, 0.0001f)
         assertEquals(1.22f, preview.slidebarTextScale, 0.0001f)
+        assertEquals(128f, preview.swipeUpThresholdDp, 0.0001f)
+        assertEquals(AppLaunchTransitionMode.FADE, preview.appLaunchTransitionMode)
         assertTrue(preview.closeActionSupported)
 
         assertFalse(

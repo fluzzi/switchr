@@ -1584,14 +1584,16 @@ class SwitcherStateMachine(
     private var hasClearedOriginLimit: Boolean = false
     private var isPinnedAtOriginLimit: Boolean = false
     private var wallContactRearmed: Boolean = false
+    private var pendingShuffleOnDetach: Boolean = false
     private var wasInCloseRamp: Boolean = false
     private var closeThresholdArmed: Boolean = false
     private var closeHapticFired: Boolean = false
     private var armedVerticalAction: SlideVerticalAction = SlideVerticalAction.NONE
     private var verticalHapticArmedUp: Boolean = false
     private var verticalHapticArmedDown: Boolean = false
+    private var verticalAnchorY: Float = 0f
+    private var swipeUpArmed: Boolean = false
     private var verticalGuardOriginY: Float = 0f
-    private var verticalUpOriginGuarded: Boolean = false
     private var verticalDownOriginGuarded: Boolean = false
 
     private var hasExecutedLiveSwitch: Boolean = false
@@ -1641,9 +1643,8 @@ class SwitcherStateMachine(
         )
 
         val rawLiveFg = liveForegroundPackageProvider()?.trim()?.takeIf { it.isNotEmpty() }
-        val cleanLiveFg = rawLiveFg?.takeUnless { it == ownPackageName }
         val snapshotFg = mruSnapshot.currentExternalForegroundPackage
-        val effectiveFg = cleanLiveFg ?: snapshotFg
+        val effectiveFg = rawLiveFg ?: snapshotFg
         val reconciledItems = MruListCombiner.reconcileItemsForLiveForeground(
             snapshotItems = mruSnapshot.itemsForEdge(edge),
             snapshotForegroundPackage = snapshotFg,
@@ -1655,7 +1656,7 @@ class SwitcherStateMachine(
         gestureItems = reconciledItems
         originForegroundPackage = effectiveFg
         originIsHome = effectiveFg != null && effectiveFg in homePackages
-        val quickSwitchIsStale = cleanLiveFg != null && cleanLiveFg != snapshotFg
+        val quickSwitchIsStale = rawLiveFg != null && rawLiveFg != snapshotFg
         val effectiveQuickSwitchTarget = if (quickSwitchIsStale) null else mruSnapshot.quickSwitchTarget
         selectedIndex = resolveInitialSelectedIndex(
             items = reconciledItems,
@@ -1678,16 +1679,17 @@ class SwitcherStateMachine(
         hasClearedOriginLimit = false
         isPinnedAtOriginLimit = false
         wallContactRearmed = false
+        pendingShuffleOnDetach = false
         wasInCloseRamp = false
         closeThresholdArmed = false
         closeHapticFired = false
         armedVerticalAction = SlideVerticalAction.NONE
         verticalHapticArmedUp = false
         verticalHapticArmedDown = false
-        val topBoundary = topZoneBottomPx()
         val bottomBoundary = bottomZoneTopPx()
+        verticalAnchorY = rawY
+        swipeUpArmed = false
         verticalGuardOriginY = rawY
-        verticalUpOriginGuarded = rawY < topBoundary
         verticalDownOriginGuarded = rawY > bottomBoundary
         hasExecutedLiveSwitch = false
         lastLiveSwitchedPackage = null
@@ -1773,19 +1775,14 @@ class SwitcherStateMachine(
                 if (hasClearedOriginLimit && isAtOriginLimit) {
                     if (wallContactRearmed) {
                         wallContactRearmed = false
-                        shuffleCount++
-                        if (gestureItems.isNotEmpty()) {
-                            selectedIndex = (selectedIndex + 1) % gestureItems.size
-                        }
-                        phase = SwitcherGesturePhase.SHUFFLE_BUMP
-                        mode = SwitcherMode.SLIDE
-                        hapticPerformer.performHaptic(SwitcherHapticCue.SHUFFLE_LOW_TICK)
+                        pendingShuffleOnDetach = true
                     }
 
                     if (!isPinnedAtOriginLimit) {
                         isPinnedAtOriginLimit = true
                         timerScheduler.cancel(TimerToken.LIVE_SWITCH_DEBOUNCE)
                         armedVerticalAction = SlideVerticalAction.NONE
+                        swipeUpArmed = false
                         verticalHapticArmedUp = false
                         verticalHapticArmedDown = false
                         closeThresholdArmed = false
@@ -1793,10 +1790,14 @@ class SwitcherStateMachine(
                         closeSpring.snapTo(0f)
                         wasInCloseRamp = false
                         morphSpring.snapTo(0f)
+                        if (phase == SwitcherGesturePhase.SHUFFLE_BUMP) {
+                            phase = SwitcherGesturePhase.SLIDE_ACTIVE
+                            mode = SwitcherMode.SLIDE
+                        }
                         dwellAnchorX = rawX
                         dwellAnchorY = rawY
+                        verticalAnchorY = rawY
                         verticalGuardOriginY = rawY
-                        verticalUpOriginGuarded = rawY < topZoneBottomPx()
                         verticalDownOriginGuarded = rawY > bottomZoneTopPx()
                         scheduleDwellTimers(eventTimeMs)
                     } else {
@@ -1821,11 +1822,17 @@ class SwitcherStateMachine(
                 }
 
                 var justLeftOriginPin = false
+                var justTriggeredDetachShuffle = false
                 if (isPinnedAtOriginLimit && !isAtOriginLimit) {
                     isPinnedAtOriginLimit = false
                     justLeftOriginPin = true
                     timerScheduler.cancel(TimerToken.EDGE_DWELL_START)
                     timerScheduler.cancel(TimerToken.EDGE_DWELL_COMPLETE)
+                    verticalAnchorY = rawY
+                    swipeUpArmed = false
+                    verticalHapticArmedUp = false
+                    verticalGuardOriginY = rawY
+                    verticalDownOriginGuarded = rawY > bottomZoneTopPx()
                     if (phase == SwitcherGesturePhase.EDGE_DWELL || morphSpring.value > 0f || morphSpring.isActive) {
                         phase = SwitcherGesturePhase.SLIDE_ACTIVE
                         mode = SwitcherMode.SLIDE
@@ -1850,7 +1857,9 @@ class SwitcherStateMachine(
                     }
                     wasInCloseRamp = true
                     wallContactRearmed = false
+                    pendingShuffleOnDetach = false
                     armedVerticalAction = SlideVerticalAction.NONE
+                    swipeUpArmed = false
                     verticalHapticArmedUp = false
                     verticalHapticArmedDown = false
                     timerScheduler.cancel(TimerToken.LIVE_SWITCH_DEBOUNCE)
@@ -1877,16 +1886,28 @@ class SwitcherStateMachine(
                     wasInCloseRamp = false
                 }
 
+                if (pendingShuffleOnDetach) {
+                    pendingShuffleOnDetach = false
+                    shuffleCount++
+                    if (gestureItems.isNotEmpty()) {
+                        selectedIndex = (selectedIndex + 1) % gestureItems.size
+                    }
+                    phase = SwitcherGesturePhase.SHUFFLE_BUMP
+                    mode = SwitcherMode.SLIDE
+                    hapticPerformer.performHaptic(SwitcherHapticCue.SHUFFLE_LOW_TICK)
+                    justTriggeredDetachShuffle = true
+                }
+
                 if (inwardFromEdge >= zones.originDetachPx) {
                     hasClearedOriginLimit = true
                     wallContactRearmed = true
                 }
 
-                // Asymmetric 1/3 top and 1/5 bottom screen vertical bands with reachability-clamped 48 dp origin guard.
+                // Relative ΔY Swipe Up (default 96 dp, 16 dp disarm hysteresis) and 1/5 bottom Swipe Down.
                 syncVerticalActionForMove(
                     rawY = rawY,
                     eventTimeMs = eventTimeMs,
-                    forceLiveSwitchReschedule = justLeftOriginPin || retreatedFromCloseRamp,
+                    forceLiveSwitchReschedule = justLeftOriginPin || retreatedFromCloseRamp || justTriggeredDetachShuffle,
                 )
 
                 publishRenderAndTelemetry(counter = null)
@@ -1950,6 +1971,9 @@ class SwitcherStateMachine(
                 if (activeRole == EdgeRole.SLIDE &&
                     activeConfig.quickFlipEnabled &&
                     shuffleCount == 0 &&
+                    !isPinnedAtOriginLimit &&
+                    !hasClearedOriginLimit &&
+                    !pendingShuffleOnDetach &&
                     inwardDx >= quickFlipMinPx &&
                     durationMs <= QUICK_FLIP_MAX_DURATION_MS &&
                     target != null
@@ -1972,6 +1996,7 @@ class SwitcherStateMachine(
             SwitcherGesturePhase.EDGE_DWELL,
             -> {
                 if (isPinnedAtOriginLimit ||
+                    pendingShuffleOnDetach ||
                     (hasClearedOriginLimit && computeInwardFromEdge(safeRawX) <= horizontalZones.originLimitInwardPx)
                 ) {
                     cancelActiveGesture(
@@ -2001,6 +2026,7 @@ class SwitcherStateMachine(
                 val finalVerticalAction = if (closeSpring.value > 0f) {
                     SlideVerticalAction.NONE
                 } else {
+                    updateSwipeUpArmState(safeRawY)
                     updateVerticalOriginGuard(safeRawY)
                     resolveSpatialVerticalAction(safeRawY)
                 }
@@ -2195,6 +2221,7 @@ class SwitcherStateMachine(
                 ) {
                     isPinnedAtOriginLimit = false
                     wallContactRearmed = false
+                    pendingShuffleOnDetach = false
                     enterSlidebarOpen(rawY = lastRawY, eventTimeMs = uptimeMs, latched = false)
                 }
             }
@@ -2282,6 +2309,9 @@ class SwitcherStateMachine(
         val prevTextScale = activeConfig.slidebarTextScale
         val prevSlideTextScale = activeConfig.slideTextScale
         val prevSlideIconScale = activeConfig.slideIconScale
+        val prevSwipeUpThresholdDp = activeConfig.swipeUpThresholdDp
+        val prevSwipeUpAction = activeConfig.swipeUpAction
+        val prevSwipeDownAction = activeConfig.swipeDownAction
         activeConfig = config
         if (config.slideCardScale != prevCardScale && screenBounds.width >= 2 && screenBounds.height >= 2) {
             horizontalZones = SlideCardGeometryMath.computeHorizontalZones(
@@ -2330,12 +2360,32 @@ class SwitcherStateMachine(
             if (layoutOrderChanged || scaleChanged || true) {
                 publishRenderAndTelemetry(counter = null)
             }
-        } else if (phase != SwitcherGesturePhase.IDLE &&
-            (config.slideCardScale != prevCardScale ||
+        } else if (phase != SwitcherGesturePhase.IDLE) {
+            val verticalPrefsChanged = config.swipeUpThresholdDp != prevSwipeUpThresholdDp ||
+                config.swipeUpAction != prevSwipeUpAction ||
+                config.swipeDownAction != prevSwipeDownAction
+            val slideAppearanceChanged = config.slideCardScale != prevCardScale ||
                 config.slideIconScale != prevSlideIconScale ||
-                config.slideTextScale != prevSlideTextScale)
-        ) {
-            publishRenderAndTelemetry(counter = null)
+                config.slideTextScale != prevSlideTextScale
+            var republished = false
+            if (verticalPrefsChanged &&
+                (phase == SwitcherGesturePhase.SLIDE_ACTIVE ||
+                    phase == SwitcherGesturePhase.SHUFFLE_BUMP ||
+                    phase == SwitcherGesturePhase.EDGE_DWELL) &&
+                !isPinnedAtOriginLimit &&
+                closeSpring.value == 0f
+            ) {
+                syncVerticalActionForMove(
+                    rawY = lastRawY,
+                    eventTimeMs = clock.nowUptimeMs(),
+                    forceLiveSwitchReschedule = false,
+                )
+                publishRenderAndTelemetry(counter = null)
+                republished = true
+            }
+            if (!republished && slideAppearanceChanged) {
+                publishRenderAndTelemetry(counter = null)
+            }
         }
     }
 
@@ -2397,6 +2447,7 @@ class SwitcherStateMachine(
 
         val inwardFromEdge = computeInwardFromEdge(rawX)
         isPinnedAtOriginLimit = false
+        pendingShuffleOnDetach = false
         if (inwardFromEdge >= horizontalZones.originDetachPx) {
             hasClearedOriginLimit = true
             wallContactRearmed = true
@@ -2429,6 +2480,7 @@ class SwitcherStateMachine(
         timerScheduler.cancel(TimerToken.QUICK_FLIP_HOLD)
         timerScheduler.cancel(TimerToken.EDGE_DWELL_START)
         timerScheduler.cancel(TimerToken.EDGE_DWELL_COMPLETE)
+        pendingShuffleOnDetach = false
         phase = SwitcherGesturePhase.SLIDEBAR_OPEN
         mode = SwitcherMode.SLIDEBAR
         morphSpring.snapTo(1f)
@@ -2490,14 +2542,16 @@ class SwitcherStateMachine(
         hasClearedOriginLimit = false
         isPinnedAtOriginLimit = false
         wallContactRearmed = false
+        pendingShuffleOnDetach = false
         wasInCloseRamp = false
         closeThresholdArmed = false
         closeHapticFired = false
         armedVerticalAction = SlideVerticalAction.NONE
         verticalHapticArmedUp = false
         verticalHapticArmedDown = false
+        verticalAnchorY = 0f
+        swipeUpArmed = false
         verticalGuardOriginY = 0f
-        verticalUpOriginGuarded = false
         verticalDownOriginGuarded = false
         hasExecutedLiveSwitch = false
         lastLiveSwitchedPackage = null
@@ -2576,33 +2630,54 @@ class SwitcherStateMachine(
         onTelemetryChanged(phase, mode, slidebarScrollEngine.isLatchedInteractive, counter)
     }
 
-    private fun topZoneBottomPx(): Float =
-        screenBounds.top + screenBounds.height * VERTICAL_UP_SCREEN_FRACTION
-
     private fun bottomZoneTopPx(): Float =
         screenBounds.bottom - screenBounds.height * VERTICAL_DOWN_SCREEN_FRACTION
 
-    private fun updateVerticalOriginGuard(rawY: Float) {
+    private fun computeEffectiveSwipeUpThresholdPx(): Float {
+        val thresholdPx = dpToPx(activeConfig.swipeUpThresholdDp)
+        val physicallyReachablePx = maxOf(
+            dpToPx(SWIPE_UP_MIN_REACHABLE_DP),
+            verticalAnchorY - (screenBounds.top + dpToPx(SWIPE_UP_TOP_CLEARANCE_DP)),
+        )
+        return minOf(thresholdPx, physicallyReachablePx)
+    }
+
+    private fun computeSwipeUpDisarmThresholdPx(): Float =
+        (computeEffectiveSwipeUpThresholdPx() - dpToPx(SWIPE_UP_DISARM_HYSTERESIS_DP))
+            .coerceAtLeast(dpToPx(SWIPE_UP_MIN_DISARM_FLOOR_DP))
+
+    private fun updateSwipeUpArmState(rawY: Float) {
         if (!rawY.isFinite()) return
-        val topBoundary = topZoneBottomPx()
-        val bottomBoundary = bottomZoneTopPx()
-        if (verticalUpOriginGuarded) {
-            val effectiveUpPushPx = minOf(
-                dpToPx(VERTICAL_ORIGIN_GUARD_PUSH_DP),
-                (verticalGuardOriginY - (screenBounds.top + dpToPx(12f))).coerceAtLeast(dpToPx(16f)),
-            )
-            if (rawY >= topBoundary || (verticalGuardOriginY - rawY) >= effectiveUpPushPx) {
-                verticalUpOriginGuarded = false
+        val upDeltaPx = verticalAnchorY - rawY
+        val effectiveThresholdPx = computeEffectiveSwipeUpThresholdPx()
+        val disarmThresholdPx = computeSwipeUpDisarmThresholdPx()
+        if (!swipeUpArmed) {
+            if (upDeltaPx >= effectiveThresholdPx) {
+                swipeUpArmed = true
             }
+        } else if (upDeltaPx < disarmThresholdPx) {
+            swipeUpArmed = false
+            verticalHapticArmedUp = false
         }
-        if (verticalDownOriginGuarded) {
-            val effectiveDownPushPx = minOf(
-                dpToPx(VERTICAL_ORIGIN_GUARD_PUSH_DP),
-                ((screenBounds.bottom - dpToPx(12f)) - verticalGuardOriginY).coerceAtLeast(dpToPx(16f)),
-            )
-            if (rawY <= bottomBoundary || (rawY - verticalGuardOriginY) >= effectiveDownPushPx) {
-                verticalDownOriginGuarded = false
-            }
+    }
+
+    private fun updateVerticalOriginGuard(rawY: Float) {
+        if (!rawY.isFinite() || !verticalDownOriginGuarded) return
+        val bottomBoundary = bottomZoneTopPx()
+        val effectiveDownPushPx = minOf(
+            dpToPx(VERTICAL_ORIGIN_GUARD_PUSH_DP),
+            ((screenBounds.bottom - dpToPx(12f)) - verticalGuardOriginY).coerceAtLeast(dpToPx(16f)),
+        )
+        val disarmY = verticalAnchorY - computeSwipeUpDisarmThresholdPx()
+        val hasAmpleNeutralAboveBottomZone =
+            (bottomBoundary - disarmY) >= dpToPx(SWIPE_UP_MIN_NEUTRAL_GAP_ABOVE_BOTTOM_DP)
+        val unlockedByNeutralEntry =
+            (!swipeUpArmed || activeConfig.swipeUpAction == SlideVerticalAction.NONE) &&
+                hasAmpleNeutralAboveBottomZone &&
+                rawY <= bottomBoundary
+        val unlockedByDownwardPush = (rawY - verticalGuardOriginY) >= effectiveDownPushPx
+        if (unlockedByNeutralEntry || unlockedByDownwardPush) {
+            verticalDownOriginGuarded = false
         }
     }
 
@@ -2611,12 +2686,9 @@ class SwitcherStateMachine(
         eventTimeMs: Long,
         forceLiveSwitchReschedule: Boolean,
     ) {
-        val topBoundary = topZoneBottomPx()
+        updateSwipeUpArmState(rawY)
         val bottomBoundary = bottomZoneTopPx()
         val rearmMarginPx = dpToPx(VERTICAL_HAPTIC_REARM_MARGIN_DP)
-        if (rawY >= topBoundary + rearmMarginPx) {
-            verticalHapticArmedUp = false
-        }
         if (rawY <= bottomBoundary - rearmMarginPx) {
             verticalHapticArmedDown = false
         }
@@ -2626,10 +2698,13 @@ class SwitcherStateMachine(
             armedVerticalAction = candidateAction
             if (candidateAction != SlideVerticalAction.NONE) {
                 timerScheduler.cancel(TimerToken.LIVE_SWITCH_DEBOUNCE)
-                if (rawY < topBoundary && !verticalHapticArmedUp) {
+                if (swipeUpArmed &&
+                    activeConfig.swipeUpAction != SlideVerticalAction.NONE &&
+                    !verticalHapticArmedUp
+                ) {
                     verticalHapticArmedUp = true
                     hapticPerformer.performHaptic(SwitcherHapticCue.DIRECTIONAL_ARM_TICK)
-                } else if (rawY > bottomBoundary && !verticalHapticArmedDown) {
+                } else if (rawY > bottomBoundary && !verticalDownOriginGuarded && !verticalHapticArmedDown) {
                     verticalHapticArmedDown = true
                     hapticPerformer.performHaptic(SwitcherHapticCue.DIRECTIONAL_ARM_TICK)
                 }
@@ -2642,12 +2717,9 @@ class SwitcherStateMachine(
     }
 
     private fun resolveSpatialVerticalAction(rawY: Float): SlideVerticalAction {
-        val topBoundary = topZoneBottomPx()
         val bottomBoundary = bottomZoneTopPx()
         return when {
-            rawY < topBoundary &&
-                !verticalUpOriginGuarded &&
-                activeConfig.swipeUpAction != SlideVerticalAction.NONE ->
+            swipeUpArmed && activeConfig.swipeUpAction != SlideVerticalAction.NONE ->
                 activeConfig.swipeUpAction
             rawY > bottomBoundary &&
                 !verticalDownOriginGuarded &&
@@ -2680,7 +2752,11 @@ class SwitcherStateMachine(
         const val DWELL_COMPLETE_MS: Long = 320L
         const val DWELL_PRE_MORPH_TARGET: Float = 0.38f
         const val LIVE_SWITCH_DEBOUNCE_MS: Long = 110L
-        const val VERTICAL_UP_SCREEN_FRACTION: Float = 1f / 3f
+        const val SWIPE_UP_DISARM_HYSTERESIS_DP: Float = 16f
+        const val SWIPE_UP_MIN_REACHABLE_DP: Float = 24f
+        const val SWIPE_UP_TOP_CLEARANCE_DP: Float = 16f
+        const val SWIPE_UP_MIN_DISARM_FLOOR_DP: Float = 8f
+        const val SWIPE_UP_MIN_NEUTRAL_GAP_ABOVE_BOTTOM_DP: Float = 24f
         const val VERTICAL_DOWN_SCREEN_FRACTION: Float = 0.20f
         const val VERTICAL_ORIGIN_GUARD_PUSH_DP: Float = 48f
         const val VERTICAL_HAPTIC_REARM_MARGIN_DP: Float = 6f
@@ -2720,6 +2796,12 @@ class SwitcherStateMachine(
                 }
                 if (exactIdx >= 0) return exactIdx
             }
+            val firstUnpinnedEligible = items.indexOfFirst {
+                !it.isPinned &&
+                    !it.isAppPair &&
+                    (activeFg == null || it.packageName != activeFg)
+            }
+            if (firstUnpinnedEligible >= 0) return firstUnpinnedEligible
             if (activeFg != null) {
                 val firstEligible = items.indexOfFirst { it.isAppPair || it.packageName != activeFg }
                 if (firstEligible >= 0) return firstEligible
@@ -3010,6 +3092,7 @@ internal class SwitcherSessionCoordinator(
     private var activeSwitcherLastRawX: Float = 0f
     private var activeSwitcherBounds: ScreenRect = ScreenRect.EMPTY
     private var activeSwitcherScreenHeight: Int = 0
+    @Volatile
     private var currentConfig: SwitcherConfig = switcherRuntimeHub.configFlow.value
     private var lastObservedScreenBounds: ScreenRect = ScreenRect.EMPTY
     private var lastTelemetryPhase: SwitcherGesturePhase = SwitcherGesturePhase.IDLE
@@ -3292,9 +3375,10 @@ internal class SwitcherSessionCoordinator(
     private fun executeLiveSwitch(item: SwitcherItemModel): Boolean {
         if (isTornDown || !isSessionStillValid()) return false
         val gen = gestureGeneration.get()
+        val transitionMode = currentConfig.appLaunchTransitionMode
         if (actionExecutor === SwitcherActionExecutor.INLINE) {
             return try {
-                val res = actionCoordinator.switchToItem(item)
+                val res = actionCoordinator.switchToItem(item, transitionMode)
                 val launched = res is LaunchAppResult.Launched
                 if (launched && !item.isAppPair) {
                     confirmedLiveSwitchedGenPkg = gen to item.packageName
@@ -3308,7 +3392,7 @@ internal class SwitcherSessionCoordinator(
         return actionExecutor.enqueue {
             if (isTornDown || !isSessionStillValid()) return@enqueue
             try {
-                val res = actionCoordinator.switchToItem(item)
+                val res = actionCoordinator.switchToItem(item, transitionMode)
                 if (res is LaunchAppResult.Launched && !item.isAppPair) {
                     confirmedLiveSwitchedGenPkg = gen to item.packageName
                 }
@@ -3320,13 +3404,14 @@ internal class SwitcherSessionCoordinator(
 
     private fun executeCancelRollback(originForegroundPackage: String?, originIsHome: Boolean) {
         if (isTornDown || !isSessionStillValid()) return
+        val transitionMode = currentConfig.appLaunchTransitionMode
         actionExecutor.enqueue {
             if (isTornDown || !isSessionStillValid()) return@enqueue
             try {
                 if (originIsHome) {
                     actionCoordinator.performSystemAction(SystemGlobalAction.HOME)
                 } else if (!originForegroundPackage.isNullOrBlank()) {
-                    actionCoordinator.switchToApp(originForegroundPackage)
+                    actionCoordinator.switchToApp(originForegroundPackage, transitionMode)
                 }
             } catch (e: Exception) {
                 onErrorLogger("Live switch cancel rollback failed", e)
@@ -3341,6 +3426,7 @@ internal class SwitcherSessionCoordinator(
             recordSwitcherCommitSwipe()
         }
         val gen = gestureGeneration.get()
+        val transitionMode = currentConfig.appLaunchTransitionMode
         when (action) {
             SwitcherCommitAction.None -> Unit
 
@@ -3348,7 +3434,7 @@ internal class SwitcherSessionCoordinator(
                 actionExecutor.enqueue {
                     if (isTornDown || !isSessionStillValid()) return@enqueue
                     try {
-                        actionCoordinator.switchToItem(action.targetItem)
+                        actionCoordinator.switchToItem(action.targetItem, transitionMode)
                     } catch (e: Exception) {
                         onErrorLogger("QuickFlip launch failed for ${action.targetItem.packageName}", e)
                     }
@@ -3364,7 +3450,7 @@ internal class SwitcherSessionCoordinator(
                         confirmedLiveSwitchedGenPkg == (gen to action.item.packageName)
                     if (!alreadyConfirmed) {
                         try {
-                            actionCoordinator.switchToItem(action.item)
+                            actionCoordinator.switchToItem(action.item, transitionMode)
                         } catch (e: Exception) {
                             onErrorLogger("LaunchItem failed for ${action.item.packageName}", e)
                         }
