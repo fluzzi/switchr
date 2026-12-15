@@ -10,3 +10,4 @@ captures/
 *.keystore
 *.apk
 *.aab
+dist/
