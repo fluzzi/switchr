@@ -1795,20 +1795,20 @@ class ShizukuControllerTest {
         assertFalse(explicitOffController.effectivePostHomeBypassNeeded())
 
         // 2. Opt-in OFF delegates to StandardController preserving transitionMode
-        assertEquals(LaunchAppResult.Launched(false), controller.launchApp("com.app.std", AppLaunchTransitionMode.FADE))
+        assertEquals(LaunchAppResult.Launched(false), controller.launchApp("com.app.std", AppLaunchTransitionMode.SYSTEM_DEFAULT))
         assertEquals(
             LaunchAppResult.Launched(false),
             controller.launchAppAdjacent("com.app.adj", AppLaunchTransitionMode.INSTANT_NONE),
         )
         assertEquals(
             listOf(
-                Triple("com.app.std", false, AppLaunchTransitionMode.FADE),
+                Triple("com.app.std", false, AppLaunchTransitionMode.SYSTEM_DEFAULT),
                 Triple("com.app.adj", true, AppLaunchTransitionMode.INSTANT_NONE),
             ),
             fallbackCalls,
         )
 
-        // 3. ShizukuReady Binder Nivel 1 receives all 5 transitionModes
+        // 3. ShizukuReady Binder Nivel 1 receives both transitionModes
         fallbackCalls.clear()
         controller.setOptInEnabled(true)
         for (mode in AppLaunchTransitionMode.entries) {
@@ -1822,36 +1822,13 @@ class ShizukuControllerTest {
             assertEquals(Triple("com.app.binder.adj", true, mode), binderModes[i * 2 + 1])
         }
 
-        // 4. Hybrid strategy on Binder Hidden-API block:
-        //    Outside post-Home window -> FADE/SLIDE_HORIZONTAL/ZOOM_REVEAL delegate cleanly to StandardController
-        //    without Shell or tripping Circuit Breaker; INSTANT_NONE/SYSTEM_DEFAULT run Shell (-f sets NO_ANIMATION_FLAG)
+        // 4. On Binder Hidden-API block: SYSTEM_DEFAULT and INSTANT_NONE execute Level-2 Shell
+        //    (-f sets NO_ANIMATION_FLAG strictly for INSTANT_NONE) both inside and outside post-Home window
         innerBinder.onStartActivity = { _, _ -> throw ShizukuHiddenApiRestrictedException("blocked") }
         shell.commands.clear()
         fallbackCalls.clear()
         nowMs = 26_000L // > 5_500ms past 20_200L -> outside post-Home window
         assertFalse(controller.effectivePostHomeBypassNeeded())
-
-        for (customMode in listOf(
-            AppLaunchTransitionMode.FADE,
-            AppLaunchTransitionMode.SLIDE_HORIZONTAL,
-            AppLaunchTransitionMode.ZOOM_REVEAL,
-        )) {
-            assertEquals(
-                LaunchAppResult.Launched(usedPrivilegedBypass = false),
-                controller.launchApp("com.app.custom", customMode),
-            )
-        }
-        assertTrue("Custom animations outside post-Home must skip Shell", shell.commands.isEmpty())
-        assertEquals(
-            listOf(
-                Triple("com.app.custom", false, AppLaunchTransitionMode.FADE),
-                Triple("com.app.custom", false, AppLaunchTransitionMode.SLIDE_HORIZONTAL),
-                Triple("com.app.custom", false, AppLaunchTransitionMode.ZOOM_REVEAL),
-            ),
-            fallbackCalls,
-        )
-        assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
-        assertFalse(controller.diagnosticsSnapshot.isCircuitBreakerOpen)
 
         assertEquals(
             LaunchAppResult.Launched(usedPrivilegedBypass = true),
@@ -1870,7 +1847,7 @@ class ShizukuControllerTest {
         val defaultFlags = Integer.decode(defaultArgv[defaultArgv.indexOf("-f") + 1])
         assertEquals(0, defaultFlags and ShizukuController.NO_ANIMATION_FLAG)
 
-        // Inside post-Home window -> even custom animations prioritize 4A Shell bypass
+        // Inside post-Home window -> INSTANT_NONE also runs 4A Shell bypass with NO_ANIMATION_FLAG
         shell.commands.clear()
         fallbackCalls.clear()
         controller.notifyGlobalHomeDispatched(uptimeMs = 26_100L)
@@ -1878,7 +1855,7 @@ class ShizukuControllerTest {
         assertTrue(controller.effectivePostHomeBypassNeeded())
         assertEquals(
             LaunchAppResult.Launched(usedPrivilegedBypass = true),
-            controller.launchApp("com.app.homebypass", AppLaunchTransitionMode.FADE),
+            controller.launchApp("com.app.homebypass", AppLaunchTransitionMode.INSTANT_NONE),
         )
         assertEquals(1, shell.commands.size)
         assertTrue(fallbackCalls.isEmpty())
@@ -1938,6 +1915,7 @@ class ShizukuControllerTest {
 
         val visibleSnap = controller.queryRunningTasksSnapshot()
         assertEquals("com.android.chrome", visibleSnap.topTaskPackage)
+        assertTrue(visibleSnap.isTopTaskVisible)
         assertEquals(setOf("com.twitter.android", "com.android.chrome"), visibleSnap.runningPackages)
 
         // Counterexample: literal Android 17 dumpsys with nested ActivityRecord detail lines verifies
@@ -1964,10 +1942,12 @@ class ShizukuControllerTest {
         )
         val detailSnap = controller.queryRunningTasksSnapshot()
         assertEquals("com.twitter.android", detailSnap.topTaskPackage)
+        assertTrue(detailSnap.isTopTaskVisible)
         assertEquals(setOf("com.twitter.android", "org.telegram.messenger"), detailSnap.runningPackages)
 
         // Counterexample: when visible live tasks are only ownPackage/SystemUI and all external live tasks
-        // are invisible, buildSnapshotFromTasks skips own/systemui and falls back cleanly to first live task
+        // are invisible, buildSnapshotFromTasks skips own/systemui, falls back to first live task for metadata,
+        // and reports isTopTaskVisible = false so foreground arbitration does NOT overwrite MainActivity/Home.
         nowMs += 3_000L
         currentDump = """
             Recent tasks:
@@ -1978,8 +1958,9 @@ class ShizukuControllerTest {
         """.trimIndent()
         val fallbackLiveSnap = controller.queryRunningTasksSnapshot()
         assertEquals("com.twitter.android", fallbackLiveSnap.topTaskPackage)
+        assertFalse(fallbackLiveSnap.isTopTaskVisible)
 
-        // Counterexample: multiline mHiddenTasks + empty Recent tasks returns zero tasks & null topTaskPackage
+        // Counterexample: multiline mHiddenTasks + empty Recent tasks returns zero tasks, null topTaskPackage, isTopTaskVisible=false
         val multilineHiddenOnly = """
             ACTIVITY MANAGER RECENT TASKS (dumpsys activity recents)
             mHiddenTasks=[
@@ -1995,6 +1976,110 @@ class ShizukuControllerTest {
         currentDump = multilineHiddenOnly
         val emptySnap = controller.queryRunningTasksSnapshot()
         assertNull(emptySnap.topTaskPackage)
+        assertFalse(emptySnap.isTopTaskVisible)
         assertTrue(emptySnap.runningPackages.isEmpty())
+    }
+
+    @Test
+    fun invalidateRunningTasksCacheAndPreIpcTimestampDefeatInFlightStaleSnapshots() {
+        var nowMs = 1_995L
+        val gateway = FakeGateway()
+        var currentTasks = listOf(
+            ObservedRunningTask(10, "com.android.chrome", isVisible = true),
+            ObservedRunningTask(11, "com.twitter.android", isVisible = false),
+        )
+        val ipcStarted = CountDownLatch(1)
+        val allowIpcFinish = CountDownLatch(1)
+        var gateIpc = false
+        val binder = FakeBinderPort(
+            onGetRunningTasks = {
+                if (gateIpc) {
+                    ipcStarted.countDown()
+                    assertTrue(allowIpcFinish.await(3, TimeUnit.SECONDS))
+                }
+                currentTasks
+            },
+        )
+        val controller = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = gateway,
+            binderPort = binder,
+            shellPort = FakeShellPort(),
+            clock = PrivilegedClock { nowMs },
+        )
+        controller.setOptInEnabled(true)
+
+        // 1. Warm query populates cache; invalidateRunningTasksCache() forces re-query inside 2s TTL
+        //    while preserving runningPackages / taskIdsByPackage and clearing topTaskPackage / isTopTaskVisible.
+        val snap1 = controller.queryRunningTasksSnapshot()
+        assertEquals("com.android.chrome", snap1.topTaskPackage)
+        assertTrue(snap1.isTopTaskVisible)
+        assertEquals(1_995L, snap1.capturedAtUptimeMs)
+        assertFalse(controller.isRunningTasksCacheExpired())
+
+        nowMs = 2_050L
+        controller.invalidateRunningTasksCache()
+        assertTrue(controller.isRunningTasksCacheExpired())
+        val peekInvalidated = controller.peekCachedRunningTasksSnapshot()
+        assertEquals(setOf("com.android.chrome", "com.twitter.android"), peekInvalidated.runningPackages)
+        assertEquals(mapOf("com.android.chrome" to 10, "com.twitter.android" to 11), peekInvalidated.taskIdsByPackage)
+        assertNull(peekInvalidated.topTaskPackage)
+        assertFalse(peekInvalidated.isTopTaskVisible)
+
+        // 2. Concurrent in-flight IPC started at t=2_100 ms, clock advances during IPC to 2_150 ms,
+        //    and invalidateRunningTasksCache() fires mid-IPC -> commit MUST be discarded cleanly!
+        nowMs = 2_100L
+        gateIpc = true
+        val inFlightResult = AtomicReference<RunningTasksSnapshot?>()
+        val queryThread = Thread {
+            inFlightResult.set(controller.queryRunningTasksSnapshot())
+        }.apply {
+            isDaemon = true
+            start()
+        }
+        assertTrue(ipcStarted.await(3, TimeUnit.SECONDS))
+
+        nowMs = 2_150L
+        controller.invalidateRunningTasksCache()
+        currentTasks = listOf(ObservedRunningTask(12, "com.whatsapp", isVisible = true))
+        allowIpcFinish.countDown()
+        queryThread.join(3_000L)
+        assertFalse(queryThread.isAlive)
+
+        // Cache stayed invalidated (not overwritten by stale Chrome IPC)
+        assertTrue(controller.isRunningTasksCacheExpired())
+        assertNull(controller.peekCachedRunningTasksSnapshot().topTaskPackage)
+        assertNull(inFlightResult.get()?.topTaskPackage)
+
+        // Next query stamps pre-IPC uptime (2_150 ms) even if clock advances to 2_200 ms during IPC
+        gateIpc = false
+        val slowBinder = object : ShizukuBinderPort by binder {
+            override fun getRunningTasks(maxTasks: Int): List<ObservedRunningTask> {
+                nowMs = 2_200L
+                return currentTasks
+            }
+        }
+        val preIpcController = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = gateway,
+            binderPort = slowBinder,
+            shellPort = FakeShellPort(),
+            clock = PrivilegedClock { nowMs },
+        )
+        preIpcController.setOptInEnabled(true)
+        nowMs = 1_995L
+        val preStampedSnap = preIpcController.queryRunningTasksSnapshot()
+        assertEquals(1_995L, preStampedSnap.capturedAtUptimeMs)
+        assertTrue(preStampedSnap.isTopTaskVisible)
+        assertEquals("com.whatsapp", preStampedSnap.topTaskPackage)
+
+        // RunningTasksSnapshot copy/invoke defaults and invariants
+        val rawNoTop = RunningTasksSnapshot(runningPackages = setOf("com.a"), topTaskPackage = null)
+        assertFalse(rawNoTop.isTopTaskVisible)
+        assertTrue(rawNoTop.copy(topTaskPackage = "com.a").isTopTaskVisible)
+        val explicitInvisible = RunningTasksSnapshot(topTaskPackage = "com.a", isTopTaskVisible = false)
+        assertFalse(explicitInvisible.isTopTaskVisible)
+        assertFalse(explicitInvisible.copy(capturedAtUptimeMs = 50L).isTopTaskVisible)
+        assertFalse(explicitInvisible.copy(topTaskPackage = null, isTopTaskVisible = true).isTopTaskVisible)
     }
 }

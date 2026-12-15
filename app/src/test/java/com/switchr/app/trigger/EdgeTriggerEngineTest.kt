@@ -1871,4 +1871,205 @@ class EdgeTriggerEngineTest {
             assertEquals("legacy parity mismatch on ${c.name}", legacy, detailed.packageName)
         }
     }
+
+    @Test
+    fun windowPackageTrackerEnforcesBoundedLruAndPurgesNonAppIdCollisions() {
+        val tracker = WindowPackageTracker(maxTrackedPackages = 3, maxSeenAppWindowIds = 4)
+
+        // 1. LRU eviction on package mappings (capacity = 3)
+        tracker.recordApplicationWindow(101, "com.app.a")
+        tracker.recordApplicationWindow(102, "com.app.b")
+        tracker.recordApplicationWindow(103, "com.app.c")
+        // Refresh 101 so 102 becomes least-recently-used
+        assertEquals("com.app.a", tracker.packageForApplicationWindow(101))
+        tracker.recordApplicationWindow(101, "com.app.a")
+        tracker.recordApplicationWindow(104, "com.app.d")
+        assertNull(tracker.packageForApplicationWindow(102))
+        assertEquals("com.app.a", tracker.packageForApplicationWindow(101))
+        assertEquals("com.app.c", tracker.packageForApplicationWindow(103))
+        assertEquals("com.app.d", tracker.packageForApplicationWindow(104))
+
+        // 2. LRU eviction on seenAppWindowIds (capacity = 4) + ID collision purge on non-APPLICATION kind
+        assertTrue(tracker.wasPreviouslySeenAsApplicationWindow(101))
+        assertTrue(tracker.wasPreviouslySeenAsApplicationWindow(102))
+        tracker.observeWindowsSnapshot(
+            listOf(
+                ObservedWindow(105, WindowKind.APPLICATION, pixel9Portrait),
+                // Reused windowId 101 now hosts INPUT_METHOD -> purged from both package and seen tables!
+                ObservedWindow(101, WindowKind.INPUT_METHOD, ScreenRect(0, 1500, 1080, 2424)),
+                // Reused windowId 103 now hosts ACCESSIBILITY_OVERLAY -> purged from both tables!
+                ObservedWindow(103, WindowKind.ACCESSIBILITY_OVERLAY, pixel9Portrait),
+            ),
+        )
+        assertNull(tracker.packageForApplicationWindow(101))
+        assertFalse(tracker.wasPreviouslySeenAsApplicationWindow(101))
+        assertNull(tracker.packageForApplicationWindow(103))
+        assertFalse(tracker.wasPreviouslySeenAsApplicationWindow(103))
+        assertTrue(tracker.wasPreviouslySeenAsApplicationWindow(105))
+
+        // 3. recordPackageIfUnmapped does NOT overwrite existing mapping and ignores negative IDs
+        tracker.recordPackageIfUnmapped(104, "com.app.other")
+        assertEquals("com.app.d", tracker.packageForApplicationWindow(104))
+        tracker.recordPackageIfUnmapped(-1, "com.app.neg")
+        tracker.recordPackageIfUnmapped(106, "com.app.e")
+        assertEquals("com.app.e", tracker.packageForApplicationWindow(106))
+
+        // 4. removePackage removes package mapping while clear() resets everything
+        tracker.removePackage("com.app.d")
+        assertNull(tracker.packageForApplicationWindow(104))
+        tracker.clear()
+        assertNull(tracker.packageForApplicationWindow(106))
+        assertFalse(tracker.wasPreviouslySeenAsApplicationWindow(105))
+    }
+
+    @Test
+    fun resolveActiveApplicationWindowAndStaleMissingWindowFilterHandleEmpiricalCasesAndSplitScreen() {
+        val ownPkg = "com.switchr.app"
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val whatsappPkg = "com.whatsapp"
+        val twitterPkg = "com.twitter.android"
+        val chromePkg = "com.android.chrome"
+        val youtubePkg = "com.google.android.youtube"
+        val homePackages = setOf(homePkg)
+        val knownValid = setOf(homePkg, whatsappPkg, twitterPkg, chromePkg, youtubePkg)
+
+        // 1. resolveActiveApplicationWindow: prefers highest-layer active APPLICATION window;
+        //    falls back to inactive sole APPLICATION window only when count == 1; returns null when >= 2 inactive (split-screen)
+        val splitTop = ObservedWindow(201, WindowKind.APPLICATION, ScreenRect(0, 0, 1080, 1200), layer = 10, isActive = false)
+        val splitBottom = ObservedWindow(202, WindowKind.APPLICATION, ScreenRect(0, 1200, 1080, 2424), layer = 20, isActive = false)
+        assertNull(WindowSnapshotAnalyzer.resolveActiveApplicationWindow(listOf(splitTop, splitBottom)))
+
+        val splitBottomActive = splitBottom.copy(isActive = true)
+        assertEquals(splitBottomActive, WindowSnapshotAnalyzer.resolveActiveApplicationWindow(listOf(splitTop, splitBottomActive)))
+
+        val soleInactive = ObservedWindow(203, WindowKind.APPLICATION, pixel9Portrait, isActive = false)
+        val overlay = ObservedWindow(204, WindowKind.ACCESSIBILITY_OVERLAY, pixel9Portrait, isActive = true)
+        assertEquals(soleInactive, WindowSnapshotAnalyzer.resolveActiveApplicationWindow(listOf(soleInactive, overlay)))
+
+        // 2. Starting windows #37 (WhatsApp) and #43 (Twitter) from Launcher (winId=47500) -> ACCEPTED
+        val tracker = WindowPackageTracker()
+        val launcherWin = ObservedWindow(47500, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+        tracker.observeWindowsSnapshot(listOf(launcherWin))
+        tracker.recordApplicationWindow(47500, homePkg)
+
+        val res37 = WindowSnapshotAnalyzer.resolveForegroundAppPackageDetailed(
+            currentForegroundPackage = homePkg,
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 47516,
+            eventPackageName = whatsappPkg,
+            windows = listOf(launcherWin),
+            ownPackageName = ownPkg,
+            knownValidForegroundPackages = knownValid,
+            homePackages = homePackages,
+            windowHistory = tracker,
+        )
+        assertEquals(whatsappPkg, res37.packageName)
+        assertEquals(WindowSnapshotAnalyzer.REASON_ACCEPTED_APP, res37.reason)
+
+        val res43 = WindowSnapshotAnalyzer.resolveForegroundAppPackageDetailed(
+            currentForegroundPackage = homePkg,
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 47518,
+            eventPackageName = twitterPkg,
+            windows = listOf(launcherWin),
+            ownPackageName = ownPkg,
+            knownValidForegroundPackages = knownValid,
+            homePackages = homePackages,
+            windowHistory = tracker,
+        )
+        assertEquals(twitterPkg, res43.packageName)
+        assertEquals(WindowSnapshotAnalyzer.REASON_ACCEPTED_APP, res43.reason)
+
+        // 3. App-to-app deep-link starting window (Chrome 47501 -> YouTube 47599) -> ACCEPTED
+        val chromeWin = ObservedWindow(47501, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+        tracker.observeWindowsSnapshot(listOf(chromeWin))
+        tracker.recordApplicationWindow(47501, chromePkg)
+        val resDeepLink = WindowSnapshotAnalyzer.resolveForegroundAppPackageDetailed(
+            currentForegroundPackage = chromePkg,
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 47599,
+            eventPackageName = youtubePkg,
+            windows = listOf(chromeWin),
+            ownPackageName = ownPkg,
+            knownValidForegroundPackages = knownValid,
+            homePackages = homePackages,
+            windowHistory = tracker,
+        )
+        assertEquals(youtubePkg, resDeepLink.packageName)
+        assertEquals(WindowSnapshotAnalyzer.REASON_ACCEPTED_APP, resDeepLink.reason)
+
+        // 4. Phantom closes #45 (WhatsApp winId=47517 while Twitter winId=47520 active)
+        //    and #87 (WhatsApp winId=47517 while MainActivity winId=47509 active) -> REJECTED_STALE_MISSING_WINDOW
+        val whatsappWin = ObservedWindow(47517, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+        tracker.observeWindowsSnapshot(listOf(whatsappWin))
+        tracker.recordApplicationWindow(47517, whatsappPkg)
+
+        val twitterWin = ObservedWindow(47520, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+        tracker.observeWindowsSnapshot(listOf(twitterWin))
+        tracker.recordApplicationWindow(47520, twitterPkg)
+
+        val res45 = WindowSnapshotAnalyzer.resolveForegroundAppPackageDetailed(
+            currentForegroundPackage = twitterPkg,
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 47517,
+            eventPackageName = whatsappPkg,
+            windows = listOf(twitterWin),
+            ownPackageName = ownPkg,
+            knownValidForegroundPackages = knownValid,
+            homePackages = homePackages,
+            windowHistory = tracker,
+        )
+        assertEquals(twitterPkg, res45.packageName)
+        assertEquals(WindowSnapshotAnalyzer.REASON_REJECTED_STALE_MISSING_WINDOW, res45.reason)
+
+        val mainWin = ObservedWindow(47509, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+        tracker.observeWindowsSnapshot(listOf(mainWin))
+        tracker.recordApplicationWindow(47509, ownPkg)
+
+        val res87 = WindowSnapshotAnalyzer.resolveForegroundAppPackageDetailed(
+            currentForegroundPackage = ownPkg,
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 47517,
+            eventPackageName = whatsappPkg,
+            windows = listOf(mainWin),
+            ownPackageName = ownPkg,
+            knownValidForegroundPackages = knownValid,
+            homePackages = homePackages,
+            windowHistory = tracker,
+        )
+        assertEquals(ownPkg, res87.packageName)
+        assertEquals(WindowSnapshotAnalyzer.REASON_REJECTED_STALE_MISSING_WINDOW, res87.reason)
+
+        // 5. Counterexample: sole inactive APPLICATION window (isActive == false) MUST NOT auto-bind unmapped windowId
+        val coord = ForegroundResolutionCoordinator()
+        coord.onLaunchConfirmed(
+            primaryPackage = whatsappPkg,
+            secondaryPackage = null,
+            launchStartedAtUptimeMs = 1_000L,
+            confirmedAtUptimeMs = 1_000L,
+            currentWindows = emptyList(),
+            ownPackageName = ownPkg,
+        )
+        val unmappedInactive = ObservedWindow(48000, WindowKind.APPLICATION, pixel9Portrait, isActive = false)
+        assertNull(
+            coord.reconcileFromObservedWindows(
+                windows = listOf(unmappedInactive),
+                nowUptimeMs = 1_100L,
+                ownPackageName = ownPkg,
+                homePackages = homePackages,
+                knownNonAppPackages = WindowSnapshotAnalyzer.DEFAULT_NON_APP_PACKAGES,
+                knownValidForegroundPackages = knownValid,
+            ),
+        )
+        // Only when isActive == true does it auto-bind 48000 -> whatsappPkg
+        coord.reconcileFromObservedWindows(
+            windows = listOf(unmappedInactive.copy(isActive = true)),
+            nowUptimeMs = 1_150L,
+            ownPackageName = ownPkg,
+            homePackages = homePackages,
+            knownNonAppPackages = WindowSnapshotAnalyzer.DEFAULT_NON_APP_PACKAGES,
+            knownValidForegroundPackages = knownValid,
+        )
+        assertNull(coord.state.pendingLaunch)
+    }
 }

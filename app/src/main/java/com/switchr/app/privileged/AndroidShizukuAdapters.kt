@@ -5,7 +5,6 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.os.BadParcelableException
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
@@ -168,9 +167,7 @@ class AndroidShizukuRuntimeGateway(
  * across all four operations so hidden-API restrictions trigger clean Level-2 shell fallback,
  * while genuine DeadObjectException / SecurityException / LinkageError reach the Circuit Breaker.
  */
-class AndroidShizukuBinderAdapter(
-    private val appContext: Context? = null,
-) : ShizukuBinderPort {
+class AndroidShizukuBinderAdapter : ShizukuBinderPort {
 
     override fun startActivityPrivileged(
         target: ResolvedComponentTarget,
@@ -212,13 +209,6 @@ class AndroidShizukuBinderAdapter(
             component = ComponentName(target.packageName, target.activityClassName)
             setFlags(flags)
         }
-        val optionsBundle: Bundle? = if (transitionMode == AppLaunchTransitionMode.SYSTEM_DEFAULT ||
-            transitionMode == AppLaunchTransitionMode.INSTANT_NONE
-        ) {
-            null
-        } else {
-            StandardController.buildActivityOptionsBundle(appContext, transitionMode)
-        }
 
         val appThreadClass = Class.forName("android.app.IApplicationThread")
         val profilerInfoClass = Class.forName("android.app.ProfilerInfo")
@@ -237,49 +227,21 @@ class AndroidShizukuBinderAdapter(
             Bundle::class.java,
         )
 
-        fun invokeAtmStart(bOptions: Bundle?): Int {
-            val res = startActivityMethod.invoke(
-                atm,
-                null,
-                callingPkg,
-                null,
-                intent,
-                null,
-                null,
-                null,
-                0,
-                0,
-                null,
-                bOptions,
-            )
-            return (res as? Int) ?: 0
-        }
-
-        if (optionsBundle == null) {
-            return@runBinderReflective invokeAtmStart(null)
-        }
-        val statusWithOptions = try {
-            invokeAtmStart(optionsBundle)
-        } catch (e: InvocationTargetException) {
-            val unwrapped = e.targetException ?: e.cause ?: e
-            if (unwrapped is SecurityException ||
-                unwrapped is IllegalArgumentException ||
-                unwrapped is BadParcelableException
-            ) {
-                return@runBinderReflective invokeAtmStart(null)
-            }
-            throw e
-        } catch (_: SecurityException) {
-            return@runBinderReflective invokeAtmStart(null)
-        } catch (_: IllegalArgumentException) {
-            return@runBinderReflective invokeAtmStart(null)
-        } catch (_: BadParcelableException) {
-            return@runBinderReflective invokeAtmStart(null)
-        }
-        if (statusWithOptions < 0) {
-            return@runBinderReflective invokeAtmStart(null)
-        }
-        statusWithOptions
+        val res = startActivityMethod.invoke(
+            atm,
+            null,
+            callingPkg,
+            null,
+            intent,
+            null,
+            null,
+            null,
+            0,
+            0,
+            null,
+            null,
+        )
+        (res as? Int) ?: 0
     }
 
     override fun getRunningTasks(maxTasks: Int): List<ObservedRunningTask> =
@@ -412,7 +374,9 @@ class AndroidShizukuBinderAdapter(
             val field = info.javaClass.getField("isVisible")
             field.getBoolean(info)
         } catch (_: Throwable) {
-            true
+            runCatching {
+                info.javaClass.getMethod("isVisible").invoke(info) as? Boolean
+            }.getOrNull() ?: true
         }
     }
 
@@ -782,7 +746,7 @@ object SwitchrPrivilegedStoreProvider {
         val controller = ShizukuController(
             standardFallback = StandardController(appContext),
             gateway = AndroidShizukuRuntimeGateway(appContext),
-            binderPort = AndroidShizukuBinderAdapter(appContext),
+            binderPort = AndroidShizukuBinderAdapter(),
             shellPort = AndroidShizukuShellAdapter(),
             clock = PrivilegedClock { SystemClock.uptimeMillis() },
             ownPackageName = ownPackage,

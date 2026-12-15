@@ -1,12 +1,8 @@
 package com.switchr.app.privileged
 
 import android.app.Activity
-import android.app.ActivityOptions
 import android.content.Context
 import android.content.Intent
-import android.os.Bundle
-import android.view.View
-import com.switchr.app.R
 
 /**
  * Pure JVM seam for resolving and starting application launch targets without coupling tests to Android framework stubs.
@@ -170,50 +166,6 @@ class StandardController(
             baseFlags
         }
 
-        fun resolveCustomAnimResPair(transitionMode: AppLaunchTransitionMode): Pair<Int, Int>? =
-            when (transitionMode) {
-                AppLaunchTransitionMode.SYSTEM_DEFAULT,
-                AppLaunchTransitionMode.INSTANT_NONE,
-                -> null
-                AppLaunchTransitionMode.FADE ->
-                    R.anim.switchr_fade_enter to R.anim.switchr_fade_exit
-                AppLaunchTransitionMode.SLIDE_HORIZONTAL ->
-                    R.anim.switchr_slide_horizontal_enter to R.anim.switchr_slide_horizontal_exit
-                AppLaunchTransitionMode.ZOOM_REVEAL ->
-                    R.anim.switchr_zoom_reveal_enter to R.anim.switchr_zoom_reveal_exit
-            }
-
-        internal fun buildActivityOptionsBundle(
-            context: Context?,
-            transitionMode: AppLaunchTransitionMode,
-            hostDecorView: View? = null,
-        ): Bundle? {
-            if (context == null) return null
-            if (transitionMode == AppLaunchTransitionMode.ZOOM_REVEAL &&
-                hostDecorView != null &&
-                hostDecorView.isAttachedToWindow &&
-                hostDecorView.width > 0 &&
-                hostDecorView.height > 0
-            ) {
-                val clipReveal = runCatching {
-                    ActivityOptions.makeClipRevealAnimation(
-                        hostDecorView,
-                        hostDecorView.width / 2,
-                        hostDecorView.height / 2,
-                        hostDecorView.width,
-                        hostDecorView.height,
-                    )?.toBundle()
-                }.getOrNull()
-                if (clipReveal != null) {
-                    return clipReveal
-                }
-            }
-            val (enterRes, exitRes) = resolveCustomAnimResPair(transitionMode) ?: return null
-            return runCatching {
-                ActivityOptions.makeCustomAnimation(context, enterRes, exitRes)?.toBundle()
-            }.getOrNull()
-        }
-
         fun forActivity(activity: Activity): StandardController =
             StandardController(createActivityBoundAndroidStrategy(activity))
 
@@ -228,18 +180,9 @@ class StandardController(
                     val intent = (target as Intent).apply { addFlags(flags) }
                     appCtx.startActivity(intent)
                 },
-                startIntentWithTransition = { appCtx, target, flags, transitionMode ->
+                startIntentWithTransition = { appCtx, target, flags, _ ->
                     val intent = (target as Intent).apply { addFlags(flags) }
-                    val bundle = buildActivityOptionsBundle(appCtx, transitionMode)
-                    if (bundle != null) {
-                        try {
-                            appCtx.startActivity(intent, bundle)
-                        } catch (_: Exception) {
-                            appCtx.startActivity(intent)
-                        }
-                    } else {
-                        appCtx.startActivity(intent)
-                    }
+                    appCtx.startActivity(intent)
                 },
             )
 
@@ -253,22 +196,9 @@ class StandardController(
                     val intent = (target as Intent).apply { addFlags(flags) }
                     host.startActivity(intent)
                 },
-                startIntentWithTransition = { host, target, flags, transitionMode ->
+                startIntentWithTransition = { host, target, flags, _ ->
                     val intent = (target as Intent).apply { addFlags(flags) }
-                    val bundle = buildActivityOptionsBundle(
-                        context = host,
-                        transitionMode = transitionMode,
-                        hostDecorView = runCatching { host.window?.decorView }.getOrNull(),
-                    )
-                    if (bundle != null) {
-                        try {
-                            host.startActivity(intent, bundle)
-                        } catch (_: Exception) {
-                            host.startActivity(intent)
-                        }
-                    } else {
-                        host.startActivity(intent)
-                    }
+                    host.startActivity(intent)
                 },
             )
     }

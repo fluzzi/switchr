@@ -63,12 +63,45 @@ object WindowSnapshotAnalyzer {
     const val REASON_REJECTED_OWN_MISSING_WINDOW: String = "rejected_own_missing_window"
     const val REASON_REJECTED_UNLAUNCHABLE: String = "rejected_unlaunchable"
     const val REASON_REJECTED_NON_APP: String = "rejected_non_app"
+    const val REASON_REJECTED_STALE_MISSING_WINDOW: String = "rejected_stale_missing_window"
+    const val REASON_SUPPRESSED_PENDING_LAUNCH_ORIGIN: String = "suppressed_pending_launch_origin"
+    const val REASON_RECONCILED_ACTIVE_WINDOW: String = "reconciled_active_window"
+    const val REASON_OPTIMISTIC_LAUNCH_COMMIT: String = "optimistic_launch_commit"
+    const val REASON_OPTIMISTIC_HOME_COMMIT: String = "optimistic_home_commit"
     const val REASON_IGNORED_SYSTEM_UI: String = "ignored_system_ui"
     const val REASON_IGNORED_NON_APP_WINDOW: String = "ignored_non_app_window"
     const val REASON_IGNORED_EMPTY: String = "ignored_empty"
     const val REASON_IGNORED_EVENT_TYPE: String = "ignored_event_type"
 
     val DEFAULT_NON_APP_PACKAGES: Set<String> = setOf(SYSTEM_UI_PACKAGE)
+
+    /**
+     * Selects the active [WindowKind.APPLICATION] window from [windows] without allocating.
+     * Priority 1: active (`isActive == true`) APPLICATION window with highest [ObservedWindow.layer].
+     * Priority 2: single inactive APPLICATION window (`count == 1`) during 1-frame overlay close transitions;
+     * returns `null` when `>= 2` inactive APPLICATION windows exist (e.g. split-screen) to avoid guessing.
+     */
+    fun resolveActiveApplicationWindow(windows: List<ObservedWindow>): ObservedWindow? {
+        var bestActive: ObservedWindow? = null
+        var soleInactive: ObservedWindow? = null
+        var appCount = 0
+        for (i in 0 until windows.size) {
+            val w = windows[i]
+            if (w.kind != WindowKind.APPLICATION || w.id < 0 || w.bounds.width <= 0 || w.bounds.height <= 0) {
+                continue
+            }
+            appCount++
+            if (w.isActive) {
+                if (bestActive == null || w.layer > bestActive.layer) {
+                    bestActive = w
+                }
+            } else if (soleInactive == null) {
+                soleInactive = w
+            }
+        }
+        if (bestActive != null) return bestActive
+        return if (appCount == 1) soleInactive else null
+    }
 
     fun analyze(
         screenBounds: ScreenRect,
@@ -161,6 +194,9 @@ object WindowSnapshotAnalyzer {
         knownNonAppPackages: Set<String> = DEFAULT_NON_APP_PACKAGES,
         ownPackageName: String = DEFAULT_OWN_PACKAGE_NAME,
         knownValidForegroundPackages: Set<String>? = null,
+        homePackages: Set<String> = emptySet(),
+        windowHistory: WindowHistoryLookup? = null,
+        pendingLaunchTargetPackage: String? = null,
     ): String? = resolveForegroundAppPackageDetailed(
         currentForegroundPackage = currentForegroundPackage,
         eventType = eventType,
@@ -170,6 +206,9 @@ object WindowSnapshotAnalyzer {
         knownNonAppPackages = knownNonAppPackages,
         ownPackageName = ownPackageName,
         knownValidForegroundPackages = knownValidForegroundPackages,
+        homePackages = homePackages,
+        windowHistory = windowHistory,
+        pendingLaunchTargetPackage = pendingLaunchTargetPackage,
     ).packageName
 
     fun resolveForegroundAppPackageDetailed(
@@ -182,6 +221,8 @@ object WindowSnapshotAnalyzer {
         ownPackageName: String = DEFAULT_OWN_PACKAGE_NAME,
         knownValidForegroundPackages: Set<String>? = null,
         homePackages: Set<String> = emptySet(),
+        windowHistory: WindowHistoryLookup? = null,
+        pendingLaunchTargetPackage: String? = null,
     ): ForegroundResolutionResult {
         if (eventType != TYPE_WINDOW_STATE_CHANGED_EVENT) {
             return ForegroundResolutionResult(
@@ -207,10 +248,15 @@ object WindowSnapshotAnalyzer {
             )
         }
 
-        val matchingWindow = if (eventWindowId >= 0) {
-            windows.firstOrNull { it.id == eventWindowId }
-        } else {
-            null
+        var matchingWindow: ObservedWindow? = null
+        if (eventWindowId >= 0) {
+            for (i in 0 until windows.size) {
+                val candidate = windows[i]
+                if (candidate.id == eventWindowId) {
+                    matchingWindow = candidate
+                    break
+                }
+            }
         }
 
         if (matchingWindow != null) {
@@ -252,12 +298,880 @@ object WindowSnapshotAnalyzer {
                 matchedWindowKind = null,
             )
         }
+
+        val pendingTarget = pendingLaunchTargetPackage?.trim()?.takeIf { it.isNotEmpty() }
+        if (pkg != pendingTarget) {
+            val seenBeforeAsApp = eventWindowId >= 0 &&
+                windows.isNotEmpty() &&
+                windowHistory?.wasPreviouslySeenAsApplicationWindow(eventWindowId) == true
+
+            val staleByActiveOtherWindow = if (!seenBeforeAsApp) {
+                val currentFgNorm = currentForegroundPackage?.trim().orEmpty()
+                val activeAppWin = resolveActiveApplicationWindow(windows)
+                val activeMappedPkg = activeAppWin?.let { windowHistory?.packageForApplicationWindow(it.id) }
+                activeAppWin != null &&
+                    activeMappedPkg != null &&
+                    activeMappedPkg != pkg &&
+                    currentFgNorm.isNotEmpty() &&
+                    currentFgNorm != normalizedOwn &&
+                    currentFgNorm !in homePackages &&
+                    (eventWindowId < 0 || eventWindowId < activeAppWin.id)
+            } else {
+                false
+            }
+
+            if (seenBeforeAsApp || staleByActiveOtherWindow) {
+                return ForegroundResolutionResult(
+                    packageName = currentForegroundPackage,
+                    reason = REASON_REJECTED_STALE_MISSING_WINDOW,
+                    matchedWindowKind = null,
+                )
+            }
+        }
+
         val reason = if (pkg in homePackages) REASON_ACCEPTED_HOME else REASON_ACCEPTED_APP
         return ForegroundResolutionResult(
             packageName = pkg,
             reason = reason,
             matchedWindowKind = null,
         )
+    }
+}
+
+interface WindowHistoryLookup {
+    fun wasPreviouslySeenAsApplicationWindow(windowId: Int): Boolean
+
+    fun packageForApplicationWindow(windowId: Int): String?
+}
+
+/**
+ * Bounded in-RAM LRU tracker mapping Accessibility window IDs to packages using primitive arrays
+ * (zero Integer boxing, zero disk writes, zero allocations on lookups).
+ */
+class WindowPackageTracker(
+    private val maxTrackedPackages: Int = DEFAULT_MAX_TRACKED_PACKAGES,
+    private val maxSeenAppWindowIds: Int = DEFAULT_MAX_SEEN_APP_WINDOW_IDS,
+) : WindowHistoryLookup {
+    init {
+        require(maxTrackedPackages in 1..MAX_ALLOWED_TRACKED_PACKAGES) {
+            "maxTrackedPackages ($maxTrackedPackages) must be in 1..$MAX_ALLOWED_TRACKED_PACKAGES"
+        }
+        require(maxSeenAppWindowIds in 1..MAX_ALLOWED_SEEN_APP_WINDOW_IDS) {
+            "maxSeenAppWindowIds ($maxSeenAppWindowIds) must be in 1..$MAX_ALLOWED_SEEN_APP_WINDOW_IDS"
+        }
+    }
+
+    private val lock = Any()
+    private val pkgIds = IntArray(maxTrackedPackages)
+    private val pkgNames = arrayOfNulls<String>(maxTrackedPackages)
+    private val pkgTicks = LongArray(maxTrackedPackages)
+    private var pkgCount: Int = 0
+
+    private val seenIds = IntArray(maxSeenAppWindowIds)
+    private val seenTicks = LongArray(maxSeenAppWindowIds)
+    private var seenCount: Int = 0
+    private var tickCounter: Long = 0L
+
+    fun observeWindowsSnapshot(windows: List<ObservedWindow>) {
+        synchronized(lock) {
+            for (i in 0 until windows.size) {
+                val w = windows[i]
+                if (w.id < 0) continue
+                if (w.kind == WindowKind.APPLICATION) {
+                    touchSeenLocked(w.id)
+                } else {
+                    removeWindowIdLocked(w.id)
+                }
+            }
+        }
+    }
+
+    fun recordApplicationWindow(windowId: Int, packageName: String) {
+        if (windowId < 0) return
+        val pkg = packageName.trim()
+        if (pkg.isEmpty() || pkg == WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE) return
+        synchronized(lock) {
+            putPackageLocked(windowId, pkg)
+        }
+    }
+
+    fun recordPackageIfUnmapped(windowId: Int, packageName: String) {
+        if (windowId < 0) return
+        val pkg = packageName.trim()
+        if (pkg.isEmpty() || pkg == WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE) return
+        synchronized(lock) {
+            for (i in 0 until pkgCount) {
+                if (pkgIds[i] == windowId) return
+            }
+            putPackageLocked(windowId, pkg)
+        }
+    }
+
+    fun removePackage(packageName: String) {
+        val pkg = packageName.trim()
+        if (pkg.isEmpty()) return
+        synchronized(lock) {
+            var i = 0
+            while (i < pkgCount) {
+                if (pkgNames[i] == pkg) {
+                    val last = pkgCount - 1
+                    pkgIds[i] = pkgIds[last]
+                    pkgNames[i] = pkgNames[last]
+                    pkgTicks[i] = pkgTicks[last]
+                    pkgNames[last] = null
+                    pkgCount = last
+                } else {
+                    i++
+                }
+            }
+        }
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            pkgIds.fill(0)
+            pkgNames.fill(null)
+            pkgTicks.fill(0L)
+            pkgCount = 0
+            seenIds.fill(0)
+            seenTicks.fill(0L)
+            seenCount = 0
+            tickCounter = 0L
+        }
+    }
+
+    override fun wasPreviouslySeenAsApplicationWindow(windowId: Int): Boolean {
+        if (windowId < 0) return false
+        synchronized(lock) {
+            for (i in 0 until seenCount) {
+                if (seenIds[i] == windowId) return true
+            }
+            return false
+        }
+    }
+
+    override fun packageForApplicationWindow(windowId: Int): String? {
+        if (windowId < 0) return null
+        synchronized(lock) {
+            for (i in 0 until pkgCount) {
+                if (pkgIds[i] == windowId) return pkgNames[i]
+            }
+            return null
+        }
+    }
+
+    private fun touchSeenLocked(windowId: Int) {
+        val tick = ++tickCounter
+        for (i in 0 until seenCount) {
+            if (seenIds[i] == windowId) {
+                seenTicks[i] = tick
+                return
+            }
+        }
+        if (seenCount < maxSeenAppWindowIds) {
+            seenIds[seenCount] = windowId
+            seenTicks[seenCount] = tick
+            seenCount++
+            return
+        }
+        var minIdx = 0
+        var minTick = seenTicks[0]
+        for (i in 1 until seenCount) {
+            if (seenTicks[i] < minTick) {
+                minTick = seenTicks[i]
+                minIdx = i
+            }
+        }
+        seenIds[minIdx] = windowId
+        seenTicks[minIdx] = tick
+    }
+
+    private fun putPackageLocked(windowId: Int, pkg: String) {
+        touchSeenLocked(windowId)
+        val tick = ++tickCounter
+        for (i in 0 until pkgCount) {
+            if (pkgIds[i] == windowId) {
+                pkgNames[i] = pkg
+                pkgTicks[i] = tick
+                return
+            }
+        }
+        if (pkgCount < maxTrackedPackages) {
+            pkgIds[pkgCount] = windowId
+            pkgNames[pkgCount] = pkg
+            pkgTicks[pkgCount] = tick
+            pkgCount++
+            return
+        }
+        var minIdx = 0
+        var minTick = pkgTicks[0]
+        for (i in 1 until pkgCount) {
+            if (pkgTicks[i] < minTick) {
+                minTick = pkgTicks[i]
+                minIdx = i
+            }
+        }
+        pkgIds[minIdx] = windowId
+        pkgNames[minIdx] = pkg
+        pkgTicks[minIdx] = tick
+    }
+
+    private fun removeWindowIdLocked(windowId: Int) {
+        for (i in 0 until pkgCount) {
+            if (pkgIds[i] == windowId) {
+                val last = pkgCount - 1
+                pkgIds[i] = pkgIds[last]
+                pkgNames[i] = pkgNames[last]
+                pkgTicks[i] = pkgTicks[last]
+                pkgNames[last] = null
+                pkgCount = last
+                break
+            }
+        }
+        for (i in 0 until seenCount) {
+            if (seenIds[i] == windowId) {
+                val last = seenCount - 1
+                seenIds[i] = seenIds[last]
+                seenTicks[i] = seenTicks[last]
+                seenCount = last
+                break
+            }
+        }
+    }
+
+    companion object {
+        const val DEFAULT_MAX_TRACKED_PACKAGES: Int = 32
+        const val DEFAULT_MAX_SEEN_APP_WINDOW_IDS: Int = 64
+        private const val MAX_ALLOWED_TRACKED_PACKAGES: Int = 128
+        private const val MAX_ALLOWED_SEEN_APP_WINDOW_IDS: Int = 256
+    }
+}
+
+class PendingLaunchState(
+    val targetPackage: String,
+    val originPackage: String?,
+    private val preLaunchAppWindowIds: IntArray = EMPTY_INT_ARRAY,
+    val launchedAtUptimeMs: Long,
+    val allowUnmappedWindowAutoBind: Boolean = true,
+) {
+    fun isActiveAt(
+        nowUptimeMs: Long,
+        ttlMs: Long = ForegroundResolutionCoordinator.DEFAULT_PENDING_LAUNCH_TTL_MS,
+    ): Boolean = ttlMs > 0L &&
+        nowUptimeMs >= launchedAtUptimeMs &&
+        (nowUptimeMs - launchedAtUptimeMs) < ttlMs
+
+    fun wasPreLaunchWindow(windowId: Int): Boolean {
+        if (windowId < 0) return false
+        for (i in preLaunchAppWindowIds.indices) {
+            if (preLaunchAppWindowIds[i] == windowId) return true
+        }
+        return false
+    }
+
+    companion object {
+        private val EMPTY_INT_ARRAY = IntArray(0)
+    }
+}
+
+private class PendingStartingWindowBind(
+    val packageName: String,
+    private val preExistingAppWindowIds: IntArray,
+    private val recordedAtUptimeMs: Long,
+    private val ttlMs: Long,
+) {
+    fun isActiveAt(nowUptimeMs: Long): Boolean =
+        ttlMs > 0L && nowUptimeMs >= recordedAtUptimeMs && (nowUptimeMs - recordedAtUptimeMs) < ttlMs
+
+    fun wasPreExistingWindow(windowId: Int): Boolean {
+        if (windowId < 0) return false
+        for (i in preExistingAppWindowIds.indices) {
+            if (preExistingAppWindowIds[i] == windowId) return true
+        }
+        return false
+    }
+}
+
+private class PendingHomeTransition(
+    val originPackage: String?,
+    private val preHomeAppWindowIds: IntArray,
+    private val confirmedAtUptimeMs: Long,
+) {
+    fun isActiveAt(nowUptimeMs: Long, ttlMs: Long): Boolean =
+        ttlMs > 0L && nowUptimeMs >= confirmedAtUptimeMs && (nowUptimeMs - confirmedAtUptimeMs) < ttlMs
+
+    fun wasPreHomeWindow(windowId: Int): Boolean {
+        if (windowId < 0) return false
+        for (i in preHomeAppWindowIds.indices) {
+            if (preHomeAppWindowIds[i] == windowId) return true
+        }
+        return false
+    }
+}
+
+data class ForegroundCoordinatorState(
+    val currentForegroundPackage: String? = null,
+    val tier1UpdatedAtUptimeMs: Long = 0L,
+    val pendingLaunch: PendingLaunchState? = null,
+    val isConfirmedHomeWithoutPackage: Boolean = false,
+)
+
+data class ForegroundWinEventOutcome(
+    val packageName: String?,
+    val prevForeground: String?,
+    val reason: String,
+    val matchedWindowKind: WindowKind?,
+    val shouldPropagateToMru: Boolean,
+    val shouldNotifyHomeState: Boolean,
+    val enteredOwnOrHome: Boolean,
+)
+
+data class ForegroundReconcileOutcome(
+    val windowId: Int,
+    val prevForeground: String?,
+    val nextForeground: String,
+    val enteredOwnOrHome: Boolean,
+)
+
+data class ForegroundLaunchConfirmOutcome(
+    val prevForeground: String?,
+    val effectiveTarget: String,
+    val mruPrimaryPackage: String?,
+    val mruSecondaryPackage: String?,
+    val confirmedAtUptimeMs: Long,
+)
+
+data class ForegroundHomeConfirmOutcome(
+    val prevForeground: String?,
+    val resolvedHomePackage: String?,
+    val confirmedAtUptimeMs: Long,
+)
+
+/**
+ * Pure JVM session-scoped foreground state coordinator unifying Layer 1 (windowId tracker),
+ * Layer 2 (optimistic post-launch confirmation), and Layer 3 (stale missing-window filter)
+ * under an immutable @Volatile snapshot with zero nested locks.
+ */
+class ForegroundResolutionCoordinator(
+    private val windowTracker: WindowPackageTracker = WindowPackageTracker(),
+    private val pendingLaunchTtlMs: Long = DEFAULT_PENDING_LAUNCH_TTL_MS,
+    private val startingWindowBindTtlMs: Long = DEFAULT_STARTING_WINDOW_BIND_TTL_MS,
+) {
+    private val stateLock = Any()
+
+    private var currentForegroundPackage: String? = null
+    private var tier1UpdatedAtUptimeMs: Long = 0L
+    private var pendingLaunch: PendingLaunchState? = null
+    private var pendingStartingWindowBind: PendingStartingWindowBind? = null
+    private var pendingHomeTransition: PendingHomeTransition? = null
+    private var isConfirmedHomeWithoutPackage: Boolean = false
+
+    @Volatile
+    var state: ForegroundCoordinatorState = ForegroundCoordinatorState()
+        private set
+
+    fun onWindowStateChanged(
+        eventType: Int,
+        eventWindowId: Int,
+        eventPackageName: String?,
+        windows: List<ObservedWindow>,
+        knownNonAppPackages: Set<String>,
+        ownPackageName: String,
+        knownValidForegroundPackages: Set<String>?,
+        homePackages: Set<String>,
+        nowUptimeMs: Long,
+    ): ForegroundWinEventOutcome {
+        val safeNow = nowUptimeMs.coerceAtLeast(0L)
+        synchronized(stateLock) {
+            windowTracker.observeWindowsSnapshot(windows)
+            val stateDirty = expireStaleStateLocked(safeNow)
+            val activePending = pendingLaunch
+
+            val prevFg = currentForegroundPackage
+            val resolution = WindowSnapshotAnalyzer.resolveForegroundAppPackageDetailed(
+                currentForegroundPackage = prevFg,
+                eventType = eventType,
+                eventWindowId = eventWindowId,
+                eventPackageName = eventPackageName,
+                windows = windows,
+                knownNonAppPackages = knownNonAppPackages,
+                ownPackageName = ownPackageName,
+                knownValidForegroundPackages = knownValidForegroundPackages,
+                homePackages = homePackages,
+                windowHistory = windowTracker,
+                pendingLaunchTargetPackage = activePending?.targetPackage,
+            )
+
+            if (resolution.reason == WindowSnapshotAnalyzer.REASON_ACCEPTED_APP ||
+                resolution.reason == WindowSnapshotAnalyzer.REASON_ACCEPTED_HOME
+            ) {
+                val resolvedPkg = resolution.packageName
+                if (activePending != null &&
+                    resolvedPkg != null &&
+                    resolvedPkg != activePending.targetPackage &&
+                    resolvedPkg == activePending.originPackage &&
+                    (eventWindowId < 0 || activePending.wasPreLaunchWindow(eventWindowId))
+                ) {
+                    if (resolution.matchedWindowKind == WindowKind.APPLICATION && eventWindowId >= 0) {
+                        windowTracker.recordApplicationWindow(eventWindowId, resolvedPkg)
+                    }
+                    if (stateDirty) {
+                        publishStateLocked()
+                    }
+                    return ForegroundWinEventOutcome(
+                        packageName = currentForegroundPackage,
+                        prevForeground = prevFg,
+                        reason = WindowSnapshotAnalyzer.REASON_SUPPRESSED_PENDING_LAUNCH_ORIGIN,
+                        matchedWindowKind = resolution.matchedWindowKind,
+                        shouldPropagateToMru = false,
+                        shouldNotifyHomeState = false,
+                        enteredOwnOrHome = false,
+                    )
+                }
+
+                if (resolution.matchedWindowKind == WindowKind.APPLICATION &&
+                    eventWindowId >= 0 &&
+                    resolvedPkg != null
+                ) {
+                    windowTracker.recordApplicationWindow(eventWindowId, resolvedPkg)
+                    if (pendingStartingWindowBind?.packageName == resolvedPkg) {
+                        pendingStartingWindowBind = null
+                    }
+                } else if (resolution.matchedWindowKind == null && resolvedPkg != null) {
+                    val allowBind = activePending == null ||
+                        activePending.allowUnmappedWindowAutoBind ||
+                        resolvedPkg != activePending.targetPackage
+                    pendingStartingWindowBind = if (allowBind) {
+                        PendingStartingWindowBind(
+                            packageName = resolvedPkg,
+                            preExistingAppWindowIds = extractAppWindowIds(windows),
+                            recordedAtUptimeMs = safeNow,
+                            ttlMs = startingWindowBindTtlMs,
+                        )
+                    } else {
+                        null
+                    }
+                }
+
+                isConfirmedHomeWithoutPackage = false
+                pendingHomeTransition = null
+                currentForegroundPackage = resolvedPkg
+                tier1UpdatedAtUptimeMs = safeNow
+                if (activePending != null) {
+                    pendingLaunch = null
+                }
+                publishStateLocked()
+
+                val normalizedOwn = ownPackageName.trim()
+                val enteredOwnOrHome = resolvedPkg != null &&
+                    (resolvedPkg == normalizedOwn || resolvedPkg in homePackages)
+                return ForegroundWinEventOutcome(
+                    packageName = resolvedPkg,
+                    prevForeground = prevFg,
+                    reason = resolution.reason,
+                    matchedWindowKind = resolution.matchedWindowKind,
+                    shouldPropagateToMru = true,
+                    shouldNotifyHomeState = true,
+                    enteredOwnOrHome = enteredOwnOrHome,
+                )
+            }
+
+            if (resolution.reason == WindowSnapshotAnalyzer.REASON_REJECTED_STALE_MISSING_WINDOW) {
+                val eventPkg = eventPackageName?.trim().orEmpty()
+                if (eventWindowId >= 0 &&
+                    eventPkg.isNotEmpty() &&
+                    eventPkg != WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE
+                ) {
+                    windowTracker.recordPackageIfUnmapped(eventWindowId, eventPkg)
+                }
+            }
+
+            if (stateDirty) {
+                publishStateLocked()
+            }
+            return ForegroundWinEventOutcome(
+                packageName = currentForegroundPackage,
+                prevForeground = prevFg,
+                reason = resolution.reason,
+                matchedWindowKind = resolution.matchedWindowKind,
+                shouldPropagateToMru = false,
+                shouldNotifyHomeState = false,
+                enteredOwnOrHome = false,
+            )
+        }
+    }
+
+    fun reconcileFromObservedWindows(
+        windows: List<ObservedWindow>,
+        nowUptimeMs: Long,
+        ownPackageName: String,
+        homePackages: Set<String>,
+        knownNonAppPackages: Set<String>,
+        knownValidForegroundPackages: Set<String>?,
+    ): ForegroundReconcileOutcome? {
+        val safeNow = nowUptimeMs.coerceAtLeast(0L)
+        synchronized(stateLock) {
+            windowTracker.observeWindowsSnapshot(windows)
+            var stateDirty = expireStaleStateLocked(safeNow)
+            val activeWin = WindowSnapshotAnalyzer.resolveActiveApplicationWindow(windows)
+            if (activeWin == null) {
+                if (stateDirty) publishStateLocked()
+                return null
+            }
+
+            if (activeWin.isActive && windowTracker.packageForApplicationWindow(activeWin.id) == null) {
+                val activePending = pendingLaunch
+                val activeBind = pendingStartingWindowBind
+                if (activePending != null &&
+                    activePending.allowUnmappedWindowAutoBind &&
+                    !activePending.wasPreLaunchWindow(activeWin.id) &&
+                    isAllowedForegroundPackage(
+                        pkg = activePending.targetPackage,
+                        ownPackageName = ownPackageName,
+                        homePackages = homePackages,
+                        knownNonAppPackages = knownNonAppPackages,
+                        knownValidForegroundPackages = knownValidForegroundPackages,
+                    )
+                ) {
+                    windowTracker.recordApplicationWindow(activeWin.id, activePending.targetPackage)
+                    pendingStartingWindowBind = null
+                } else if (activeBind != null &&
+                    !activeBind.wasPreExistingWindow(activeWin.id) &&
+                    (currentForegroundPackage == activeBind.packageName ||
+                        (activePending != null &&
+                            activePending.allowUnmappedWindowAutoBind &&
+                            activePending.targetPackage == activeBind.packageName)) &&
+                    isAllowedForegroundPackage(
+                        pkg = activeBind.packageName,
+                        ownPackageName = ownPackageName,
+                        homePackages = homePackages,
+                        knownNonAppPackages = knownNonAppPackages,
+                        knownValidForegroundPackages = knownValidForegroundPackages,
+                    )
+                ) {
+                    windowTracker.recordApplicationWindow(activeWin.id, activeBind.packageName)
+                    pendingStartingWindowBind = null
+                }
+            }
+
+            val mappedPkg = windowTracker.packageForApplicationWindow(activeWin.id)
+            if (mappedPkg == null ||
+                !isAllowedForegroundPackage(
+                    pkg = mappedPkg,
+                    ownPackageName = ownPackageName,
+                    homePackages = homePackages,
+                    knownNonAppPackages = knownNonAppPackages,
+                    knownValidForegroundPackages = knownValidForegroundPackages,
+                )
+            ) {
+                if (stateDirty) publishStateLocked()
+                return null
+            }
+
+            val activePending = pendingLaunch
+            if (activePending != null) {
+                if (mappedPkg == activePending.targetPackage) {
+                    pendingLaunch = null
+                    pendingStartingWindowBind = null
+                    pendingHomeTransition = null
+                    isConfirmedHomeWithoutPackage = false
+                    if (currentForegroundPackage != mappedPkg) {
+                        val prevFg = currentForegroundPackage
+                        currentForegroundPackage = mappedPkg
+                        tier1UpdatedAtUptimeMs = safeNow
+                        publishStateLocked()
+                        val normalizedOwn = ownPackageName.trim()
+                        return ForegroundReconcileOutcome(
+                            windowId = activeWin.id,
+                            prevForeground = prevFg,
+                            nextForeground = mappedPkg,
+                            enteredOwnOrHome = (mappedPkg == normalizedOwn || mappedPkg in homePackages),
+                        )
+                    }
+                    tier1UpdatedAtUptimeMs = maxOf(tier1UpdatedAtUptimeMs, safeNow)
+                    publishStateLocked()
+                    return null
+                }
+                if (activePending.wasPreLaunchWindow(activeWin.id) ||
+                    mappedPkg == activePending.originPackage
+                ) {
+                    if (stateDirty) publishStateLocked()
+                    return null
+                }
+                pendingLaunch = null
+                pendingStartingWindowBind = null
+                stateDirty = true
+            }
+
+            val activePendingHome = pendingHomeTransition
+            if (activePendingHome != null) {
+                if (mappedPkg !in homePackages &&
+                    (activePendingHome.wasPreHomeWindow(activeWin.id) ||
+                        mappedPkg == activePendingHome.originPackage)
+                ) {
+                    if (stateDirty) publishStateLocked()
+                    return null
+                }
+                pendingHomeTransition = null
+            }
+
+            if (mappedPkg != currentForegroundPackage || isConfirmedHomeWithoutPackage) {
+                val prevFg = currentForegroundPackage
+                isConfirmedHomeWithoutPackage = false
+                pendingStartingWindowBind = null
+                currentForegroundPackage = mappedPkg
+                tier1UpdatedAtUptimeMs = safeNow
+                publishStateLocked()
+                val normalizedOwn = ownPackageName.trim()
+                return ForegroundReconcileOutcome(
+                    windowId = activeWin.id,
+                    prevForeground = prevFg,
+                    nextForeground = mappedPkg,
+                    enteredOwnOrHome = (mappedPkg == normalizedOwn || mappedPkg in homePackages),
+                )
+            }
+
+            if (stateDirty) publishStateLocked()
+            return null
+        }
+    }
+
+    fun onLaunchConfirmed(
+        primaryPackage: String,
+        secondaryPackage: String? = null,
+        launchStartedAtUptimeMs: Long,
+        confirmedAtUptimeMs: Long,
+        currentWindows: List<ObservedWindow>,
+        ownPackageName: String,
+    ): ForegroundLaunchConfirmOutcome? {
+        val normOwn = ownPackageName.trim()
+        val normPrimary = primaryPackage.trim()
+        val normSecondary = secondaryPackage?.trim()?.takeIf { it.isNotEmpty() && it != normPrimary }
+        val isAppPair = normSecondary != null
+        val effectiveTarget = normSecondary ?: normPrimary
+        if (effectiveTarget.isEmpty() ||
+            effectiveTarget == WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE ||
+            (normOwn.isNotEmpty() && effectiveTarget == normOwn)
+        ) {
+            return null
+        }
+
+        val safeStarted = launchStartedAtUptimeMs.coerceAtLeast(0L)
+        val safeConfirmed = confirmedAtUptimeMs.coerceAtLeast(safeStarted)
+        synchronized(stateLock) {
+            val preemptedByOther = tier1UpdatedAtUptimeMs > safeStarted &&
+                currentForegroundPackage != effectiveTarget &&
+                (!isAppPair || currentForegroundPackage != normPrimary)
+            if (preemptedByOther) {
+                return null
+            }
+            if (currentForegroundPackage == effectiveTarget &&
+                !isAppPair &&
+                tier1UpdatedAtUptimeMs >= safeStarted
+            ) {
+                tier1UpdatedAtUptimeMs = maxOf(tier1UpdatedAtUptimeMs, safeConfirmed)
+                publishStateLocked()
+                return null
+            }
+
+            val prevFg = currentForegroundPackage
+            val preIds = extractAppWindowIds(currentWindows)
+            isConfirmedHomeWithoutPackage = false
+            pendingHomeTransition = null
+            pendingLaunch = PendingLaunchState(
+                targetPackage = effectiveTarget,
+                originPackage = prevFg,
+                preLaunchAppWindowIds = preIds,
+                launchedAtUptimeMs = safeConfirmed,
+                allowUnmappedWindowAutoBind = !isAppPair,
+            )
+            pendingStartingWindowBind = if (!isAppPair) {
+                PendingStartingWindowBind(
+                    packageName = effectiveTarget,
+                    preExistingAppWindowIds = preIds,
+                    recordedAtUptimeMs = safeConfirmed,
+                    ttlMs = startingWindowBindTtlMs,
+                )
+            } else {
+                null
+            }
+            currentForegroundPackage = effectiveTarget
+            tier1UpdatedAtUptimeMs = safeConfirmed
+            publishStateLocked()
+
+            val mruPrimary = normPrimary.takeIf {
+                it.isNotEmpty() && it != normOwn && it != WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE
+            }
+            val mruSecondary = normSecondary?.takeIf {
+                it.isNotEmpty() && it != normOwn && it != WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE
+            }
+            return ForegroundLaunchConfirmOutcome(
+                prevForeground = prevFg,
+                effectiveTarget = effectiveTarget,
+                mruPrimaryPackage = mruPrimary,
+                mruSecondaryPackage = mruSecondary,
+                confirmedAtUptimeMs = safeConfirmed,
+            )
+        }
+    }
+
+    fun onGlobalHomeConfirmed(
+        homePackage: String?,
+        attemptStartedAtUptimeMs: Long,
+        confirmedAtUptimeMs: Long,
+        currentWindows: List<ObservedWindow> = emptyList(),
+    ): ForegroundHomeConfirmOutcome? {
+        val safeStarted = attemptStartedAtUptimeMs.coerceAtLeast(0L)
+        val safeConfirmed = confirmedAtUptimeMs.coerceAtLeast(safeStarted)
+        val normHome = homePackage?.trim()?.takeIf { it.isNotEmpty() }
+        synchronized(stateLock) {
+            if (tier1UpdatedAtUptimeMs > safeStarted) {
+                return null
+            }
+            if (normHome != null &&
+                currentForegroundPackage == normHome &&
+                !isConfirmedHomeWithoutPackage &&
+                pendingLaunch == null &&
+                tier1UpdatedAtUptimeMs >= safeStarted
+            ) {
+                tier1UpdatedAtUptimeMs = maxOf(tier1UpdatedAtUptimeMs, safeConfirmed)
+                publishStateLocked()
+                return null
+            }
+
+            val prevFg = currentForegroundPackage
+            val preIds = extractAppWindowIds(currentWindows)
+            pendingLaunch = null
+            pendingStartingWindowBind = null
+            pendingHomeTransition = if (prevFg != null || preIds.isNotEmpty()) {
+                PendingHomeTransition(
+                    originPackage = prevFg,
+                    preHomeAppWindowIds = preIds,
+                    confirmedAtUptimeMs = safeConfirmed,
+                )
+            } else {
+                null
+            }
+            if (normHome != null) {
+                currentForegroundPackage = normHome
+                isConfirmedHomeWithoutPackage = false
+            } else {
+                currentForegroundPackage = null
+                isConfirmedHomeWithoutPackage = true
+            }
+            tier1UpdatedAtUptimeMs = safeConfirmed
+            publishStateLocked()
+            return ForegroundHomeConfirmOutcome(
+                prevForeground = prevFg,
+                resolvedHomePackage = normHome,
+                confirmedAtUptimeMs = safeConfirmed,
+            )
+        }
+    }
+
+    fun onPackagesInvalidated(vararg packages: String?) {
+        synchronized(stateLock) {
+            var changed = false
+            for (raw in packages) {
+                val pkg = raw?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                windowTracker.removePackage(pkg)
+                if (currentForegroundPackage == pkg) {
+                    currentForegroundPackage = null
+                    changed = true
+                }
+                if (pendingLaunch?.targetPackage == pkg) {
+                    pendingLaunch = null
+                    changed = true
+                }
+                if (pendingStartingWindowBind?.packageName == pkg) {
+                    pendingStartingWindowBind = null
+                }
+            }
+            if (changed) {
+                publishStateLocked()
+            }
+        }
+    }
+
+    fun clear() {
+        synchronized(stateLock) {
+            windowTracker.clear()
+            currentForegroundPackage = null
+            tier1UpdatedAtUptimeMs = 0L
+            pendingLaunch = null
+            pendingStartingWindowBind = null
+            pendingHomeTransition = null
+            isConfirmedHomeWithoutPackage = false
+            publishStateLocked()
+        }
+    }
+
+    private fun expireStaleStateLocked(nowUptimeMs: Long): Boolean {
+        var dirty = false
+        val pLaunch = pendingLaunch
+        if (pLaunch != null && !pLaunch.isActiveAt(nowUptimeMs, pendingLaunchTtlMs)) {
+            pendingLaunch = null
+            dirty = true
+        }
+        val pHome = pendingHomeTransition
+        if (pHome != null && !pHome.isActiveAt(nowUptimeMs, pendingLaunchTtlMs)) {
+            pendingHomeTransition = null
+        }
+        val pBind = pendingStartingWindowBind
+        if (pBind != null && !pBind.isActiveAt(nowUptimeMs)) {
+            pendingStartingWindowBind = null
+        }
+        return dirty
+    }
+
+    private fun publishStateLocked() {
+        state = ForegroundCoordinatorState(
+            currentForegroundPackage = currentForegroundPackage,
+            tier1UpdatedAtUptimeMs = tier1UpdatedAtUptimeMs,
+            pendingLaunch = pendingLaunch,
+            isConfirmedHomeWithoutPackage = isConfirmedHomeWithoutPackage,
+        )
+    }
+
+    private fun isAllowedForegroundPackage(
+        pkg: String,
+        ownPackageName: String,
+        homePackages: Set<String>,
+        knownNonAppPackages: Set<String>,
+        knownValidForegroundPackages: Set<String>?,
+    ): Boolean {
+        if (pkg == WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE) return false
+        val normalizedOwn = ownPackageName.trim()
+        if (normalizedOwn.isNotEmpty() && pkg == normalizedOwn) return true
+        if (pkg in homePackages) return true
+        if (pkg in knownNonAppPackages) return false
+        return knownValidForegroundPackages == null || pkg in knownValidForegroundPackages
+    }
+
+    private fun extractAppWindowIds(windows: List<ObservedWindow>): IntArray {
+        var count = 0
+        for (i in 0 until windows.size) {
+            val w = windows[i]
+            if (w.kind == WindowKind.APPLICATION && w.id >= 0) {
+                count++
+            }
+        }
+        if (count == 0) return EMPTY_INT_ARRAY
+        val ids = IntArray(count)
+        var idx = 0
+        for (i in 0 until windows.size) {
+            val w = windows[i]
+            if (w.kind == WindowKind.APPLICATION && w.id >= 0) {
+                ids[idx++] = w.id
+            }
+        }
+        return ids
+    }
+
+    companion object {
+        const val DEFAULT_PENDING_LAUNCH_TTL_MS: Long = 1_800L
+        const val DEFAULT_STARTING_WINDOW_BIND_TTL_MS: Long = 3_000L
+        private val EMPTY_INT_ARRAY = IntArray(0)
     }
 }
 

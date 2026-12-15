@@ -1546,4 +1546,92 @@ class MruEngineTest {
         syncSupervisor.cancelAndJoin()
         engine.close()
     }
+
+    @Test
+    fun homeForegroundUpdatesAndClearsActiveForegroundWithoutMutatingMruEntriesOrDisk() = runTest {
+        val ownPkg = "com.switchr.app"
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val app0 = "com.app.zero"
+        val app1 = "com.app.one"
+        val store = FakePersistenceStore(
+            MruPersistedState(
+                mruEntries = listOf(
+                    MruEntry(app0, lastActiveEpochMs = 2_000L),
+                    MruEntry(app1, lastActiveEpochMs = 1_000L),
+                ),
+            ),
+        )
+        val engine = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(standardCatalog(app0, app1, homePkg)),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(packages = setOf(homePkg)),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = store,
+            clock = MruClock { 3_000L },
+            engineScope = backgroundScope,
+        )
+        engine.hydrate()
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 1, app0)
+        assertEquals(app0, engine.state.value.currentExternalForegroundPackage)
+        assertEquals(listOf(app1, app0), engine.state.value.leftSwitcherItems.map { it.packageName })
+        assertEquals(app1, engine.state.value.quickSwitchTarget?.packageName)
+
+        val writesBeforeHome = store.writeMruCount + store.writeStateCount
+        val historyBeforeHome = engine.state.value.mruHistory
+
+        // 1. recordHomeForeground(homePkg) sets Home without writing disk or mutating mruHistory -> App_0 back at index 0
+        engine.recordHomeForeground(homePkg)
+        assertEquals(homePkg, engine.state.value.currentExternalForegroundPackage)
+        assertEquals(historyBeforeHome, engine.state.value.mruHistory)
+        assertEquals(listOf(app0, app1), engine.state.value.leftSwitcherItems.map { it.packageName })
+        assertEquals(app0, engine.state.value.quickSwitchTarget?.packageName)
+        assertEquals(writesBeforeHome, store.writeMruCount + store.writeStateCount)
+
+        // 2. Return to app0, then enqueueHomeForeground(null) and enqueueHomeForeground("   ") clear to null cleanly
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 2, app0)
+        assertEquals(listOf(app1, app0), engine.state.value.leftSwitcherItems.map { it.packageName })
+        val writesBeforeNullHome = store.writeMruCount + store.writeStateCount
+
+        assertTrue(engine.enqueueHomeForeground(null))
+        engine.awaitEventQueueIdle()
+        assertNull(engine.state.value.currentExternalForegroundPackage)
+        assertEquals(listOf(app0, app1), engine.state.value.leftSwitcherItems.map { it.packageName })
+        assertEquals(app0, engine.state.value.quickSwitchTarget?.packageName)
+        assertEquals(writesBeforeNullHome, store.writeMruCount + store.writeStateCount)
+
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 3, app1)
+        engine.recordHomeForeground("   ")
+        assertNull(engine.state.value.currentExternalForegroundPackage)
+        assertEquals(listOf(app1, app0), engine.state.value.leftSwitcherItems.map { it.packageName })
+        assertEquals(app1, engine.state.value.quickSwitchTarget?.packageName)
+
+        // 3. Pre-hydration enqueueHomeForeground(null) preserves null foreground on hydrate instead of promoting pending entries
+        val preHydrationStore = FakePersistenceStore(
+            MruPersistedState(
+                mruEntries = listOf(
+                    MruEntry(app0, lastActiveEpochMs = 2_000L),
+                    MruEntry(app1, lastActiveEpochMs = 1_000L),
+                ),
+            ),
+        )
+        val preEngine = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(standardCatalog(app0, app1, homePkg)),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(packages = setOf(homePkg)),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = preHydrationStore,
+            clock = MruClock { 4_000L },
+            engineScope = backgroundScope,
+        )
+        preEngine.enqueueWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 10, app0)
+        preEngine.enqueueHomeForeground(null)
+        preEngine.awaitEventQueueIdle()
+        val hydrated = preEngine.hydrate()
+        assertNull(hydrated.currentExternalForegroundPackage)
+        assertEquals(listOf(app0, app1), hydrated.leftSwitcherItems.map { it.packageName })
+        preEngine.close()
+        engine.close()
+    }
 }

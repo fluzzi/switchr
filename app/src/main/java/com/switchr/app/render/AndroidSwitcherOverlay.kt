@@ -322,9 +322,8 @@ object SwitcherPreferencesCodec {
         val slidebarDwellMs = (prefs[KEY_SLIDEBAR_DWELL_MS] ?: SwitcherConfig.DEFAULT_SLIDEBAR_DWELL_MS)
             .coerceIn(SwitcherConfig.MIN_SLIDEBAR_DWELL_MS, SwitcherConfig.MAX_SLIDEBAR_DWELL_MS)
 
-        val transitionToken = prefs[KEY_APP_LAUNCH_TRANSITION_MODE]?.trim().orEmpty()
-        val transitionMode = AppLaunchTransitionMode.entries.firstOrNull { it.name == transitionToken }
-            ?: AppLaunchTransitionMode.SYSTEM_DEFAULT
+        val transitionMode =
+            AppLaunchTransitionMode.fromStorageName(prefs[KEY_APP_LAUNCH_TRANSITION_MODE])
 
         return SwitcherConfig(
             slidePreset = preset,

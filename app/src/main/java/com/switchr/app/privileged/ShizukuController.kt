@@ -250,6 +250,7 @@ class ShizukuController(
     private val systemBackMutationLock = Any()
     private val homeTrackerLock = Any()
     private var stateEpoch: Long = 0L
+    private var runningTasksCacheEpoch: Long = 0L
     private var inFlightSuppressionWrites: Int = 0
 
     @Volatile
@@ -734,13 +735,6 @@ class ShizukuController(
             return delegateLaunchToStandard(trimmed, adjacent, transitionMode)
         }
 
-        val isCustomPreset = transitionMode == AppLaunchTransitionMode.FADE ||
-            transitionMode == AppLaunchTransitionMode.SLIDE_HORIZONTAL ||
-            transitionMode == AppLaunchTransitionMode.ZOOM_REVEAL
-        if (isCustomPreset && !effectivePostHomeBypassNeeded()) {
-            return delegateLaunchToStandard(trimmed, adjacent, transitionMode)
-        }
-
         val shell = shellPort
         if (shell == null) {
             tripCircuitBreaker(reasonFromChain(binderChain), binderOutcome)
@@ -801,11 +795,30 @@ class ShizukuController(
     override fun queryRunningPackages(): Set<String> =
         queryRunningTasksSnapshot().runningPackages
 
+    override fun invalidateRunningTasksCache() {
+        synchronized(stateLock) {
+            runningTasksCacheEpoch++
+            runningTasksCacheValid = false
+            val prev = cachedRunningTasksSnapshot
+            if (prev.topTaskPackage != null || prev.isTopTaskVisible) {
+                cachedRunningTasksSnapshot = RunningTasksSnapshot(
+                    runningPackages = prev.runningPackages,
+                    taskIdsByPackage = prev.taskIdsByPackage,
+                    topTaskPackage = null,
+                    capturedAtUptimeMs = prev.capturedAtUptimeMs,
+                    isTopTaskVisible = false,
+                )
+            }
+        }
+    }
+
     override fun queryRunningTasksSnapshot(): RunningTasksSnapshot {
         if (publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady) {
             return RunningTasksSnapshot()
         }
         val startEpoch: Long
+        val startCacheEpoch: Long
+        val queryStartedAtUptimeMs: Long
         synchronized(stateLock) {
             if (!isOptInEnabled || isCircuitOpen || publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady) {
                 return RunningTasksSnapshot()
@@ -817,13 +830,18 @@ class ShizukuController(
                 }
             }
             startEpoch = stateEpoch
+            startCacheEpoch = runningTasksCacheEpoch
+            queryStartedAtUptimeMs = clock.nowUptimeMs().coerceAtLeast(0L)
         }
 
         val binderFailure = try {
             val tasks = binderPort.getRunningTasks(MAX_RUNNING_TASKS_QUERY)
-            val snap = buildSnapshotFromTasks(tasks, clock.nowUptimeMs().coerceAtLeast(0L))
-            commitRunningTasksCache(snap, ShizukuBackendKind.BINDER, startEpoch)
-            return snap
+            val snap = buildSnapshotFromTasks(tasks, queryStartedAtUptimeMs)
+            return if (commitRunningTasksCache(snap, ShizukuBackendKind.BINDER, startEpoch, startCacheEpoch)) {
+                snap
+            } else {
+                snapshotAfterDiscardedCommit(startEpoch)
+            }
         } catch (t: Throwable) {
             t
         }
@@ -864,9 +882,12 @@ class ShizukuController(
                 RunningTasksSnapshot()
             } else {
                 val parsedTasks = parseShellStackList(winningRes.stdout)
-                val snap = buildSnapshotFromTasks(parsedTasks, clock.nowUptimeMs().coerceAtLeast(0L))
-                commitRunningTasksCache(snap, ShizukuBackendKind.SHELL_FALLBACK, startEpoch)
-                snap
+                val snap = buildSnapshotFromTasks(parsedTasks, queryStartedAtUptimeMs)
+                if (commitRunningTasksCache(snap, ShizukuBackendKind.SHELL_FALLBACK, startEpoch, startCacheEpoch)) {
+                    snap
+                } else {
+                    snapshotAfterDiscardedCommit(startEpoch)
+                }
             }
         } catch (t: Throwable) {
             val chain = causalChain(t)
@@ -1357,39 +1378,60 @@ class ShizukuController(
         snapshot: RunningTasksSnapshot,
         backend: ShizukuBackendKind,
         expectedEpoch: Long,
-    ) {
+        expectedCacheEpoch: Long,
+    ): Boolean {
+        synchronized(stateLock) {
+            if (!isOptInEnabled ||
+                isCircuitOpen ||
+                publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady ||
+                stateEpoch != expectedEpoch ||
+                runningTasksCacheEpoch != expectedCacheEpoch
+            ) {
+                return false
+            }
+            cachedRunningTasksSnapshot = snapshot
+            runningTasksCacheValid = true
+            activeBackend = backend
+            publishSnapshotLocked()
+            return true
+        }
+    }
+
+    private fun snapshotAfterDiscardedCommit(expectedEpoch: Long): RunningTasksSnapshot {
         synchronized(stateLock) {
             if (!isOptInEnabled ||
                 isCircuitOpen ||
                 publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady ||
                 stateEpoch != expectedEpoch
             ) {
-                return
+                return RunningTasksSnapshot()
             }
-            cachedRunningTasksSnapshot = snapshot
-            runningTasksCacheValid = true
-            activeBackend = backend
-            publishSnapshotLocked()
+            return cachedRunningTasksSnapshot
         }
     }
 
     private fun invalidateCacheRemovingPackageLocked(packageName: String) {
+        runningTasksCacheEpoch++
         runningTasksCacheValid = false
         val prev = cachedRunningTasksSnapshot
         if (packageName in prev.runningPackages || packageName in prev.taskIdsByPackage || prev.topTaskPackage == packageName) {
             val nextPkgs = LinkedHashSet(prev.runningPackages).apply { remove(packageName) }
             val nextTasks = LinkedHashMap(prev.taskIdsByPackage).apply { remove(packageName) }
-            val nextTop = if (prev.topTaskPackage == packageName) nextPkgs.firstOrNull() else prev.topTaskPackage
+            val topRemoved = prev.topTaskPackage == packageName
+            val nextTop = if (topRemoved) nextPkgs.firstOrNull() else prev.topTaskPackage
+            val nextTopVisible = if (topRemoved) false else prev.isTopTaskVisible
             cachedRunningTasksSnapshot = RunningTasksSnapshot(
                 runningPackages = nextPkgs,
                 taskIdsByPackage = nextTasks,
                 topTaskPackage = nextTop,
                 capturedAtUptimeMs = prev.capturedAtUptimeMs,
+                isTopTaskVisible = nextTopVisible,
             )
         }
     }
 
     private fun clearRunningTasksCacheLocked() {
+        runningTasksCacheEpoch++
         cachedRunningTasksSnapshot = RunningTasksSnapshot()
         runningTasksCacheValid = false
     }
@@ -1489,11 +1531,13 @@ class ShizukuController(
             }
         }
         val topPkg = firstVisibleLivePkg ?: firstAnyLivePkg
+        val topVisible = firstVisibleLivePkg != null
         return RunningTasksSnapshot(
             runningPackages = packages,
             taskIdsByPackage = taskIds,
             topTaskPackage = topPkg,
             capturedAtUptimeMs = capturedAtUptimeMs,
+            isTopTaskVisible = topVisible,
         )
     }
 

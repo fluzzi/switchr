@@ -140,10 +140,7 @@
     <string name="switcher_launch_transition_section">Animación al cambiar de app</string>
     <string name="switcher_transition_system_default">Sistema</string>
     <string name="switcher_transition_instant_none">Sin animación</string>
-    <string name="switcher_transition_fade">Fade</string>
-    <string name="switcher_transition_slide_horizontal">Slide horizontal</string>
-    <string name="switcher_transition_zoom_reveal">Zoom</string>
-    <string name="switcher_launch_transition_wmshell_note">En Android 16/17 (WMShell), «Sin animación» aplica siempre; Fade, Slide y Zoom aplican en transiciones app-a-app y tras la ventana post-Inicio (~5.5 s) o con Shizuku Binder activo.</string>
+    <string name="switcher_launch_transition_wmshell_note">En Android 16/17 (WMShell), «Sistema» usa la transición nativa del dispositivo y «Sin animación» cambia al instante sin transición.</string>
     <string name="switcher_swipe_down_section">Deslizar hacia abajo (1/5 inferior • default HOME)</string>
     <string name="switcher_action_none">Ninguna</string>
     <string name="switcher_action_cancel">Cancelar</string>

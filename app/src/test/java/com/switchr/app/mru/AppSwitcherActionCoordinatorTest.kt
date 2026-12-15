@@ -345,18 +345,18 @@ class AppSwitcherActionCoordinatorTest {
 
         assertEquals(
             LaunchAppResult.Launched(false),
-            stdCoordinator.switchToApp("com.example.one", AppLaunchTransitionMode.FADE),
+            stdCoordinator.switchToApp("com.example.one", AppLaunchTransitionMode.SYSTEM_DEFAULT),
         )
         assertEquals(
             LaunchAppResult.Launched(false),
             stdCoordinator.launchAdjacent(
                 packageName = "com.example.two",
-                transitionMode = AppLaunchTransitionMode.SLIDE_HORIZONTAL,
+                transitionMode = AppLaunchTransitionMode.INSTANT_NONE,
             ).launchResult,
         )
         assertEquals(
             LaunchAppResult.Launched(false),
-            stdCoordinator.switchToItem(singleItem, AppLaunchTransitionMode.ZOOM_REVEAL),
+            stdCoordinator.switchToItem(singleItem, AppLaunchTransitionMode.SYSTEM_DEFAULT),
         )
         assertEquals(
             LaunchAppResult.Launched(false),
@@ -372,18 +372,18 @@ class AppSwitcherActionCoordinatorTest {
 
         assertEquals(
             listOf(
-                LaunchCall("SINGLE", "com.example.one", StandardController.LAUNCH_FLAGS, AppLaunchTransitionMode.FADE),
+                LaunchCall("SINGLE", "com.example.one", StandardController.LAUNCH_FLAGS, AppLaunchTransitionMode.SYSTEM_DEFAULT),
                 LaunchCall(
                     "ADJACENT",
                     "com.example.two",
-                    StandardController.ADJACENT_LAUNCH_FLAGS,
-                    AppLaunchTransitionMode.SLIDE_HORIZONTAL,
+                    StandardController.ADJACENT_LAUNCH_FLAGS or StandardController.NO_ANIMATION_FLAG,
+                    AppLaunchTransitionMode.INSTANT_NONE,
                 ),
                 LaunchCall(
                     "SINGLE",
                     "com.spotify.music",
                     StandardController.LAUNCH_FLAGS,
-                    AppLaunchTransitionMode.ZOOM_REVEAL,
+                    AppLaunchTransitionMode.SYSTEM_DEFAULT,
                 ),
                 LaunchCall(
                     "SINGLE",
@@ -437,16 +437,16 @@ class AppSwitcherActionCoordinatorTest {
             globalActionPerformer = { true },
             privilegedController = customPriv,
         )
-        privCoordinator.switchToItem(pairItem, AppLaunchTransitionMode.FADE)
+        privCoordinator.switchToItem(pairItem, AppLaunchTransitionMode.INSTANT_NONE)
         privCoordinator.quickSwitchToPrevious(
             MruRuntimeSnapshot(quickSwitchTarget = singleItem),
-            AppLaunchTransitionMode.ZOOM_REVEAL,
+            AppLaunchTransitionMode.SYSTEM_DEFAULT,
         )
         assertEquals(
             listOf(
-                Triple("SINGLE", "org.telegram.messenger", AppLaunchTransitionMode.FADE),
-                Triple("ADJACENT", "com.android.chrome", AppLaunchTransitionMode.FADE),
-                Triple("SINGLE", "com.spotify.music", AppLaunchTransitionMode.ZOOM_REVEAL),
+                Triple("SINGLE", "org.telegram.messenger", AppLaunchTransitionMode.INSTANT_NONE),
+                Triple("ADJACENT", "com.android.chrome", AppLaunchTransitionMode.INSTANT_NONE),
+                Triple("SINGLE", "com.spotify.music", AppLaunchTransitionMode.SYSTEM_DEFAULT),
             ),
             privCalls,
         )

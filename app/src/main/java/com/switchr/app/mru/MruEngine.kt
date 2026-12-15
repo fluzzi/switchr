@@ -284,6 +284,7 @@ class MruEngine(
 ) {
     private sealed interface QueueItem {
         data class Event(val signal: WindowStateEventSignal) : QueueItem
+        data class HomeForeground(val homePackage: String?) : QueueItem
         data class Barrier(val ack: CompletableDeferred<Unit>) : QueueItem
     }
 
@@ -313,6 +314,7 @@ class MruEngine(
     private var currentExternalForegroundPackage: String? = null
     private var pendingLastValidForegroundPackage: String? = null
     private var pendingPreHydrationHomePackage: String? = null
+    private var pendingPreHydrationHomeClearedToNull: Boolean = false
     private var lastBootstrapMergedCount: Int = 0
     private var lastPersistenceError: String? = null
     private val pendingPreHydrationEntries = ArrayList<MruEntry>()
@@ -326,6 +328,7 @@ class MruEngine(
         for (item in eventChannel) {
             when (item) {
                 is QueueItem.Event -> processWindowStateSignal(item.signal)
+                is QueueItem.HomeForeground -> recordHomeForeground(item.homePackage)
                 is QueueItem.Barrier -> item.ack.complete(Unit)
             }
         }
@@ -376,6 +379,38 @@ class MruEngine(
             capturedAtEpochMs = capturedAtEpochMs,
         )
         processWindowStateSignal(signal)
+    }
+
+    fun enqueueHomeForeground(homePackage: String? = null): Boolean =
+        eventChannel.trySend(QueueItem.HomeForeground(homePackage)).isSuccess
+
+    suspend fun recordHomeForeground(homePackage: String? = null) {
+        val normHome = homePackage?.trim()?.takeIf {
+            it.isNotEmpty() &&
+                it != ownPackageName &&
+                it != WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE
+        }
+        mutex.withLock {
+            if (!isHydrated) {
+                pendingLastValidForegroundPackage = null
+                if (normHome != null) {
+                    pendingPreHydrationHomePackage = normHome
+                    pendingPreHydrationHomeClearedToNull = false
+                } else {
+                    pendingPreHydrationHomePackage = null
+                    pendingPreHydrationHomeClearedToNull = true
+                }
+                return@withLock
+            }
+            if (normHome != null && cachedHomePackages.isEmpty()) {
+                refreshHomePackagesLocked()
+            }
+            val prevForeground = currentExternalForegroundPackage
+            currentExternalForegroundPackage = normHome
+            if (prevForeground != normHome) {
+                publishSnapshotLocked()
+            }
+        }
     }
 
     internal suspend fun awaitEventQueueIdle() {
@@ -971,8 +1006,10 @@ class MruEngine(
             fastExclusionsMap = candidateState.edgeExclusions
             if (currentExternalForegroundPackage == null) {
                 val pendingHome = pendingPreHydrationHomePackage
-                if (pendingHome != null && pendingHome in activeHome) {
+                if (pendingHome != null && (pendingHome in activeHome || activeHome.isEmpty())) {
                     currentExternalForegroundPackage = pendingHome
+                } else if (pendingPreHydrationHomeClearedToNull) {
+                    currentExternalForegroundPackage = null
                 } else {
                     val survivingPendingFg = pendingPreHydrationEntries
                         .asReversed()
@@ -1018,6 +1055,7 @@ class MruEngine(
         pendingPreHydrationEntries.clear()
         pendingLastValidForegroundPackage = null
         pendingPreHydrationHomePackage = null
+        pendingPreHydrationHomeClearedToNull = false
 
         val pinsChangedOnDisk = candidateState.pinnedApps != diskState.pinnedApps
         val shouldPersistFull = isPersistenceDegraded || mruDirty || pinsChangedOnDisk
@@ -1131,6 +1169,7 @@ class MruEngine(
             if (pkg in cachedHomePackages) {
                 if (!isHydrated) {
                     pendingPreHydrationHomePackage = pkg
+                    pendingPreHydrationHomeClearedToNull = false
                     pendingLastValidForegroundPackage = null
                     return@withLock
                 }
@@ -1159,6 +1198,7 @@ class MruEngine(
                 }
                 pendingLastValidForegroundPackage = pkg
                 pendingPreHydrationHomePackage = null
+                pendingPreHydrationHomeClearedToNull = false
                 return@withLock
             }
 

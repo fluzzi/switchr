@@ -398,12 +398,6 @@ fun SwitcherSettingsScreen(
                             stringResource(R.string.switcher_transition_system_default),
                         AppLaunchTransitionMode.INSTANT_NONE to
                             stringResource(R.string.switcher_transition_instant_none),
-                        AppLaunchTransitionMode.FADE to
-                            stringResource(R.string.switcher_transition_fade),
-                        AppLaunchTransitionMode.SLIDE_HORIZONTAL to
-                            stringResource(R.string.switcher_transition_slide_horizontal),
-                        AppLaunchTransitionMode.ZOOM_REVEAL to
-                            stringResource(R.string.switcher_transition_zoom_reveal),
                     )
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),

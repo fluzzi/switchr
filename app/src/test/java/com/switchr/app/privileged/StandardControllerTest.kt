@@ -1,10 +1,7 @@
 package com.switchr.app.privileged
 
-import com.switchr.app.R
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -230,22 +227,22 @@ class StandardControllerTest {
     @Test
     fun standardControllerAppliesInstantNoAnimationFlagAndPropagatesAllTransitionModes() {
         assertEquals(0x00010000, StandardController.NO_ANIMATION_FLAG)
+        assertEquals(
+            listOf(AppLaunchTransitionMode.SYSTEM_DEFAULT, AppLaunchTransitionMode.INSTANT_NONE),
+            AppLaunchTransitionMode.entries,
+        )
 
-        // Custom XML animation pairs resolve cleanly for FADE / SLIDE_HORIZONTAL / ZOOM_REVEAL only
-        assertNull(StandardController.resolveCustomAnimResPair(AppLaunchTransitionMode.SYSTEM_DEFAULT))
-        assertNull(StandardController.resolveCustomAnimResPair(AppLaunchTransitionMode.INSTANT_NONE))
-        assertEquals(
-            R.anim.switchr_fade_enter to R.anim.switchr_fade_exit,
-            StandardController.resolveCustomAnimResPair(AppLaunchTransitionMode.FADE),
-        )
-        assertEquals(
-            R.anim.switchr_slide_horizontal_enter to R.anim.switchr_slide_horizontal_exit,
-            StandardController.resolveCustomAnimResPair(AppLaunchTransitionMode.SLIDE_HORIZONTAL),
-        )
-        assertEquals(
-            R.anim.switchr_zoom_reveal_enter to R.anim.switchr_zoom_reveal_exit,
-            StandardController.resolveCustomAnimResPair(AppLaunchTransitionMode.ZOOM_REVEAL),
-        )
+        // Legacy custom presets and unknown/blank tokens decode silently to SYSTEM_DEFAULT
+        assertEquals(AppLaunchTransitionMode.SYSTEM_DEFAULT, AppLaunchTransitionMode.fromStorageName(null))
+        assertEquals(AppLaunchTransitionMode.SYSTEM_DEFAULT, AppLaunchTransitionMode.fromStorageName(""))
+        assertEquals(AppLaunchTransitionMode.SYSTEM_DEFAULT, AppLaunchTransitionMode.fromStorageName("   "))
+        assertEquals(AppLaunchTransitionMode.SYSTEM_DEFAULT, AppLaunchTransitionMode.fromStorageName("FADE"))
+        assertEquals(AppLaunchTransitionMode.SYSTEM_DEFAULT, AppLaunchTransitionMode.fromStorageName("SLIDE_HORIZONTAL"))
+        assertEquals(AppLaunchTransitionMode.SYSTEM_DEFAULT, AppLaunchTransitionMode.fromStorageName("ZOOM_REVEAL"))
+        assertEquals(AppLaunchTransitionMode.SYSTEM_DEFAULT, AppLaunchTransitionMode.fromStorageName("UNKNOWN"))
+        assertEquals(AppLaunchTransitionMode.SYSTEM_DEFAULT, AppLaunchTransitionMode.fromStorageName("SYSTEM_DEFAULT"))
+        assertEquals(AppLaunchTransitionMode.INSTANT_NONE, AppLaunchTransitionMode.fromStorageName("INSTANT_NONE"))
+        assertEquals(AppLaunchTransitionMode.INSTANT_NONE, AppLaunchTransitionMode.fromStorageName("  INSTANT_NONE  "))
 
         for (mode in AppLaunchTransitionMode.entries) {
             val expectedSingle = if (mode == AppLaunchTransitionMode.INSTANT_NONE) {
@@ -333,10 +330,9 @@ class StandardControllerTest {
             )
         }
 
-        assertNotNull(StandardController.resolveCustomAnimResPair(AppLaunchTransitionMode.FADE))
         assertEquals(
             LaunchAppResult.NotFound("com.missing.app"),
-            appController.launchApp("com.missing.app", AppLaunchTransitionMode.FADE),
+            appController.launchApp("com.missing.app", AppLaunchTransitionMode.SYSTEM_DEFAULT),
         )
         assertTrue(appController.launchApp("   ", AppLaunchTransitionMode.INSTANT_NONE) is LaunchAppResult.FailedSafe)
     }

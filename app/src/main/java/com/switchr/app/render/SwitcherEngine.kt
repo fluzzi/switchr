@@ -1592,6 +1592,7 @@ class SwitcherStateMachine(
     private val debugTier1Provider: () -> String? = { null },
     private val debugTier2Provider: () -> String? = { null },
     private val gestureTraceSink: SwitcherGestureTraceSink? = null,
+    private val liveOriginIsHomeProvider: () -> Boolean = { false },
 ) {
     private val slidebarScrollEngine = SlidebarScrollEngine(scrollerPort)
     private val morphSpring = SpringValue1D(
@@ -1705,8 +1706,9 @@ class SwitcherStateMachine(
         )
 
         val rawLiveFg = liveForegroundPackageProvider()?.trim()?.takeIf { it.isNotEmpty() }
+        val confirmedLiveHome = rawLiveFg == null && liveOriginIsHomeProvider()
         val snapshotFg = mruSnapshot.currentExternalForegroundPackage
-        val effectiveFg = rawLiveFg ?: snapshotFg
+        val effectiveFg = if (confirmedLiveHome) null else (rawLiveFg ?: snapshotFg)
         val reconciledItems = MruListCombiner.reconcileItemsForLiveForeground(
             snapshotItems = mruSnapshot.itemsForEdge(edge),
             snapshotForegroundPackage = snapshotFg,
@@ -1717,8 +1719,8 @@ class SwitcherStateMachine(
         )
         gestureItems = reconciledItems
         originForegroundPackage = effectiveFg
-        originIsHome = effectiveFg != null && effectiveFg in homePackages
-        val quickSwitchIsStale = rawLiveFg != null && rawLiveFg != snapshotFg
+        originIsHome = confirmedLiveHome || (effectiveFg != null && effectiveFg in homePackages)
+        val quickSwitchIsStale = confirmedLiveHome || (rawLiveFg != null && rawLiveFg != snapshotFg)
         val effectiveQuickSwitchTarget = if (quickSwitchIsStale) null else mruSnapshot.quickSwitchTarget
         selectedIndex = resolveInitialSelectedIndex(
             items = reconciledItems,
@@ -3112,6 +3114,13 @@ internal class SwitcherSessionCoordinator(
     private val debugTier1Provider: () -> String? = { null },
     private val debugTier2Provider: () -> String? = { null },
     private val gestureTraceSink: SwitcherGestureTraceSink? = null,
+    private val liveOriginIsHomeProvider: () -> Boolean = { false },
+    private val onLaunchAttemptConfirmed: (
+        primaryPackage: String,
+        secondaryPackage: String?,
+        attemptStartedAtUptimeMs: Long,
+    ) -> Unit = { _, _, _ -> },
+    private val onGlobalHomeConfirmed: (attemptStartedAtUptimeMs: Long) -> Unit = {},
 ) {
     private val gestureGeneration = AtomicLong(0L)
     @Volatile
@@ -3193,6 +3202,7 @@ internal class SwitcherSessionCoordinator(
         debugTier1Provider = debugTier1Provider,
         debugTier2Provider = debugTier2Provider,
         gestureTraceSink = gestureTraceSink,
+        liveOriginIsHomeProvider = liveOriginIsHomeProvider,
     )
 
     private var activeTargetZone: SwipeTargetZone? = null
@@ -3524,11 +3534,18 @@ internal class SwitcherSessionCoordinator(
         val transitionMode = currentConfig.appLaunchTransitionMode
         actionExecutor.enqueue {
             if (isTornDown || !isSessionStillValid()) return@enqueue
+            val attemptUptimeMs = clock.nowUptimeMs()
             try {
                 if (originIsHome) {
-                    actionCoordinator.performSystemAction(SystemGlobalAction.HOME)
+                    val res = actionCoordinator.performSystemAction(SystemGlobalAction.HOME)
+                    if (res is SystemActionResult.Performed) {
+                        onGlobalHomeConfirmed(attemptUptimeMs)
+                    }
                 } else if (!originForegroundPackage.isNullOrBlank()) {
-                    actionCoordinator.switchToApp(originForegroundPackage, transitionMode)
+                    val res = actionCoordinator.switchToApp(originForegroundPackage, transitionMode)
+                    if (res is LaunchAppResult.Launched) {
+                        onLaunchAttemptConfirmed(originForegroundPackage, null, attemptUptimeMs)
+                    }
                 }
             } catch (e: Exception) {
                 onErrorLogger("Live switch cancel rollback failed", e)
@@ -3550,27 +3567,52 @@ internal class SwitcherSessionCoordinator(
             is SwitcherCommitAction.QuickFlip -> {
                 actionExecutor.enqueue {
                     if (isTornDown || !isSessionStillValid()) return@enqueue
-                    try {
+                    val attemptUptimeMs = clock.nowUptimeMs()
+                    val launchRes = try {
                         actionCoordinator.switchToItem(action.targetItem, transitionMode)
                     } catch (e: Exception) {
                         onErrorLogger("QuickFlip launch failed for ${action.targetItem.packageName}", e)
+                        null
+                    }
+                    if (launchRes is LaunchAppResult.Launched) {
+                        onLaunchAttemptConfirmed(
+                            action.targetItem.packageName,
+                            action.targetItem.secondaryPackageName,
+                            attemptUptimeMs,
+                        )
                     }
                     recordSummary("QUICK_FLIP -> ${action.targetItem.packageName}")
                 }
             }
 
             is SwitcherCommitAction.LaunchItem -> {
+                val commitAtUptimeMs = clock.nowUptimeMs()
                 actionExecutor.enqueue {
                     if (isTornDown || !isSessionStillValid()) return@enqueue
                     val alreadyConfirmed = action.alreadyLiveSwitched &&
                         !action.item.isAppPair &&
                         confirmedLiveSwitchedGenPkg == (gen to action.item.packageName)
                     if (!alreadyConfirmed) {
-                        try {
+                        val attemptUptimeMs = clock.nowUptimeMs()
+                        val launchRes = try {
                             actionCoordinator.switchToItem(action.item, transitionMode)
                         } catch (e: Exception) {
                             onErrorLogger("LaunchItem failed for ${action.item.packageName}", e)
+                            null
                         }
+                        if (launchRes is LaunchAppResult.Launched) {
+                            onLaunchAttemptConfirmed(
+                                action.item.packageName,
+                                action.item.secondaryPackageName,
+                                attemptUptimeMs,
+                            )
+                        }
+                    } else {
+                        onLaunchAttemptConfirmed(
+                            action.item.packageName,
+                            null,
+                            commitAtUptimeMs,
+                        )
                     }
                     recordSummary(
                         if (alreadyConfirmed) {
@@ -3607,11 +3649,15 @@ internal class SwitcherSessionCoordinator(
             is SwitcherCommitAction.GlobalAction -> {
                 actionExecutor.enqueue {
                     if (isTornDown || !isSessionStillValid()) return@enqueue
+                    val attemptUptimeMs = clock.nowUptimeMs()
                     val res = try {
                         actionCoordinator.performSystemAction(action.action)
                     } catch (e: Exception) {
                         onErrorLogger("GlobalAction ${action.action.name} failed", e)
                         SystemActionResult.UnsupportedOrRejected(action.action)
+                    }
+                    if (action.action == SystemGlobalAction.HOME && res is SystemActionResult.Performed) {
+                        onGlobalHomeConfirmed(attemptUptimeMs)
                     }
                     val suffix = if (res is SystemActionResult.Performed) "OK" else res.javaClass.simpleName
                     recordSummary("GLOBAL(${action.action.name}) -> $suffix")

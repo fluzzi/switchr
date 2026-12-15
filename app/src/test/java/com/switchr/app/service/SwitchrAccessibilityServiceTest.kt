@@ -75,6 +75,7 @@ import com.switchr.app.trigger.EdgeTriggerOverlayCoordinator
 import com.switchr.app.trigger.EdgeTriggerPersistenceSnapshot
 import com.switchr.app.trigger.EdgeTriggerRuntimeHub
 import com.switchr.app.trigger.ExtendedBackDelegationMode
+import com.switchr.app.trigger.ForegroundResolutionCoordinator
 import com.switchr.app.trigger.ObservedWindow
 import com.switchr.app.trigger.OverlayApplyOutcome
 import com.switchr.app.trigger.OverlayStripPlatformBridge
@@ -84,6 +85,7 @@ import com.switchr.app.trigger.SwipeTargetZone
 import com.switchr.app.trigger.VerticalHitZone
 import com.switchr.app.trigger.WindowEnvironmentSnapshot
 import com.switchr.app.trigger.WindowKind
+import com.switchr.app.trigger.WindowPackageTracker
 import com.switchr.app.trigger.WindowSnapshotAnalyzer
 import java.lang.reflect.Modifier
 import java.util.IdentityHashMap
@@ -1766,5 +1768,671 @@ class SwitchrAccessibilityServiceTest {
             SwitchrAccessibilityService.clearDebugTrace()
             SwitchrAccessibilityService.switcherRuntimeHub.publishConfig(SwitcherConfig())
         }
+    }
+
+    @Test
+    fun threeLayerPipelineEliminatesPixel9SilentResumeRaceAndPhantomClosesWithAuditCounterexamples() = runTest {
+        val ownPkg = "com.switchr.app"
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val whatsappPkg = "com.whatsapp"
+        val twitterPkg = "com.twitter.android"
+        val chromePkg = "com.android.chrome"
+        val sshPkg = "com.server.auditor.ssh.client"
+        val telegramPkg = "org.telegram.messenger"
+        val knownNonApps = setOf(WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE, "com.google.android.inputmethod.latin")
+        val homePkgs = setOf(homePkg)
+        val knownValid = setOf(homePkg, whatsappPkg, twitterPkg, chromePkg, sshPkg, telegramPkg)
+        val screen = ScreenRect(0, 0, 1080, 2424)
+        val strip = ScreenRect(0, 500, 53, 1000)
+
+        val engine = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = object : LaunchableAppCatalog {
+                override fun queryLaunchableApps(): CatalogSnapshot = CatalogSnapshot(
+                    mapOf(
+                        whatsappPkg to LaunchableAppInfo(whatsappPkg, label = "WhatsApp"),
+                        twitterPkg to LaunchableAppInfo(twitterPkg, label = "X"),
+                        chromePkg to LaunchableAppInfo(chromePkg, label = "Chrome"),
+                        sshPkg to LaunchableAppInfo(sshPkg, label = "Termius"),
+                        telegramPkg to LaunchableAppInfo(telegramPkg, label = "Telegram"),
+                    ),
+                )
+            },
+            imeResolver = object : ImePackageResolver {
+                override fun queryImePackages(): Set<String> = emptySet()
+            },
+            homeResolver = object : com.switchr.app.mru.HomePackageResolver {
+                override fun queryHomePackages(): Set<String> = homePkgs
+            },
+            usageStatsGateway = object : UsageStatsGateway {
+                override fun checkPermission(): UsageStatsPermissionState = UsageStatsPermissionState.DENIED
+                override fun queryResumeEvents(beginEpochMs: Long, endEpochMs: Long): List<UsageResumeEvent> = emptyList()
+            },
+            persistence = object : MruPersistenceStore {
+                var persisted = MruPersistedState()
+                override suspend fun readState(): MruPersistedState = persisted
+                override suspend fun writeState(state: MruPersistedState) { persisted = state }
+                override suspend fun writeMruEntries(entries: List<MruEntry>) {
+                    persisted = persisted.copy(mruEntries = entries)
+                }
+            },
+            engineScope = backgroundScope,
+        )
+        engine.hydrate()
+
+        val tracker = WindowPackageTracker()
+        val fgCoord = ForegroundResolutionCoordinator(windowTracker = tracker)
+        var nowMs = 10_000L
+        var latestWindows: List<ObservedWindow> = emptyList()
+        var currentHomePackages: Set<String> = homePkgs
+        var shizukuSnap = RunningTasksSnapshot()
+        var shizukuInvalidations = 0
+        var lastHomeDispatched: Pair<Boolean, Long>? = null
+        val launchedCalls = mutableListOf<Pair<String, Boolean>>()
+        var failNextLaunch = false
+        var globalHomeSuccess = true
+
+        val privCtrl = object : PrivilegedController {
+            override val capabilityState: PrivilegedCapabilityState = PrivilegedCapabilityState.ShizukuReady
+            override val isForceCloseSupported: Boolean = true
+            override fun launchApp(packageName: String): LaunchAppResult {
+                if (failNextLaunch) {
+                    failNextLaunch = false
+                    return LaunchAppResult.FailedSafe(packageName, "simulated_failure")
+                }
+                launchedCalls += packageName to false
+                return LaunchAppResult.Launched(true)
+            }
+            override fun launchAppAdjacent(packageName: String): LaunchAppResult {
+                launchedCalls += packageName to true
+                return LaunchAppResult.Launched(true)
+            }
+            override fun notifyForegroundIsHome(isHome: Boolean, uptimeMs: Long) {
+                lastHomeDispatched = isHome to uptimeMs
+            }
+            override fun invalidateRunningTasksCache() {
+                shizukuInvalidations++
+                shizukuSnap = shizukuSnap.copy(topTaskPackage = null, isTopTaskVisible = false)
+            }
+            override fun queryRunningPackages(): Set<String> = shizukuSnap.runningPackages
+            override fun queryRunningTasksSnapshot(): RunningTasksSnapshot = shizukuSnap
+            override fun closeApp(packageName: String, taskId: Int?): CloseAppResult = CloseAppResult.Closed(true)
+        }
+
+        val scheduledTimers = linkedMapOf<TimerToken, Long>()
+        val timerScheduler = object : GestureTimerScheduler {
+            override fun scheduleAt(token: TimerToken, uptimeMs: Long) { scheduledTimers[token] = uptimeMs }
+            override fun cancel(token: TimerToken) { scheduledTimers.remove(token) }
+            override fun cancelAll() { scheduledTimers.clear() }
+        }
+        val frameDriver = object : FrameClockDriver {
+            override var isRunning: Boolean = false
+            override fun start(callback: FrameTickCallback) { isRunning = true }
+            override fun stop() { isRunning = false }
+        }
+        val renderer = NoOpSwitcherRenderer()
+        val actionCoord = AppSwitcherActionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            globalActionPerformer = { act ->
+                if (act == SystemGlobalAction.HOME) globalHomeSuccess else true
+            },
+            privilegedController = privCtrl,
+        )
+
+        fun liveFg(): String? {
+            val fgState = fgCoord.state
+            return resolveLiveExternalForegroundPackage(
+                currentForegroundPackage = fgState.currentForegroundPackage,
+                shizukuTopTaskPackage = shizukuSnap.topTaskPackage,
+                mruExternalForegroundPackage = engine.state.value.currentExternalForegroundPackage,
+                ownPackageName = ownPkg,
+                knownNonAppPackages = knownNonApps,
+                tier1UpdatedAtUptimeMs = fgState.tier1UpdatedAtUptimeMs,
+                shizukuCapturedAtUptimeMs = shizukuSnap.capturedAtUptimeMs,
+                shizukuTopTaskIsVisible = shizukuSnap.isTopTaskVisible,
+                pendingLaunch = fgState.pendingLaunch,
+                nowUptimeMs = nowMs,
+                tier1IsConfirmedHomeWithoutPackage = fgState.isConfirmedHomeWithoutPackage,
+            )
+        }
+
+        fun liveOriginIsHome(): Boolean {
+            val fgState = fgCoord.state
+            val tier2VisibleAndNewer = shizukuSnap.isTopTaskVisible &&
+                normalizeTier2ShizukuForeground(shizukuSnap.topTaskPackage, ownPkg, knownNonApps) != null &&
+                shizukuSnap.capturedAtUptimeMs > fgState.tier1UpdatedAtUptimeMs
+            return fgState.isConfirmedHomeWithoutPackage &&
+                fgState.currentForegroundPackage == null &&
+                !tier2VisibleAndNewer
+        }
+
+        suspend fun onWinEvent(windowId: Int, pkg: String?, windows: List<ObservedWindow>) {
+            latestWindows = windows
+            val outcome = fgCoord.onWindowStateChanged(
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                eventWindowId = windowId,
+                eventPackageName = pkg,
+                windows = windows,
+                knownNonAppPackages = knownNonApps,
+                ownPackageName = ownPkg,
+                knownValidForegroundPackages = knownValid,
+                homePackages = currentHomePackages,
+                nowUptimeMs = nowMs,
+            )
+            if (outcome.shouldNotifyHomeState) {
+                privCtrl.notifyForegroundIsHome(outcome.packageName != null && outcome.packageName in currentHomePackages, nowMs)
+            }
+            if (outcome.shouldPropagateToMru) {
+                engine.enqueueWindowStateChanged(
+                    WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                    windowId,
+                    pkg,
+                    observedWindows = windows,
+                    dynamicImePackages = knownNonApps,
+                )
+                engine.awaitEventQueueIdle()
+            }
+            if (outcome.enteredOwnOrHome) {
+                privCtrl.invalidateRunningTasksCache()
+            }
+        }
+
+        fun onWindowsChanged(windows: List<ObservedWindow>): Boolean {
+            latestWindows = windows
+            val outcome = fgCoord.reconcileFromObservedWindows(
+                windows = windows,
+                nowUptimeMs = nowMs,
+                ownPackageName = ownPkg,
+                homePackages = currentHomePackages,
+                knownNonAppPackages = knownNonApps,
+                knownValidForegroundPackages = knownValid,
+            ) ?: return false
+            privCtrl.notifyForegroundIsHome(outcome.nextForeground in currentHomePackages, nowMs)
+            if (outcome.enteredOwnOrHome) {
+                privCtrl.invalidateRunningTasksCache()
+            }
+            if (outcome.nextForeground != ownPkg) {
+                engine.enqueueWindowStateChanged(
+                    WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                    outcome.windowId,
+                    outcome.nextForeground,
+                    observedWindows = windows,
+                    dynamicImePackages = knownNonApps,
+                )
+            }
+            return true
+        }
+
+        fun handleLaunchConfirmed(primary: String, secondary: String?, startedAt: Long) {
+            val outcome = fgCoord.onLaunchConfirmed(
+                primaryPackage = primary,
+                secondaryPackage = secondary,
+                launchStartedAtUptimeMs = startedAt,
+                confirmedAtUptimeMs = nowMs,
+                currentWindows = latestWindows,
+                ownPackageName = ownPkg,
+            )
+            if (outcome != null) {
+                privCtrl.notifyForegroundIsHome(false, outcome.confirmedAtUptimeMs)
+                outcome.mruPrimaryPackage?.let {
+                    engine.enqueueWindowStateChanged(
+                        WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, -1, it,
+                        observedWindows = emptyList(), dynamicImePackages = knownNonApps,
+                    )
+                }
+                outcome.mruSecondaryPackage?.let {
+                    engine.enqueueWindowStateChanged(
+                        WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, -1, it,
+                        observedWindows = emptyList(), dynamicImePackages = knownNonApps,
+                    )
+                }
+            }
+            privCtrl.invalidateRunningTasksCache()
+        }
+
+        fun handleGlobalHomeConfirmed(startedAt: Long) {
+            val outcome = fgCoord.onGlobalHomeConfirmed(
+                homePackage = currentHomePackages.firstOrNull(),
+                attemptStartedAtUptimeMs = startedAt,
+                confirmedAtUptimeMs = nowMs,
+                currentWindows = latestWindows,
+            )
+            if (outcome != null) {
+                privCtrl.notifyForegroundIsHome(true, outcome.confirmedAtUptimeMs)
+                engine.enqueueHomeForeground(outcome.resolvedHomePackage)
+            }
+            privCtrl.invalidateRunningTasksCache()
+        }
+
+        val switcherHub = SwitcherRuntimeHub().apply {
+            publishConfig(SwitcherConfig(quickFlipEnabled = false, liveSwitchingEnabled = false))
+        }
+        val coord = SwitcherSessionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            renderer = renderer,
+            actionCoordinator = actionCoord,
+            triggerRuntimeHub = EdgeTriggerRuntimeHub(ownPackageName = ownPkg),
+            switcherRuntimeHub = switcherHub,
+            clock = SwitcherClock { nowMs },
+            timerScheduler = timerScheduler,
+            frameClockDriver = frameDriver,
+            hapticPerformer = {},
+            scrollerPort = DeterministicInertialScroller(SwitcherClock { nowMs }),
+            onDelegatedBack = { true },
+            mruSnapshotProvider = { engine.state.value },
+            homePackagesProvider = { currentHomePackages },
+            actionExecutor = SwitcherActionExecutor.INLINE,
+            ownPackageName = ownPkg,
+            liveForegroundPackageProvider = { liveFg() },
+            onGestureStarted = {
+                onWindowsChanged(latestWindows)
+            },
+            liveOriginIsHomeProvider = { liveOriginIsHome() },
+            onLaunchAttemptConfirmed = { p, s, at -> handleLaunchConfirmed(p, s, at) },
+            onGlobalHomeConfirmed = { at -> handleGlobalHomeConfirmed(at) },
+        )
+
+        fun openSlideAndReadOffered(): String {
+            assertTrue(
+                coord.onEdgeTouch(
+                    EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+                    10f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+                ),
+            )
+            nowMs += 30L
+            coord.onEdgeTouch(
+                EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+                320f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+            )
+            return renderer.currentState.items[renderer.currentState.selectedIndex].packageName
+        }
+
+        fun commitSlide() {
+            nowMs += 20L
+            coord.onEdgeTouch(
+                EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP,
+                320f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+            )
+        }
+
+        fun cancelSlide() {
+            nowMs += 20L
+            coord.onEdgeTouch(
+                EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+                150f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+            )
+            nowMs += 10L
+            coord.onEdgeTouch(
+                EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP,
+                150f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+            )
+        }
+
+        // --- A. Sequence #37, #43, #45, #87 + #66-#81 (silent resume via TYPE_WINDOWS_CHANGED) ---
+        val launcherWin = ObservedWindow(47500, WindowKind.APPLICATION, screen, isActive = true)
+        onWinEvent(47500, homePkg, listOf(launcherWin))
+
+        // #37 starting window WhatsApp (winId=47516 missing) -> accepted; real winId=47517 appears on TYPE_WINDOWS_CHANGED -> auto-bound!
+        nowMs += 100L
+        onWinEvent(47516, whatsappPkg, listOf(launcherWin))
+        assertEquals(whatsappPkg, fgCoord.state.currentForegroundPackage)
+        val whatsappWin = ObservedWindow(47517, WindowKind.APPLICATION, screen, isActive = true)
+        nowMs += 60L
+        assertFalse(onWindowsChanged(listOf(whatsappWin))) // already whatsappPkg, binds 47517 -> com.whatsapp silently!
+        assertEquals(whatsappPkg, tracker.packageForApplicationWindow(47517))
+
+        // #43 starting window Twitter (winId=47518 missing) -> accepted; real winId=47520 appears
+        nowMs += 100L
+        onWinEvent(47500, homePkg, listOf(launcherWin))
+        nowMs += 50L
+        onWinEvent(47518, twitterPkg, listOf(launcherWin))
+        val twitterWin = ObservedWindow(47520, WindowKind.APPLICATION, screen, isActive = true)
+        nowMs += 60L
+        onWindowsChanged(listOf(twitterWin))
+        assertEquals(twitterPkg, tracker.packageForApplicationWindow(47520))
+
+        // #45 phantom close of WhatsApp winId=47517 while Twitter winId=47520 is active -> REJECTED! Twitter preserved!
+        nowMs += 40L
+        onWinEvent(47517, whatsappPkg, listOf(twitterWin))
+        assertEquals(twitterPkg, fgCoord.state.currentForegroundPackage)
+        assertEquals(twitterPkg, engine.state.value.currentExternalForegroundPackage)
+
+        // #66-#81: User commits WhatsApp from Twitter; Android emits only overlay ownPkg close + TYPE_WINDOWS_CHANGED(47517)
+        assertEquals(whatsappPkg, openSlideAndReadOffered())
+        commitSlide()
+        engine.awaitEventQueueIdle()
+        assertEquals(whatsappPkg, fgCoord.state.currentForegroundPackage)
+        nowMs += 20L
+        onWinEvent(-1, ownPkg, listOf(whatsappWin))
+        nowMs += 40L
+        onWindowsChanged(listOf(whatsappWin))
+        assertEquals(whatsappPkg, fgCoord.state.currentForegroundPackage)
+        // Next gesture immediately offers Twitter (App_1), NEVER WhatsApp repeated!
+        assertEquals(twitterPkg, openSlideAndReadOffered())
+        cancelSlide()
+
+        // Variant of #66-#81 without TYPE_WINDOWS_CHANGED: tier1 lags behind, SHIZUKU_4B captured newer -> tier2 wins!
+        fgCoord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 47520, twitterPkg,
+            listOf(twitterWin), knownNonApps, ownPkg, knownValid, currentHomePackages, nowMs,
+        )
+        assertEquals(twitterPkg, fgCoord.state.currentForegroundPackage)
+        nowMs += 50L
+        shizukuSnap = RunningTasksSnapshot(
+            runningPackages = setOf(whatsappPkg, twitterPkg),
+            taskIdsByPackage = mapOf(whatsappPkg to 1, twitterPkg to 2),
+            topTaskPackage = whatsappPkg,
+            capturedAtUptimeMs = nowMs,
+            isTopTaskVisible = true,
+        )
+        assertEquals(whatsappPkg, liveFg())
+        assertEquals(twitterPkg, openSlideAndReadOffered())
+        cancelSlide()
+
+        // #87 phantom close of WhatsApp winId=47517 while MainActivity (47509) is active -> REJECTED!
+        nowMs += 50L
+        val mainWin = ObservedWindow(47509, WindowKind.APPLICATION, screen, isActive = true)
+        onWinEvent(47509, ownPkg, listOf(mainWin))
+        assertEquals(ownPkg, fgCoord.state.currentForegroundPackage)
+        nowMs += 30L
+        onWinEvent(47517, whatsappPkg, listOf(mainWin))
+        assertEquals(ownPkg, fgCoord.state.currentForegroundPackage)
+
+        // While on MainActivity (or Home), SHIZUKU_4B refresh with all external tasks visible=false (isTopTaskVisible=false)
+        // MUST NOT override MainActivity or demote App_0!
+        nowMs += 50L
+        shizukuSnap = RunningTasksSnapshot(
+            runningPackages = setOf(whatsappPkg, twitterPkg),
+            topTaskPackage = whatsappPkg,
+            capturedAtUptimeMs = nowMs,
+            isTopTaskVisible = false,
+        )
+        assertEquals(ownPkg, liveFg())
+
+        // --- B. Sequence #10-#12 (418 ms post-COMMIT race) ---
+        nowMs += 100L
+        val sshWin = ObservedWindow(47530, WindowKind.APPLICATION, screen, isActive = true)
+        onWinEvent(47530, sshPkg, listOf(sshWin))
+        nowMs += 100L
+        val chromeWin = ObservedWindow(47531, WindowKind.APPLICATION, screen, isActive = true)
+        onWinEvent(47531, chromePkg, listOf(chromeWin))
+        assertEquals(sshPkg, openSlideAndReadOffered())
+        commitSlide()
+        engine.awaitEventQueueIdle()
+        // At +30 ms outgoing Chrome window still visible in TYPE_WINDOWS_CHANGED -> suppressed, SSH kept!
+        nowMs += 30L
+        assertFalse(onWindowsChanged(listOf(chromeWin)))
+        assertEquals(sshPkg, fgCoord.state.currentForegroundPackage)
+        // At +418 ms (before WIN_EVENT at +431 ms and before SHIZUKU_4B): GESTURE_DOWN offers Chrome, NEVER SSH!
+        nowMs += 388L
+        assertEquals(chromePkg, openSlideAndReadOffered())
+        cancelSlide()
+        // Audit Counterexample 2: Delayed WIN_EVENT with matchingWindow != null of originPackage (chromeWin in preLaunchAppWindowIds)
+        nowMs += 20L
+        val suppressedOutcome = fgCoord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            47531,
+            chromePkg,
+            listOf(chromeWin),
+            knownNonApps,
+            ownPkg,
+            knownValid,
+            currentHomePackages,
+            nowMs,
+        )
+        assertEquals(WindowSnapshotAnalyzer.REASON_SUPPRESSED_PENDING_LAUNCH_ORIGIN, suppressedOutcome.reason)
+        assertFalse(suppressedOutcome.shouldPropagateToMru)
+        assertEquals(sshPkg, fgCoord.state.currentForegroundPackage)
+        assertEquals(sshPkg, engine.state.value.mruHistory.first().packageName)
+
+        // --- C. Audit Counterexample 1: LiveSwitch(App_1) -> LiveSwitch(App_2) -> late WIN_EVENT(App_1) -> COMMIT_LIVE(App_2) ---
+        nowMs += 2_000L
+        onWinEvent(47531, chromePkg, listOf(chromeWin))
+        engine.awaitEventQueueIdle()
+        switcherHub.publishConfig(SwitcherConfig(quickFlipEnabled = false, liveSwitchingEnabled = true))
+        coord.onSwitcherConfigUpdated(SwitcherConfig(quickFlipEnabled = false, liveSwitchingEnabled = true))
+
+        assertTrue(
+            coord.onEdgeTouch(
+                EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+                10f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+            ),
+        )
+        nowMs += 30L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            320f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        // LiveSwitch #1 -> App_1 (sshPkg)
+        nowMs = scheduledTimers[TimerToken.LIVE_SWITCH_DEBOUNCE]!!
+        coord.onTimerTick(TimerToken.LIVE_SWITCH_DEBOUNCE, nowMs)
+        // Shuffle to App_2 (whatsappPkg) via origin wall touch + detach
+        nowMs += 20L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            150f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        nowMs += 20L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            320f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        // LiveSwitch #2 -> App_2 (whatsappPkg)
+        nowMs = scheduledTimers[TimerToken.LIVE_SWITCH_DEBOUNCE]!!
+        coord.onTimerTick(TimerToken.LIVE_SWITCH_DEBOUNCE, nowMs)
+        // Delayed WIN_EVENT from preview #1 (sshPkg) arrives BEFORE finger release
+        nowMs += 40L
+        onWinEvent(47530, sshPkg, listOf(sshWin))
+        // Finger release COMMIT_LIVE(whatsappPkg) stamps commitAtUptimeMs NOW (> delayed WIN_EVENT) -> whatsappPkg confirmed!
+        nowMs += 25L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP,
+            320f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        engine.awaitEventQueueIdle()
+        assertEquals(whatsappPkg, fgCoord.state.currentForegroundPackage)
+        assertEquals(whatsappPkg, engine.state.value.mruHistory.first().packageName)
+
+        // --- D. Audit Counterexample 3: AppPair(primary, secondary) ---
+        nowMs += 2_000L
+        val pairStart = nowMs
+        // Simulate WIN_EVENT for primary arriving mid-launch before secondary completes!
+        nowMs += 5L
+        onWinEvent(47540, telegramPkg, listOf(ObservedWindow(47540, WindowKind.APPLICATION, screen, isActive = true)))
+        nowMs += 10L
+        val pairOutcome = fgCoord.onLaunchConfirmed(
+            primaryPackage = telegramPkg,
+            secondaryPackage = chromePkg,
+            launchStartedAtUptimeMs = pairStart,
+            confirmedAtUptimeMs = nowMs,
+            currentWindows = latestWindows,
+            ownPackageName = ownPkg,
+        )
+        assertTrue(pairOutcome != null)
+        assertEquals(chromePkg, pairOutcome!!.effectiveTarget)
+        assertEquals(telegramPkg, pairOutcome.mruPrimaryPackage)
+        assertEquals(chromePkg, pairOutcome.mruSecondaryPackage)
+        assertFalse(fgCoord.state.pendingLaunch!!.allowUnmappedWindowAutoBind)
+        pairOutcome.mruPrimaryPackage?.let {
+            engine.enqueueWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, -1, it)
+        }
+        pairOutcome.mruSecondaryPackage?.let {
+            engine.enqueueWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, -1, it)
+        }
+        engine.awaitEventQueueIdle()
+        assertEquals(listOf(chromePkg, telegramPkg), engine.state.value.mruHistory.take(2).map { it.packageName })
+        // Unmapped window in Split-Screen MUST NOT auto-bind while allowUnmappedWindowAutoBind == false
+        assertFalse(onWindowsChanged(listOf(ObservedWindow(47541, WindowKind.APPLICATION, screen, isActive = true))))
+        assertNull(tracker.packageForApplicationWindow(47541))
+
+        // --- E. Audit Counterexample 4: Silent GlobalAction(HOME) with known AND empty homePackages ---
+        // Case E1: homePackages known -> App_0 stays first, pendingLaunch cleared, 4B cache invalidated
+        nowMs += 100L
+        val invBeforeHome = shizukuInvalidations
+        val homeStart1 = nowMs
+        handleGlobalHomeConfirmed(homeStart1)
+        engine.awaitEventQueueIdle()
+        assertEquals(homePkg, fgCoord.state.currentForegroundPackage)
+        assertNull(fgCoord.state.pendingLaunch)
+        assertTrue(shizukuInvalidations > invBeforeHome)
+        assertEquals(chromePkg, openSlideAndReadOffered())
+        cancelSlide()
+
+        // Case E2: homePackages EMPTY -> currentForegroundPackage = null, isConfirmedHomeWithoutPackage = true,
+        //          outgoing preHomeAppWindowIds ignored in TYPE_WINDOWS_CHANGED, App_0 stays first (never demoted to App_1!)
+        currentHomePackages = emptySet()
+        nowMs += 100L
+        onWinEvent(47531, chromePkg, listOf(chromeWin))
+        engine.awaitEventQueueIdle()
+        assertEquals(chromePkg, fgCoord.state.currentForegroundPackage)
+        nowMs += 50L
+        handleGlobalHomeConfirmed(nowMs)
+        engine.awaitEventQueueIdle()
+        assertNull(fgCoord.state.currentForegroundPackage)
+        assertTrue(fgCoord.state.isConfirmedHomeWithoutPackage)
+        assertNull(engine.state.value.currentExternalForegroundPackage)
+        // 1-frame lag TYPE_WINDOWS_CHANGED still showing pre-Home chromeWin does NOT revert Home!
+        nowMs += 15L
+        assertFalse(onWindowsChanged(listOf(chromeWin)))
+        assertTrue(fgCoord.state.isConfirmedHomeWithoutPackage)
+        // Even with stale Tier 2 (older than Home), liveOriginIsHome keeps App_0 (chromePkg) offered first!
+        shizukuSnap = RunningTasksSnapshot(
+            runningPackages = setOf(chromePkg, telegramPkg),
+            topTaskPackage = chromePkg,
+            capturedAtUptimeMs = nowMs - 50L,
+            isTopTaskVisible = true,
+        )
+        assertEquals(chromePkg, openSlideAndReadOffered())
+        cancelSlide()
+
+        // Also with liveSwitchingEnabled=true on empty homePackages: dragging and cancelling invokes SystemGlobalAction.HOME rollback
+        val homeRollbacksBefore = shizukuInvalidations
+        switcherHub.publishConfig(SwitcherConfig(quickFlipEnabled = false, liveSwitchingEnabled = true))
+        coord.onSwitcherConfigUpdated(SwitcherConfig(quickFlipEnabled = false, liveSwitchingEnabled = true))
+        assertTrue(
+            coord.onEdgeTouch(
+                EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+                10f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+            ),
+        )
+        nowMs += 30L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            320f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        nowMs = scheduledTimers[TimerToken.LIVE_SWITCH_DEBOUNCE]!!
+        coord.onTimerTick(TimerToken.LIVE_SWITCH_DEBOUNCE, nowMs)
+        nowMs += 20L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            150f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        nowMs += 10L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP,
+            150f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        engine.awaitEventQueueIdle()
+        assertTrue(shizukuInvalidations > homeRollbacksBefore)
+        assertTrue(fgCoord.state.isConfirmedHomeWithoutPackage)
+        switcherHub.publishConfig(SwitcherConfig(quickFlipEnabled = false, liveSwitchingEnabled = false))
+        coord.onSwitcherConfigUpdated(SwitcherConfig(quickFlipEnabled = false, liveSwitchingEnabled = false))
+        currentHomePackages = homePkgs
+
+        // --- F. Additional counterexamples: failed launch, concurrent 3rd-app preemption, pre-IPC 4B race, TTL expiry, warm-resume liveness ---
+        // F1: Failed launch leaves state untouched
+        nowMs += 100L
+        onWinEvent(47531, chromePkg, listOf(chromeWin))
+        engine.awaitEventQueueIdle()
+        failNextLaunch = true
+        val beforeFailFg = fgCoord.state.currentForegroundPackage
+        val beforeFailMru = engine.state.value.mruHistory
+        assertEquals(telegramPkg, openSlideAndReadOffered())
+        commitSlide()
+        engine.awaitEventQueueIdle()
+        assertEquals(beforeFailFg, fgCoord.state.currentForegroundPackage)
+        assertEquals(beforeFailMru, engine.state.value.mruHistory)
+
+        // F2: Concurrent 3rd-app WIN_EVENT at t=launchStart+3ms before onLaunchConfirmed -> outcome == null, MruEngine NOT polluted
+        nowMs += 100L
+        val launchStartF2 = nowMs
+        nowMs += 3L
+        onWinEvent(47550, sshPkg, listOf(ObservedWindow(47550, WindowKind.APPLICATION, screen, isActive = true)))
+        engine.awaitEventQueueIdle()
+        nowMs += 2L
+        lastHomeDispatched = null
+        val staleOutcome = fgCoord.onLaunchConfirmed(
+            primaryPackage = whatsappPkg,
+            secondaryPackage = null,
+            launchStartedAtUptimeMs = launchStartF2,
+            confirmedAtUptimeMs = nowMs,
+            currentWindows = latestWindows,
+            ownPackageName = ownPkg,
+        )
+        assertNull(staleOutcome)
+        assertNull(lastHomeDispatched)
+        assertEquals(sshPkg, fgCoord.state.currentForegroundPackage)
+        assertEquals(sshPkg, engine.state.value.mruHistory.first().packageName)
+
+        // F3: Pre-IPC 4B query started at 1995 ms (before WIN_EVENT at 2000 ms), finished at 2040 ms -> 1995 < 2000 so Tier 1 wins!
+        assertEquals(
+            sshPkg,
+            resolveLiveExternalForegroundPackage(
+                currentForegroundPackage = sshPkg,
+                shizukuTopTaskPackage = chromePkg,
+                mruExternalForegroundPackage = chromePkg,
+                ownPackageName = ownPkg,
+                knownNonAppPackages = knownNonApps,
+                tier1UpdatedAtUptimeMs = 2_000L,
+                shizukuCapturedAtUptimeMs = 1_995L,
+                shizukuTopTaskIsVisible = true,
+            ),
+        )
+
+        // F4: Silent launch failure TTL expiration (>= 1_800 ms) restores originPackage via reconcileFromObservedWindows
+        nowMs += 100L
+        val originWin = ObservedWindow(47560, WindowKind.APPLICATION, screen, isActive = true)
+        onWinEvent(47560, chromePkg, listOf(originWin))
+        engine.awaitEventQueueIdle()
+        handleLaunchConfirmed(whatsappPkg, null, nowMs)
+        assertEquals(whatsappPkg, fgCoord.state.currentForegroundPackage)
+        nowMs += ForegroundResolutionCoordinator.DEFAULT_PENDING_LAUNCH_TTL_MS - 10L
+        assertFalse(onWindowsChanged(listOf(originWin))) // still inside TTL
+        nowMs += 20L // >= TTL
+        assertTrue(onWindowsChanged(listOf(originWin)))
+        engine.awaitEventQueueIdle()
+        assertEquals(chromePkg, fgCoord.state.currentForegroundPackage)
+
+        // F5: Warm-resume liveness proof: WIN_EVENT rejected by Regla 3A backfills tracker; subsequent TYPE_WINDOWS_CHANGED reconciles!
+        val warmWinId = 47570
+        val warmWin = ObservedWindow(warmWinId, WindowKind.APPLICATION, screen, isActive = true)
+        onWinEvent(warmWinId, telegramPkg, listOf(warmWin))
+        nowMs += 50L
+        onWinEvent(47560, chromePkg, listOf(originWin))
+        tracker.removePackage(telegramPkg) // remove mapping while keeping seenAppWindowIds
+        nowMs += 30L
+        // Rejected missing window still backfills unmapped windowId -> telegramPkg
+        val rejWarm = fgCoord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            warmWinId,
+            telegramPkg,
+            listOf(originWin),
+            knownNonApps,
+            ownPkg,
+            knownValid,
+            currentHomePackages,
+            nowMs,
+        )
+        assertEquals(WindowSnapshotAnalyzer.REASON_REJECTED_STALE_MISSING_WINDOW, rejWarm.reason)
+        assertEquals(telegramPkg, tracker.packageForApplicationWindow(warmWinId))
+        nowMs += 20L
+        assertTrue(onWindowsChanged(listOf(warmWin)))
+        engine.awaitEventQueueIdle()
+        assertEquals(telegramPkg, fgCoord.state.currentForegroundPackage)
+
+        coord.teardown()
+        engine.close()
     }
 }

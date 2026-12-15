@@ -24,6 +24,7 @@ class RunningTasksSnapshot private constructor(
     val taskIdsByPackage: Map<String, Int>,
     val topTaskPackage: String?,
     val capturedAtUptimeMs: Long,
+    val isTopTaskVisible: Boolean,
 ) {
     init {
         require(capturedAtUptimeMs >= 0L) {
@@ -40,11 +41,14 @@ class RunningTasksSnapshot private constructor(
         taskIdsByPackage: Map<String, Int> = this.taskIdsByPackage,
         topTaskPackage: String? = this.topTaskPackage,
         capturedAtUptimeMs: Long = this.capturedAtUptimeMs,
+        isTopTaskVisible: Boolean =
+            if (topTaskPackage != null && this.topTaskPackage == null) true else this.isTopTaskVisible,
     ): RunningTasksSnapshot = invoke(
         runningPackages = runningPackages,
         taskIdsByPackage = taskIdsByPackage,
         topTaskPackage = topTaskPackage,
         capturedAtUptimeMs = capturedAtUptimeMs,
+        isTopTaskVisible = isTopTaskVisible,
     )
 
     override fun equals(other: Any?): Boolean {
@@ -53,7 +57,8 @@ class RunningTasksSnapshot private constructor(
         return runningPackages == other.runningPackages &&
             taskIdsByPackage == other.taskIdsByPackage &&
             topTaskPackage == other.topTaskPackage &&
-            capturedAtUptimeMs == other.capturedAtUptimeMs
+            capturedAtUptimeMs == other.capturedAtUptimeMs &&
+            isTopTaskVisible == other.isTopTaskVisible
     }
 
     override fun hashCode(): Int {
@@ -61,12 +66,14 @@ class RunningTasksSnapshot private constructor(
         result = 31 * result + taskIdsByPackage.hashCode()
         result = 31 * result + (topTaskPackage?.hashCode() ?: 0)
         result = 31 * result + capturedAtUptimeMs.hashCode()
+        result = 31 * result + isTopTaskVisible.hashCode()
         return result
     }
 
     override fun toString(): String =
         "RunningTasksSnapshot(runningPackages=$runningPackages, taskIdsByPackage=$taskIdsByPackage, " +
-            "topTaskPackage=$topTaskPackage, capturedAtUptimeMs=$capturedAtUptimeMs)"
+            "topTaskPackage=$topTaskPackage, capturedAtUptimeMs=$capturedAtUptimeMs, " +
+            "isTopTaskVisible=$isTopTaskVisible)"
 
     companion object {
         operator fun invoke(
@@ -74,6 +81,7 @@ class RunningTasksSnapshot private constructor(
             taskIdsByPackage: Map<String, Int> = emptyMap(),
             topTaskPackage: String? = null,
             capturedAtUptimeMs: Long = 0L,
+            isTopTaskVisible: Boolean = topTaskPackage?.trim()?.isNotEmpty() == true,
         ): RunningTasksSnapshot {
             val normalizedPkgs = LinkedHashSet<String>(runningPackages.size)
             for (raw in runningPackages) {
@@ -88,11 +96,13 @@ class RunningTasksSnapshot private constructor(
                 normalizedTasks[t] = tid
             }
             val normalizedTop = topTaskPackage?.trim()?.takeIf { it.isNotEmpty() }
+            val effectiveTopVisible = normalizedTop != null && isTopTaskVisible
             return RunningTasksSnapshot(
                 runningPackages = java.util.Set.copyOf(normalizedPkgs),
                 taskIdsByPackage = java.util.Map.copyOf(normalizedTasks),
                 topTaskPackage = normalizedTop,
                 capturedAtUptimeMs = capturedAtUptimeMs,
+                isTopTaskVisible = effectiveTopVisible,
             )
         }
     }
@@ -101,9 +111,14 @@ class RunningTasksSnapshot private constructor(
 enum class AppLaunchTransitionMode {
     SYSTEM_DEFAULT,
     INSTANT_NONE,
-    FADE,
-    SLIDE_HORIZONTAL,
-    ZOOM_REVEAL,
+    ;
+
+    companion object {
+        fun fromStorageName(raw: String?): AppLaunchTransitionMode {
+            val token = raw?.trim().orEmpty()
+            return entries.firstOrNull { it.name == token } ?: SYSTEM_DEFAULT
+        }
+    }
 }
 
 enum class SystemBackSuppressionTarget {
@@ -214,6 +229,8 @@ interface PrivilegedController {
 
     fun queryRunningTasksSnapshot(): RunningTasksSnapshot =
         RunningTasksSnapshot(runningPackages = queryRunningPackages())
+
+    fun invalidateRunningTasksCache() {}
 
     fun closeApp(packageName: String, taskId: Int? = null): CloseAppResult
 

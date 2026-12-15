@@ -2875,11 +2875,30 @@ class SwitcherEngineTest {
             slidebarHomeButtonEnabled = false,
             thumbAnchorEnabled = false,
             swipeUpThresholdDp = 132f,
-            appLaunchTransitionMode = AppLaunchTransitionMode.SLIDE_HORIZONTAL,
+            appLaunchTransitionMode = AppLaunchTransitionMode.INSTANT_NONE,
         )
         val encoded = emptyPreferences().toMutablePreferences()
         SwitcherPreferencesCodec.writeConfig(encoded, custom)
         assertEquals(custom, SwitcherPreferencesCodec.decodeConfig(encoded))
+
+        // Backwards-compatible DataStore migration: retired custom presets ("FADE", "SLIDE_HORIZONTAL", "ZOOM_REVEAL")
+        // plus whitespace-padded INSTANT_NONE and unknown/blank values decode safely preserving all other fields
+        val migrationTokens = listOf(
+            "FADE" to AppLaunchTransitionMode.SYSTEM_DEFAULT,
+            "SLIDE_HORIZONTAL" to AppLaunchTransitionMode.SYSTEM_DEFAULT,
+            "ZOOM_REVEAL" to AppLaunchTransitionMode.SYSTEM_DEFAULT,
+            "  INSTANT_NONE  " to AppLaunchTransitionMode.INSTANT_NONE,
+            "" to AppLaunchTransitionMode.SYSTEM_DEFAULT,
+            "UNKNOWN_MODE" to AppLaunchTransitionMode.SYSTEM_DEFAULT,
+        )
+        for ((rawToken, expectedMode) in migrationTokens) {
+            val prefsForMigration = emptyPreferences().toMutablePreferences()
+            SwitcherPreferencesCodec.writeConfig(prefsForMigration, custom)
+            prefsForMigration[SwitcherPreferencesCodec.KEY_APP_LAUNCH_TRANSITION_MODE] = rawToken
+            val migrated = SwitcherPreferencesCodec.decodeConfig(prefsForMigration)
+            assertEquals("token='$rawToken'", expectedMode, migrated.appLaunchTransitionMode)
+            assertEquals(custom.copy(appLaunchTransitionMode = expectedMode), migrated)
+        }
 
         // Counterexample: corrupt DataStore values fall back cleanly preserving CANCEL/HOME/96dp/SYSTEM_DEFAULT
         val corrupt = mutablePreferencesOf(
@@ -3511,6 +3530,8 @@ class SwitcherEngineTest {
         val items = sampleItems(4)
         val snap = mruSnapshot(items, foreground = "com.app.item0", quickSwitchTarget = items[1])
         val coordRenderer = NoOpSwitcherRenderer()
+        val confirmedLaunches = mutableListOf<Triple<String, String?, Long>>()
+        val confirmedHomes = mutableListOf<Long>()
         val coord = SwitcherSessionCoordinator(
             sessionId = 1L,
             isSessionActive = { true },
@@ -3526,16 +3547,22 @@ class SwitcherEngineTest {
             onDelegatedBack = { true },
             mruSnapshotProvider = { snap },
             homePackagesProvider = { emptySet() },
+            onLaunchAttemptConfirmed = { primary, secondary, at ->
+                confirmedLaunches += Triple(primary, secondary, at)
+            },
+            onGlobalHomeConfirmed = { at ->
+                confirmedHomes += at
+            },
         )
         val strip = ScreenRect(0, 500, 53, 1600)
 
-        // 1. QuickFlip propagates FADE
-        val fadeCfg = SwitcherConfig(
+        // 1. QuickFlip propagates INSTANT_NONE and fires onLaunchAttemptConfirmed
+        val instantCfg = SwitcherConfig(
             quickFlipEnabled = true,
-            appLaunchTransitionMode = AppLaunchTransitionMode.FADE,
+            appLaunchTransitionMode = AppLaunchTransitionMode.INSTANT_NONE,
         )
-        h.switcherHub.publishConfig(fadeCfg)
-        coord.onSwitcherConfigUpdated(fadeCfg)
+        h.switcherHub.publishConfig(instantCfg)
+        coord.onSwitcherConfigUpdated(instantCfg)
         assertTrue(
             coord.onEdgeTouch(
                 EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
@@ -3546,17 +3573,18 @@ class SwitcherEngineTest {
             EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
             10f + dp(24f), 1200f, 1020L, strip, emptyList(), pixel9Screen, pixel9Density,
         )
+        h.clock.nowMs = 1040L
         coord.onEdgeTouch(
             EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP,
             10f + dp(24f), 1200f, 1040L, strip, emptyList(), pixel9Screen, pixel9Density,
         )
 
-        // 2. Commit LaunchItem propagates SLIDE_HORIZONTAL
-        val slideCfg = SwitcherConfig(
+        // 2. Commit LaunchItem propagates SYSTEM_DEFAULT and fires onLaunchAttemptConfirmed
+        val defaultCfg = SwitcherConfig(
             quickFlipEnabled = false,
-            appLaunchTransitionMode = AppLaunchTransitionMode.SLIDE_HORIZONTAL,
+            appLaunchTransitionMode = AppLaunchTransitionMode.SYSTEM_DEFAULT,
         )
-        coord.onSwitcherConfigUpdated(slideCfg)
+        coord.onSwitcherConfigUpdated(defaultCfg)
         coord.onEdgeTouch(
             EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
             10f, 1200f, 2000L, strip, emptyList(), pixel9Screen, pixel9Density,
@@ -3565,18 +3593,19 @@ class SwitcherEngineTest {
             EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
             dp(120f), 1200f, 2020L, strip, emptyList(), pixel9Screen, pixel9Density,
         )
+        h.clock.nowMs = 2040L
         coord.onEdgeTouch(
             EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP,
             dp(120f), 1200f, 2040L, strip, emptyList(), pixel9Screen, pixel9Density,
         )
 
-        // 3. LiveSwitch + CancelRollback both propagate ZOOM_REVEAL
-        val liveZoomCfg = SwitcherConfig(
+        // 3. LiveSwitch does NOT fire onLaunchAttemptConfirmed mid-gesture; CancelRollback fires onGlobalHome/launch confirm
+        val liveInstantCfg = SwitcherConfig(
             quickFlipEnabled = false,
             liveSwitchingEnabled = true,
-            appLaunchTransitionMode = AppLaunchTransitionMode.ZOOM_REVEAL,
+            appLaunchTransitionMode = AppLaunchTransitionMode.INSTANT_NONE,
         )
-        coord.onSwitcherConfigUpdated(liveZoomCfg)
+        coord.onSwitcherConfigUpdated(liveInstantCfg)
         coord.onEdgeTouch(
             EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
             10f, 1200f, 3000L, strip, emptyList(), pixel9Screen, pixel9Density,
@@ -3587,17 +3616,111 @@ class SwitcherEngineTest {
         )
         h.clock.nowMs = 3020L + SwitcherStateMachine.LIVE_SWITCH_DEBOUNCE_MS
         h.timers.advanceAndFireDue(h.clock) { token, at -> coord.onTimerTick(token, at) }
+        assertEquals(2, confirmedLaunches.size)
+        h.clock.nowMs = 3200L
         coord.cancelAllActive()
+
+        // 4. GlobalAction(HOME) via Swipe Down fires onGlobalHomeConfirmed
+        h.clock.nowMs = 4000L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+            10f, 1200f, 4000L, strip, emptyList(), pixel9Screen, pixel9Density,
+        )
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            dp(120f), 1200f, 4020L, strip, emptyList(), pixel9Screen, pixel9Density,
+        )
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            dp(120f), pixel9Screen.height * 0.90f, 4040L, strip, emptyList(), pixel9Screen, pixel9Density,
+        )
+        h.clock.nowMs = 4060L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP,
+            dp(120f), pixel9Screen.height * 0.90f, 4060L, strip, emptyList(), pixel9Screen, pixel9Density,
+        )
 
         assertEquals(
             listOf(
-                "com.app.item1" to AppLaunchTransitionMode.FADE,
-                "com.app.item1" to AppLaunchTransitionMode.SLIDE_HORIZONTAL,
-                "com.app.item1" to AppLaunchTransitionMode.ZOOM_REVEAL,
-                "com.app.item0" to AppLaunchTransitionMode.ZOOM_REVEAL,
+                "com.app.item1" to AppLaunchTransitionMode.INSTANT_NONE,
+                "com.app.item1" to AppLaunchTransitionMode.SYSTEM_DEFAULT,
+                "com.app.item1" to AppLaunchTransitionMode.INSTANT_NONE,
+                "com.app.item0" to AppLaunchTransitionMode.INSTANT_NONE,
             ),
             h.launchedTransitions,
         )
+        assertEquals(
+            listOf(
+                Triple("com.app.item1", null, 1040L),
+                Triple("com.app.item1", null, 2040L),
+                Triple("com.app.item0", null, 3200L),
+            ),
+            confirmedLaunches,
+        )
+        assertEquals(listOf(4060L), confirmedHomes)
+
+        // 5. Counterexample: failed/missing launch does NOT fire onLaunchAttemptConfirmed
+        confirmedLaunches.clear()
+        confirmedHomes.clear()
+        val missingSnap = mruSnapshot(
+            listOf(item("com.missing.app", "Missing"), items[0]),
+            foreground = items[0].packageName,
+            quickSwitchTarget = item("com.missing.app", "Missing"),
+        )
+        val failH = Harness()
+        val failActionCoord = AppSwitcherActionCoordinator(
+            sessionId = 2L,
+            isSessionActive = { true },
+            globalActionPerformer = { false },
+            privilegedController = object : com.switchr.app.privileged.PrivilegedController {
+                override val capabilityState = com.switchr.app.privileged.PrivilegedCapabilityState.StandardOnly
+                override val isForceCloseSupported = false
+                override fun launchApp(packageName: String) =
+                    com.switchr.app.privileged.LaunchAppResult.NotFound(packageName)
+                override fun launchAppAdjacent(packageName: String) =
+                    com.switchr.app.privileged.LaunchAppResult.FailedSafe(packageName, "err")
+                override fun queryRunningPackages() = emptySet<String>()
+                override fun closeApp(packageName: String, taskId: Int?) =
+                    com.switchr.app.privileged.CloseAppResult.UnsupportedInStandardMode(packageName)
+            },
+        )
+        val failCoord = SwitcherSessionCoordinator(
+            sessionId = 2L,
+            isSessionActive = { true },
+            renderer = NoOpSwitcherRenderer(),
+            actionCoordinator = failActionCoord,
+            triggerRuntimeHub = failH.triggerHub,
+            switcherRuntimeHub = failH.switcherHub,
+            clock = failH.clock,
+            timerScheduler = failH.timers,
+            frameClockDriver = failH.frames,
+            hapticPerformer = {},
+            scrollerPort = failH.scroller,
+            onDelegatedBack = { true },
+            mruSnapshotProvider = { missingSnap },
+            homePackagesProvider = { emptySet() },
+            onLaunchAttemptConfirmed = { primary, secondary, at ->
+                confirmedLaunches += Triple(primary, secondary, at)
+            },
+            onGlobalHomeConfirmed = { at ->
+                confirmedHomes += at
+            },
+        )
+        failCoord.onSwitcherConfigUpdated(SwitcherConfig(quickFlipEnabled = true))
+        failCoord.onEdgeTouch(
+            EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+            10f, 1200f, 5000L, strip, emptyList(), pixel9Screen, pixel9Density,
+        )
+        failCoord.onEdgeTouch(
+            EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            10f + dp(24f), 1200f, 5020L, strip, emptyList(), pixel9Screen, pixel9Density,
+        )
+        failCoord.onEdgeTouch(
+            EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP,
+            10f + dp(24f), 1200f, 5040L, strip, emptyList(), pixel9Screen, pixel9Density,
+        )
+        assertTrue(confirmedLaunches.isEmpty())
+        assertTrue(confirmedHomes.isEmpty())
     }
 
     @Test
