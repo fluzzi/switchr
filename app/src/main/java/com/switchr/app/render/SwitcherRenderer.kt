@@ -62,6 +62,7 @@ class SwitcherConfig private constructor(
     val slidebarTextScale: Float,
     val swipeUpThresholdDp: Float,
     val appLaunchTransitionMode: AppLaunchTransitionMode,
+    val debugTracingEnabled: Boolean,
 ) {
     init {
         require(overlayOpacity.isFinite() && overlayOpacity in MIN_OVERLAY_OPACITY..MAX_OVERLAY_OPACITY) {
@@ -123,6 +124,7 @@ class SwitcherConfig private constructor(
         slidebarTextScale: Float = this.slidebarTextScale,
         swipeUpThresholdDp: Float = this.swipeUpThresholdDp,
         appLaunchTransitionMode: AppLaunchTransitionMode = this.appLaunchTransitionMode,
+        debugTracingEnabled: Boolean = this.debugTracingEnabled,
     ): SwitcherConfig = invoke(
         slidePreset = slidePreset,
         swipeDownAction = swipeDownAction,
@@ -145,6 +147,7 @@ class SwitcherConfig private constructor(
         slidebarTextScale = slidebarTextScale,
         swipeUpThresholdDp = swipeUpThresholdDp,
         appLaunchTransitionMode = appLaunchTransitionMode,
+        debugTracingEnabled = debugTracingEnabled,
     )
 
     override fun equals(other: Any?): Boolean {
@@ -170,7 +173,8 @@ class SwitcherConfig private constructor(
             slidebarItemScale == other.slidebarItemScale &&
             slidebarTextScale == other.slidebarTextScale &&
             swipeUpThresholdDp == other.swipeUpThresholdDp &&
-            appLaunchTransitionMode == other.appLaunchTransitionMode
+            appLaunchTransitionMode == other.appLaunchTransitionMode &&
+            debugTracingEnabled == other.debugTracingEnabled
     }
 
     override fun hashCode(): Int {
@@ -195,6 +199,7 @@ class SwitcherConfig private constructor(
         result = 31 * result + slidebarTextScale.hashCode()
         result = 31 * result + swipeUpThresholdDp.hashCode()
         result = 31 * result + appLaunchTransitionMode.hashCode()
+        result = 31 * result + debugTracingEnabled.hashCode()
         return result
     }
 
@@ -212,7 +217,8 @@ class SwitcherConfig private constructor(
             "slidebarMaxHeightFraction=$slidebarMaxHeightFraction, " +
             "slidebarItemScale=$slidebarItemScale, slidebarTextScale=$slidebarTextScale, " +
             "swipeUpThresholdDp=$swipeUpThresholdDp, " +
-            "appLaunchTransitionMode=$appLaunchTransitionMode)"
+            "appLaunchTransitionMode=$appLaunchTransitionMode, " +
+            "debugTracingEnabled=$debugTracingEnabled)"
 
     companion object {
         const val MIN_OVERLAY_OPACITY: Float = 0.40f
@@ -276,6 +282,7 @@ class SwitcherConfig private constructor(
             slidebarTextScale: Float = DEFAULT_SLIDEBAR_TEXT_SCALE,
             swipeUpThresholdDp: Float = DEFAULT_SWIPE_UP_THRESHOLD_DP,
             appLaunchTransitionMode: AppLaunchTransitionMode = AppLaunchTransitionMode.SYSTEM_DEFAULT,
+            debugTracingEnabled: Boolean = false,
         ): SwitcherConfig = SwitcherConfig(
             slidePreset = slidePreset,
             swipeDownAction = swipeDownAction,
@@ -298,6 +305,7 @@ class SwitcherConfig private constructor(
             slidebarTextScale = slidebarTextScale,
             swipeUpThresholdDp = swipeUpThresholdDp,
             appLaunchTransitionMode = appLaunchTransitionMode,
+            debugTracingEnabled = debugTracingEnabled,
         )
     }
 }

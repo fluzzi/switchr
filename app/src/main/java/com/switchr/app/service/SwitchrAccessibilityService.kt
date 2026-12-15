@@ -253,6 +253,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
     private var shizukuController: ShizukuController? = null
     private var actionChannel: Channel<() -> Unit>? = null
     private var privilegedRefreshFlow: MutableSharedFlow<Unit>? = null
+    private var sessionDebugTracer: ServiceDebugTracer? = null
     private var registeredLauncherApps: LauncherApps? = null
     private var launcherAppsCallback: LauncherApps.Callback? = null
     private val tempBoundsRect = Rect()
@@ -344,6 +345,20 @@ class SwitchrAccessibilityService : AccessibilityService() {
             onBufferOverflow = BufferOverflow.DROP_OLDEST,
         )
         privilegedRefreshFlow = localRefreshFlow
+
+        val localDebugTracer = ServiceDebugTracer(
+            hub = debugTraceHub,
+            clock = { SystemClock.uptimeMillis() },
+            logSink = { line -> Log.d(DEBUG_TAG, line) },
+            isSessionValid = { instanceSessionId == sessionId },
+        )
+        sessionDebugTracer = localDebugTracer
+
+        val tracingPrivilegedController = TracingPrivilegedController(
+            delegate = localPrivilegedController,
+            activeBackendProvider = { shizukuDiagnosticsState.value.activeBackend },
+            tracer = localDebugTracer,
+        )
 
         val rawGlobalActionPerformer = AndroidGlobalActionPerformer(this)
         val localActionCoordinator = AppSwitcherActionCoordinator(
@@ -443,6 +458,20 @@ class SwitchrAccessibilityService : AccessibilityService() {
                     }
                 }
             },
+            debugTier1Provider = {
+                normalizeTier1ExternalForeground(
+                    currentForegroundPackage = currentForegroundPackage,
+                    knownNonAppPackages = knownNonAppPackages,
+                )
+            },
+            debugTier2Provider = {
+                normalizeTier2ShizukuForeground(
+                    shizukuTopTaskPackage = shizukuController?.peekCachedRunningTasksSnapshot()?.topTaskPackage,
+                    ownPackageName = resolvedOwnPackage,
+                    knownNonAppPackages = knownNonAppPackages,
+                )
+            },
+            gestureTraceSink = localDebugTracer,
         )
         switcherCoordinator = localSwitcherCoordinator
 
@@ -505,11 +534,23 @@ class SwitchrAccessibilityService : AccessibilityService() {
             scope = scope,
             ioDispatcher = Dispatchers.IO,
             mruEngine = engine,
-            privilegedController = localPrivilegedController,
+            privilegedController = tracingPrivilegedController,
             diagnosticsFlow = shizukuDiagnosticsState,
             externalRefreshSignals = localRefreshFlow,
             isSessionValid = { instanceSessionId == sessionId },
         )
+        scope.launch {
+            var wasReady =
+                shizukuDiagnosticsState.value.capabilityState is PrivilegedCapabilityState.ShizukuReady
+            shizukuDiagnosticsState.collect { diag ->
+                if (instanceSessionId != sessionId) return@collect
+                val isReady = diag.capabilityState is PrivilegedCapabilityState.ShizukuReady
+                if (!isReady && wasReady) {
+                    tracingPrivilegedController.onCapabilityLeftReady(diag.activeBackend)
+                }
+                wasReady = isReady
+            }
+        }
 
         scope.launch {
             runtimeHub.configFlow.collect {
@@ -519,9 +560,18 @@ class SwitchrAccessibilityService : AccessibilityService() {
             }
         }
         scope.launch {
+            var prevTracingEnabled = false
             configRepo.state.collect { cfg ->
                 if (instanceSessionId == sessionId) {
+                    debugTraceHub.setEnabled(cfg.debugTracingEnabled)
                     localSwitcherCoordinator.onSwitcherConfigUpdated(cfg)
+                    if (!prevTracingEnabled &&
+                        cfg.debugTracingEnabled &&
+                        localPrivilegedController.capabilityState is PrivilegedCapabilityState.ShizukuReady
+                    ) {
+                        localRefreshFlow.tryEmit(Unit)
+                    }
+                    prevTracingEnabled = cfg.debugTracingEnabled
                 }
             }
         }
@@ -644,8 +694,9 @@ class SwitchrAccessibilityService : AccessibilityService() {
                     refreshKnownNonAppPackages()
                 }
             }
-            currentForegroundPackage = WindowSnapshotAnalyzer.resolveForegroundAppPackage(
-                currentForegroundPackage = currentForegroundPackage,
+            val prevFg = currentForegroundPackage
+            val resolution = WindowSnapshotAnalyzer.resolveForegroundAppPackageDetailed(
+                currentForegroundPackage = prevFg,
                 eventType = eventType,
                 eventWindowId = windowId,
                 eventPackageName = eventPackageName,
@@ -653,7 +704,20 @@ class SwitchrAccessibilityService : AccessibilityService() {
                 knownNonAppPackages = knownNonAppPackages,
                 ownPackageName = resolvedOwnPackage,
                 knownValidForegroundPackages = cachedValidForegroundPackages,
+                homePackages = cachedHomePackages,
             )
+            currentForegroundPackage = resolution.packageName
+            val activeTracer = sessionDebugTracer
+            if (activeTracer != null && activeTracer.isEnabled) {
+                activeTracer.recordWinEvent(
+                    eventPackageName = eventPackageName,
+                    eventWindowId = windowId,
+                    matchedWindowKind = resolution.matchedWindowKind,
+                    prevForeground = prevFg,
+                    nextForeground = resolution.packageName,
+                    reason = resolution.reason,
+                )
+            }
             val fgPkg = currentForegroundPackage
             shizukuController?.notifyForegroundIsHome(
                 isHome = fgPkg != null && fgPkg in cachedHomePackages,
@@ -966,6 +1030,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
         val shizukuToTeardown = shizukuController
         shizukuController = null
         privilegedRefreshFlow = null
+        sessionDebugTracer = null
         val channelToClose = actionChannel
         actionChannel = null
         mruEngine = null
@@ -994,6 +1059,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
     companion object {
         private const val TAG = "SwitchrA11yService"
         private const val MRU_TAG = "SwitchrMru"
+        private const val DEBUG_TAG = "SwitchrDebug"
         private const val DEFAULT_PACKAGE_NAME = "com.switchr.app"
 
         private val sessionCounter = AtomicLong(0L)
@@ -1011,7 +1077,12 @@ class SwitchrAccessibilityService : AccessibilityService() {
         internal val iconPackRuntimeHub = IconPackRuntimeHub()
         val iconPackState: StateFlow<IconPackRuntimeSnapshot> = iconPackRuntimeHub.stateFlow.asStateFlow()
 
-        internal val switcherRuntimeHub = SwitcherRuntimeHub()
+        internal val debugTraceHub = DebugTraceHub()
+        val debugTraceState: StateFlow<DebugTraceSnapshot> = debugTraceHub.stateFlow
+
+        internal val switcherRuntimeHub = SwitcherRuntimeHub(
+            onConfigChanged = { cfg -> debugTraceHub.setEnabled(cfg.debugTracingEnabled) },
+        )
         val switcherConfig: StateFlow<SwitcherConfig> = switcherRuntimeHub.configFlow.asStateFlow()
         val switcherTelemetry: StateFlow<SwitcherTelemetryState> = switcherRuntimeHub.telemetryFlow.asStateFlow()
         val privilegedCapabilityState: StateFlow<PrivilegedCapabilityState> =
@@ -1037,6 +1108,33 @@ class SwitchrAccessibilityService : AccessibilityService() {
         fun resetSwipeTelemetry() {
             runtimeHub.resetSwipeTelemetry()
         }
+
+        fun clearDebugTrace() {
+            debugTraceHub.clear()
+        }
+    }
+}
+
+internal fun normalizeTier1ExternalForeground(
+    currentForegroundPackage: String?,
+    knownNonAppPackages: Set<String>,
+): String? = currentForegroundPackage?.trim()?.takeIf { pkg ->
+    pkg.isNotEmpty() &&
+        pkg != WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE &&
+        pkg !in knownNonAppPackages
+}
+
+internal fun normalizeTier2ShizukuForeground(
+    shizukuTopTaskPackage: String?,
+    ownPackageName: String,
+    knownNonAppPackages: Set<String>,
+): String? {
+    val normalizedOwn = ownPackageName.trim()
+    return shizukuTopTaskPackage?.trim()?.takeIf { pkg ->
+        pkg.isNotEmpty() &&
+            pkg != normalizedOwn &&
+            pkg != WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE &&
+            pkg !in knownNonAppPackages
     }
 }
 
@@ -1047,24 +1145,22 @@ internal fun resolveLiveExternalForegroundPackage(
     ownPackageName: String,
     knownNonAppPackages: Set<String>,
 ): String? {
-    val normalizedOwn = ownPackageName.trim()
-    val tier1 = currentForegroundPackage?.trim()?.takeIf { pkg ->
-        pkg.isNotEmpty() &&
-            pkg != WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE &&
-            pkg !in knownNonAppPackages
-    }
+    val tier1 = normalizeTier1ExternalForeground(
+        currentForegroundPackage = currentForegroundPackage,
+        knownNonAppPackages = knownNonAppPackages,
+    )
     if (tier1 != null) {
         return tier1
     }
-    val tier2 = shizukuTopTaskPackage?.trim()?.takeIf { pkg ->
-        pkg.isNotEmpty() &&
-            pkg != normalizedOwn &&
-            pkg != WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE &&
-            pkg !in knownNonAppPackages
-    }
+    val tier2 = normalizeTier2ShizukuForeground(
+        shizukuTopTaskPackage = shizukuTopTaskPackage,
+        ownPackageName = ownPackageName,
+        knownNonAppPackages = knownNonAppPackages,
+    )
     if (tier2 != null) {
         return tier2
     }
+    val normalizedOwn = ownPackageName.trim()
     return mruExternalForegroundPackage?.trim()?.takeIf { pkg ->
         pkg.isNotEmpty() &&
             pkg != normalizedOwn &&

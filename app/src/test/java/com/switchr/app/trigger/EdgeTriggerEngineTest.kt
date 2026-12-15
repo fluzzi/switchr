@@ -1641,4 +1641,234 @@ class EdgeTriggerEngineTest {
             EdgeTriggerDiagnosticsState(delegatedBackSwipes = -1)
         }
     }
+
+    @Test
+    fun resolveForegroundAppPackageDetailedReportsAllReasonsAndMatchesLegacyParity() {
+        val ownPkg = "com.switchr.app"
+        val telegramPkg = "org.telegram.messenger"
+        val chromePkg = "com.android.chrome"
+        val gboardPkg = "com.google.android.inputmethod.latin"
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val transientPkg = "com.android.permissioncontroller"
+        val knownNonApps = setOf(WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE, gboardPkg)
+        val homePackages = setOf(homePkg)
+        val knownValid = setOf(telegramPkg, chromePkg, homePkg)
+
+        data class Case(
+            val name: String,
+            val currentFg: String?,
+            val eventType: Int,
+            val windowId: Int,
+            val eventPkg: String?,
+            val windows: List<ObservedWindow>,
+            val knownValidPkgs: Set<String>?,
+            val expectedPkg: String?,
+            val expectedReason: String,
+            val expectedKind: WindowKind?,
+        )
+
+        val appWin = ObservedWindow(id = 10, kind = WindowKind.APPLICATION, bounds = pixel9Portrait)
+        val imeWin = ObservedWindow(id = 20, kind = WindowKind.INPUT_METHOD, bounds = ScreenRect(0, 1500, 1080, 2424))
+        val overlayWin = ObservedWindow(id = 30, kind = WindowKind.ACCESSIBILITY_OVERLAY, bounds = pixel9Portrait)
+        val sysWin = ObservedWindow(id = 40, kind = WindowKind.SYSTEM, bounds = ScreenRect(0, 0, 1080, 120))
+
+        val cases = listOf(
+            Case(
+                name = "non window state changed event",
+                currentFg = telegramPkg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOWS_CHANGED_EVENT,
+                windowId = 10,
+                eventPkg = chromePkg,
+                windows = listOf(appWin),
+                knownValidPkgs = knownValid,
+                expectedPkg = telegramPkg,
+                expectedReason = WindowSnapshotAnalyzer.REASON_IGNORED_EVENT_TYPE,
+                expectedKind = null,
+            ),
+            Case(
+                name = "empty package name",
+                currentFg = telegramPkg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                windowId = 10,
+                eventPkg = "   ",
+                windows = listOf(appWin),
+                knownValidPkgs = knownValid,
+                expectedPkg = telegramPkg,
+                expectedReason = WindowSnapshotAnalyzer.REASON_IGNORED_EMPTY,
+                expectedKind = null,
+            ),
+            Case(
+                name = "systemui ignored even with app window",
+                currentFg = telegramPkg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                windowId = 10,
+                eventPkg = WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE,
+                windows = listOf(appWin),
+                knownValidPkgs = knownValid,
+                expectedPkg = telegramPkg,
+                expectedReason = WindowSnapshotAnalyzer.REASON_IGNORED_SYSTEM_UI,
+                expectedKind = null,
+            ),
+            Case(
+                name = "matching ime window ignored",
+                currentFg = telegramPkg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                windowId = 20,
+                eventPkg = gboardPkg,
+                windows = listOf(appWin, imeWin),
+                knownValidPkgs = knownValid,
+                expectedPkg = telegramPkg,
+                expectedReason = WindowSnapshotAnalyzer.REASON_IGNORED_NON_APP_WINDOW,
+                expectedKind = WindowKind.INPUT_METHOD,
+            ),
+            Case(
+                name = "matching accessibility overlay window ignored",
+                currentFg = telegramPkg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                windowId = 30,
+                eventPkg = ownPkg,
+                windows = listOf(appWin, overlayWin),
+                knownValidPkgs = knownValid,
+                expectedPkg = telegramPkg,
+                expectedReason = WindowSnapshotAnalyzer.REASON_IGNORED_NON_APP_WINDOW,
+                expectedKind = WindowKind.ACCESSIBILITY_OVERLAY,
+            ),
+            Case(
+                name = "matching system window ignored",
+                currentFg = telegramPkg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                windowId = 40,
+                eventPkg = gboardPkg,
+                windows = listOf(appWin, sysWin),
+                knownValidPkgs = knownValid,
+                expectedPkg = telegramPkg,
+                expectedReason = WindowSnapshotAnalyzer.REASON_IGNORED_NON_APP_WINDOW,
+                expectedKind = WindowKind.SYSTEM,
+            ),
+            Case(
+                name = "own package MainActivity with APPLICATION window accepted",
+                currentFg = telegramPkg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                windowId = 10,
+                eventPkg = ownPkg,
+                windows = listOf(appWin),
+                knownValidPkgs = knownValid,
+                expectedPkg = ownPkg,
+                expectedReason = WindowSnapshotAnalyzer.REASON_ACCEPTED_APP,
+                expectedKind = WindowKind.APPLICATION,
+            ),
+            Case(
+                name = "ime package opening real APPLICATION window accepted",
+                currentFg = telegramPkg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                windowId = 10,
+                eventPkg = gboardPkg,
+                windows = listOf(appWin),
+                knownValidPkgs = knownValid,
+                expectedPkg = gboardPkg,
+                expectedReason = WindowSnapshotAnalyzer.REASON_ACCEPTED_APP,
+                expectedKind = WindowKind.APPLICATION,
+            ),
+            Case(
+                name = "home launcher with APPLICATION window accepted as home",
+                currentFg = telegramPkg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                windowId = 10,
+                eventPkg = homePkg,
+                windows = listOf(appWin),
+                knownValidPkgs = knownValid,
+                expectedPkg = homePkg,
+                expectedReason = WindowSnapshotAnalyzer.REASON_ACCEPTED_HOME,
+                expectedKind = WindowKind.APPLICATION,
+            ),
+            Case(
+                name = "own package missing window rejected",
+                currentFg = telegramPkg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                windowId = 999,
+                eventPkg = ownPkg,
+                windows = listOf(appWin),
+                knownValidPkgs = knownValid,
+                expectedPkg = telegramPkg,
+                expectedReason = WindowSnapshotAnalyzer.REASON_REJECTED_OWN_MISSING_WINDOW,
+                expectedKind = null,
+            ),
+            Case(
+                name = "known non-app missing window rejected",
+                currentFg = telegramPkg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                windowId = -1,
+                eventPkg = gboardPkg,
+                windows = listOf(appWin),
+                knownValidPkgs = knownValid,
+                expectedPkg = telegramPkg,
+                expectedReason = WindowSnapshotAnalyzer.REASON_REJECTED_NON_APP,
+                expectedKind = null,
+            ),
+            Case(
+                name = "transient unlaunchable missing window rejected",
+                currentFg = telegramPkg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                windowId = -1,
+                eventPkg = transientPkg,
+                windows = listOf(appWin),
+                knownValidPkgs = knownValid,
+                expectedPkg = telegramPkg,
+                expectedReason = WindowSnapshotAnalyzer.REASON_REJECTED_UNLAUNCHABLE,
+                expectedKind = null,
+            ),
+            Case(
+                name = "known launchable app missing window accepted",
+                currentFg = telegramPkg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                windowId = -1,
+                eventPkg = chromePkg,
+                windows = emptyList(),
+                knownValidPkgs = knownValid,
+                expectedPkg = chromePkg,
+                expectedReason = WindowSnapshotAnalyzer.REASON_ACCEPTED_APP,
+                expectedKind = null,
+            ),
+            Case(
+                name = "home package missing window accepted as home",
+                currentFg = chromePkg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                windowId = -1,
+                eventPkg = homePkg,
+                windows = emptyList(),
+                knownValidPkgs = knownValid,
+                expectedPkg = homePkg,
+                expectedReason = WindowSnapshotAnalyzer.REASON_ACCEPTED_HOME,
+                expectedKind = null,
+            ),
+        )
+
+        for (c in cases) {
+            val detailed = WindowSnapshotAnalyzer.resolveForegroundAppPackageDetailed(
+                currentForegroundPackage = c.currentFg,
+                eventType = c.eventType,
+                eventWindowId = c.windowId,
+                eventPackageName = c.eventPkg,
+                windows = c.windows,
+                knownNonAppPackages = knownNonApps,
+                ownPackageName = ownPkg,
+                knownValidForegroundPackages = c.knownValidPkgs,
+                homePackages = homePackages,
+            )
+            val legacy = WindowSnapshotAnalyzer.resolveForegroundAppPackage(
+                currentForegroundPackage = c.currentFg,
+                eventType = c.eventType,
+                eventWindowId = c.windowId,
+                eventPackageName = c.eventPkg,
+                windows = c.windows,
+                knownNonAppPackages = knownNonApps,
+                ownPackageName = ownPkg,
+                knownValidForegroundPackages = c.knownValidPkgs,
+            )
+            assertEquals("packageName mismatch on ${c.name}", c.expectedPkg, detailed.packageName)
+            assertEquals("reason mismatch on ${c.name}", c.expectedReason, detailed.reason)
+            assertEquals("matchedWindowKind mismatch on ${c.name}", c.expectedKind, detailed.matchedWindowKind)
+            assertEquals("legacy parity mismatch on ${c.name}", legacy, detailed.packageName)
+        }
+    }
 }

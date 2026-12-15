@@ -253,4 +253,13 @@
     <string name="diag_bool_yes">Sí</string>
     <string name="diag_bool_no">No</string>
     <string name="diag_none">Ninguno</string>
+    <string name="diag_debug_trace_toggle">Modo Debug (Trazas Foreground/MRU)</string>
+    <string name="diag_debug_trace_hint">Solo en RAM (100 entradas) + Logcat SwitchrDebug. Sin red ni disco.</string>
+    <string name="diag_debug_trace_counters">Buffer: %1$d/100 • Total: %2$d • Descartadas: %3$d</string>
+    <string name="diag_debug_trace_empty_disabled">Modo Debug desactivado. Actívalo para capturar eventos en vivo.</string>
+    <string name="diag_debug_trace_empty_active">Esperando eventos de ventana, Shizuku 4B o gestos…</string>
+    <string name="diag_debug_trace_clip_label">Switchr Debug Trace</string>
+    <string name="diag_debug_trace_btn_copy">Copiar traza</string>
+    <string name="diag_debug_trace_copied_feedback">Traza copiada</string>
+    <string name="diag_debug_trace_btn_clear">Limpiar traza</string>
 </resources>

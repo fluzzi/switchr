@@ -1,11 +1,15 @@
 package com.switchr.app.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -51,7 +55,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -68,9 +74,11 @@ import com.switchr.app.mru.SystemGlobalAction
 import com.switchr.app.privileged.ShizukuDiagnosticsSnapshot
 import com.switchr.app.privileged.ShizukuPermissionStatus
 import com.switchr.app.render.SwitcherTelemetryState
+import com.switchr.app.service.DebugTraceSnapshot
 import com.switchr.app.trigger.EdgeTriggerConfig
 import com.switchr.app.trigger.EdgeTriggerDiagnosticsState
 import java.util.Locale
+import kotlinx.coroutines.delay
 
 private data class OverridePickerTarget(
     val app: LaunchableAppInfo,
@@ -107,6 +115,10 @@ fun IconPacksAndDiagnosticsScreen(
     onRerunBootstrap: () -> Unit,
     onQuickSwitch: () -> Unit,
     onDispatchGlobalAction: (SystemGlobalAction) -> Unit,
+    debugTracingEnabled: Boolean = false,
+    debugTraceSnapshot: DebugTraceSnapshot = DebugTraceSnapshot(),
+    onSetDebugTracingEnabled: (Boolean) -> Unit = {},
+    onClearDebugTrace: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var searchQuery by remember { mutableStateOf("") }
@@ -661,6 +673,151 @@ fun IconPacksAndDiagnosticsScreen(
                                     ) {
                                         Text(label)
                                     }
+                                }
+                            }
+
+                            HorizontalDivider()
+
+                            val traceContext = LocalContext.current
+                            val traceScrollState = rememberScrollState()
+                            val traceClipLabel = stringResource(R.string.diag_debug_trace_clip_label)
+                            var copiedRecently by remember { mutableStateOf(false) }
+
+                            LaunchedEffect(copiedRecently) {
+                                if (copiedRecently) {
+                                    delay(2_000L)
+                                    copiedRecently = false
+                                }
+                            }
+                            LaunchedEffect(debugTraceSnapshot.totalRecordedCount) {
+                                if (debugTraceSnapshot.entries.isNotEmpty()) {
+                                    traceScrollState.scrollTo(traceScrollState.maxValue)
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 12.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.diag_debug_trace_toggle),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.diag_debug_trace_hint),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Switch(
+                                    checked = debugTracingEnabled,
+                                    onCheckedChange = onSetDebugTracingEnabled,
+                                )
+                            }
+
+                            Text(
+                                text = stringResource(
+                                    R.string.diag_debug_trace_counters,
+                                    debugTraceSnapshot.entries.size,
+                                    debugTraceSnapshot.totalRecordedCount,
+                                    debugTraceSnapshot.droppedCount,
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+
+                            Surface(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 96.dp, max = 220.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .verticalScroll(traceScrollState)
+                                        .padding(10.dp),
+                                ) {
+                                    if (debugTraceSnapshot.entries.isEmpty()) {
+                                        Text(
+                                            text = stringResource(
+                                                if (debugTracingEnabled) {
+                                                    R.string.diag_debug_trace_empty_active
+                                                } else {
+                                                    R.string.diag_debug_trace_empty_disabled
+                                                },
+                                            ),
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                fontFamily = FontFamily.Monospace,
+                                            ),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    } else {
+                                        val formattedTrace = remember(debugTraceSnapshot) {
+                                            debugTraceSnapshot.entries.joinToString("\n") { it.formatLine() }
+                                        }
+                                        Text(
+                                            text = formattedTrace,
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontFamily = FontFamily.Monospace,
+                                            ),
+                                        )
+                                    }
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                FilledTonalButton(
+                                    onClick = {
+                                        val cm = traceContext.getSystemService(ClipboardManager::class.java)
+                                        if (cm != null) {
+                                            cm.setPrimaryClip(
+                                                ClipData.newPlainText(
+                                                    traceClipLabel,
+                                                    debugTraceSnapshot.formatPlainText(),
+                                                ),
+                                            )
+                                            copiedRecently = true
+                                        }
+                                    },
+                                    enabled = debugTraceSnapshot.entries.isNotEmpty(),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(
+                                        text = stringResource(
+                                            if (copiedRecently) {
+                                                R.string.diag_debug_trace_copied_feedback
+                                            } else {
+                                                R.string.diag_debug_trace_btn_copy
+                                            },
+                                        ),
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        copiedRecently = false
+                                        onClearDebugTrace()
+                                    },
+                                    enabled = debugTraceSnapshot.entries.isNotEmpty() ||
+                                        debugTraceSnapshot.totalRecordedCount > 0L,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.diag_debug_trace_btn_clear),
+                                        style = MaterialTheme.typography.labelSmall,
+                                    )
                                 }
                             }
                         }

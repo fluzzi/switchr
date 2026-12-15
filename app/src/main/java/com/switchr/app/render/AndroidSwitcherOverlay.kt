@@ -284,6 +284,8 @@ object SwitcherPreferencesCodec {
     val KEY_SWIPE_UP_THRESHOLD_DP: Preferences.Key<Float> = floatPreferencesKey("swipe_up_threshold_dp_v1")
     val KEY_APP_LAUNCH_TRANSITION_MODE: Preferences.Key<String> =
         stringPreferencesKey("app_launch_transition_mode_v1")
+    val KEY_DEBUG_TRACING_ENABLED: Preferences.Key<Boolean> =
+        booleanPreferencesKey("debug_tracing_enabled_v1")
 
     private fun decodeBoundedFloat(
         prefs: Preferences,
@@ -394,6 +396,7 @@ object SwitcherPreferencesCodec {
                 SwitcherConfig.DEFAULT_SWIPE_UP_THRESHOLD_DP,
             ),
             appLaunchTransitionMode = transitionMode,
+            debugTracingEnabled = prefs[KEY_DEBUG_TRACING_ENABLED] ?: false,
         )
     }
 
@@ -419,6 +422,7 @@ object SwitcherPreferencesCodec {
         prefs[KEY_SLIDEBAR_TEXT_SCALE] = config.slidebarTextScale
         prefs[KEY_SWIPE_UP_THRESHOLD_DP] = config.swipeUpThresholdDp
         prefs[KEY_APP_LAUNCH_TRANSITION_MODE] = config.appLaunchTransitionMode.name
+        prefs[KEY_DEBUG_TRACING_ENABLED] = config.debugTracingEnabled
     }
 }
 

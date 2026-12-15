@@ -40,6 +40,12 @@ data class WindowEnvironmentSnapshot(
     val isFullscreen: Boolean,
 )
 
+data class ForegroundResolutionResult(
+    val packageName: String?,
+    val reason: String,
+    val matchedWindowKind: WindowKind?,
+)
+
 /**
  * Pure JVM analyzer deriving IME bounds, immersive fullscreen state, and safe foreground app package
  * strictly from window metadata without inspecting node trees.
@@ -51,6 +57,16 @@ object WindowSnapshotAnalyzer {
     const val DEFAULT_OWN_PACKAGE_NAME: String = "com.switchr.app"
     const val MIN_IME_VISIBLE_HEIGHT_DP: Int = 64
     const val MAX_STATUS_BAR_HEIGHT_DP: Int = 72
+
+    const val REASON_ACCEPTED_APP: String = "accepted_app"
+    const val REASON_ACCEPTED_HOME: String = "accepted_home"
+    const val REASON_REJECTED_OWN_MISSING_WINDOW: String = "rejected_own_missing_window"
+    const val REASON_REJECTED_UNLAUNCHABLE: String = "rejected_unlaunchable"
+    const val REASON_REJECTED_NON_APP: String = "rejected_non_app"
+    const val REASON_IGNORED_SYSTEM_UI: String = "ignored_system_ui"
+    const val REASON_IGNORED_NON_APP_WINDOW: String = "ignored_non_app_window"
+    const val REASON_IGNORED_EMPTY: String = "ignored_empty"
+    const val REASON_IGNORED_EVENT_TYPE: String = "ignored_event_type"
 
     val DEFAULT_NON_APP_PACKAGES: Set<String> = setOf(SYSTEM_UI_PACKAGE)
 
@@ -145,11 +161,51 @@ object WindowSnapshotAnalyzer {
         knownNonAppPackages: Set<String> = DEFAULT_NON_APP_PACKAGES,
         ownPackageName: String = DEFAULT_OWN_PACKAGE_NAME,
         knownValidForegroundPackages: Set<String>? = null,
-    ): String? {
-        if (eventType != TYPE_WINDOW_STATE_CHANGED_EVENT) return currentForegroundPackage
+    ): String? = resolveForegroundAppPackageDetailed(
+        currentForegroundPackage = currentForegroundPackage,
+        eventType = eventType,
+        eventWindowId = eventWindowId,
+        eventPackageName = eventPackageName,
+        windows = windows,
+        knownNonAppPackages = knownNonAppPackages,
+        ownPackageName = ownPackageName,
+        knownValidForegroundPackages = knownValidForegroundPackages,
+    ).packageName
+
+    fun resolveForegroundAppPackageDetailed(
+        currentForegroundPackage: String?,
+        eventType: Int,
+        eventWindowId: Int,
+        eventPackageName: String?,
+        windows: List<ObservedWindow>,
+        knownNonAppPackages: Set<String> = DEFAULT_NON_APP_PACKAGES,
+        ownPackageName: String = DEFAULT_OWN_PACKAGE_NAME,
+        knownValidForegroundPackages: Set<String>? = null,
+        homePackages: Set<String> = emptySet(),
+    ): ForegroundResolutionResult {
+        if (eventType != TYPE_WINDOW_STATE_CHANGED_EVENT) {
+            return ForegroundResolutionResult(
+                packageName = currentForegroundPackage,
+                reason = REASON_IGNORED_EVENT_TYPE,
+                matchedWindowKind = null,
+            )
+        }
 
         val pkg = eventPackageName?.trim().orEmpty()
-        if (pkg.isEmpty() || pkg == SYSTEM_UI_PACKAGE) return currentForegroundPackage
+        if (pkg.isEmpty()) {
+            return ForegroundResolutionResult(
+                packageName = currentForegroundPackage,
+                reason = REASON_IGNORED_EMPTY,
+                matchedWindowKind = null,
+            )
+        }
+        if (pkg == SYSTEM_UI_PACKAGE) {
+            return ForegroundResolutionResult(
+                packageName = currentForegroundPackage,
+                reason = REASON_IGNORED_SYSTEM_UI,
+                matchedWindowKind = null,
+            )
+        }
 
         val matchingWindow = if (eventWindowId >= 0) {
             windows.firstOrNull { it.id == eventWindowId }
@@ -159,23 +215,49 @@ object WindowSnapshotAnalyzer {
 
         if (matchingWindow != null) {
             return if (matchingWindow.kind == WindowKind.APPLICATION) {
-                pkg
+                val reason = if (pkg in homePackages) REASON_ACCEPTED_HOME else REASON_ACCEPTED_APP
+                ForegroundResolutionResult(
+                    packageName = pkg,
+                    reason = reason,
+                    matchedWindowKind = matchingWindow.kind,
+                )
             } else {
-                currentForegroundPackage
+                ForegroundResolutionResult(
+                    packageName = currentForegroundPackage,
+                    reason = REASON_IGNORED_NON_APP_WINDOW,
+                    matchedWindowKind = matchingWindow.kind,
+                )
             }
         }
 
         val normalizedOwn = ownPackageName.trim()
         if (normalizedOwn.isNotEmpty() && pkg == normalizedOwn) {
-            return currentForegroundPackage
+            return ForegroundResolutionResult(
+                packageName = currentForegroundPackage,
+                reason = REASON_REJECTED_OWN_MISSING_WINDOW,
+                matchedWindowKind = null,
+            )
         }
         if (pkg in knownNonAppPackages) {
-            return currentForegroundPackage
+            return ForegroundResolutionResult(
+                packageName = currentForegroundPackage,
+                reason = REASON_REJECTED_NON_APP,
+                matchedWindowKind = null,
+            )
         }
         if (knownValidForegroundPackages != null && pkg !in knownValidForegroundPackages) {
-            return currentForegroundPackage
+            return ForegroundResolutionResult(
+                packageName = currentForegroundPackage,
+                reason = REASON_REJECTED_UNLAUNCHABLE,
+                matchedWindowKind = null,
+            )
         }
-        return pkg
+        val reason = if (pkg in homePackages) REASON_ACCEPTED_HOME else REASON_ACCEPTED_APP
+        return ForegroundResolutionResult(
+            packageName = pkg,
+            reason = reason,
+            matchedWindowKind = null,
+        )
     }
 }
 

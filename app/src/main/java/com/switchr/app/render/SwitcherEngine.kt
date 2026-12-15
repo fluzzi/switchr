@@ -1506,6 +1506,65 @@ enum class TelemetryCounterKind {
     LIVE_ROLLBACK,
 }
 
+data class GestureDownTracePayload(
+    val edge: EdgeSide,
+    val role: EdgeRole,
+    val tier1Foreground: String?,
+    val tier2ShizukuTopTask: String?,
+    val snapshotForeground: String?,
+    val effectiveForeground: String?,
+    val originIsHome: Boolean,
+    val quickSwitchIsStale: Boolean,
+    val top4Items: List<String>,
+    val selectedIndex: Int,
+    val offeredPackage: String?,
+)
+
+sealed interface GestureEndTraceOutcome {
+    fun formatToken(): String
+
+    data class Commit(val packageName: String) : GestureEndTraceOutcome {
+        override fun formatToken(): String = "COMMIT($packageName)"
+    }
+
+    data class QuickFlip(val packageName: String) : GestureEndTraceOutcome {
+        override fun formatToken(): String = "QUICK_FLIP($packageName)"
+    }
+
+    data object Cancel : GestureEndTraceOutcome {
+        override fun formatToken(): String = "CANCEL"
+    }
+
+    data object DismissOutside : GestureEndTraceOutcome {
+        override fun formatToken(): String = "DISMISS_OUTSIDE"
+    }
+
+    data class CloseApp(val packageName: String) : GestureEndTraceOutcome {
+        override fun formatToken(): String = "CLOSE_APP($packageName)"
+    }
+
+    data class GlobalAction(val action: SystemGlobalAction) : GestureEndTraceOutcome {
+        override fun formatToken(): String = "GLOBAL_ACTION(${action.name})"
+    }
+}
+
+interface SwitcherGestureTraceSink {
+    val isEnabled: Boolean
+
+    fun onGestureDown(payload: GestureDownTracePayload)
+
+    fun onGestureEnd(
+        edge: EdgeSide,
+        role: EdgeRole,
+        outcome: GestureEndTraceOutcome,
+    )
+}
+
+private fun SwitcherItemModel.traceTargetToken(): String {
+    val secondary = secondaryPackageName
+    return if (secondary != null) "$packageName+$secondary" else packageName
+}
+
 /**
  * Pure JVM deterministic gesture state machine for Switcher edge gestures:
  * IDLE -> EDGE_TRACKING -> SLIDE_ACTIVE <-> SHUFFLE_BUMP -> EDGE_DWELL -> SLIDEBAR_OPEN -> COMMIT / CANCEL.
@@ -1530,6 +1589,9 @@ class SwitcherStateMachine(
         isLatched: Boolean,
         counterKind: TelemetryCounterKind?,
     ) -> Unit = { _, _, _, _ -> },
+    private val debugTier1Provider: () -> String? = { null },
+    private val debugTier2Provider: () -> String? = { null },
+    private val gestureTraceSink: SwitcherGestureTraceSink? = null,
 ) {
     private val slidebarScrollEngine = SlidebarScrollEngine(scrollerPort)
     private val morphSpring = SpringValue1D(
@@ -1628,7 +1690,7 @@ class SwitcherStateMachine(
         }
 
         if (phase != SwitcherGesturePhase.IDLE) {
-            cancelActiveGesture(counter = null)
+            cancelActiveGesture(counter = null, endOutcome = GestureEndTraceOutcome.Cancel)
         }
 
         activeConfig = config
@@ -1664,6 +1726,32 @@ class SwitcherStateMachine(
             quickSwitchTarget = effectiveQuickSwitchTarget,
             originIsHome = originIsHome,
         )
+
+        val sink = gestureTraceSink
+        if (config.debugTracingEnabled && sink != null && sink.isEnabled) {
+            val topLimit = minOf(4, reconciledItems.size)
+            val top4 = ArrayList<String>(topLimit)
+            for (i in 0 until topLimit) {
+                val entryItem = reconciledItems[i]
+                val prefix = if (entryItem.isPinned) "pin:" else "mru:"
+                top4.add(prefix + entryItem.traceTargetToken())
+            }
+            sink.onGestureDown(
+                GestureDownTracePayload(
+                    edge = edge,
+                    role = role,
+                    tier1Foreground = debugTier1Provider(),
+                    tier2ShizukuTopTask = debugTier2Provider(),
+                    snapshotForeground = snapshotFg,
+                    effectiveForeground = effectiveFg,
+                    originIsHome = originIsHome,
+                    quickSwitchIsStale = quickSwitchIsStale,
+                    top4Items = top4,
+                    selectedIndex = selectedIndex,
+                    offeredPackage = reconciledItems.getOrNull(selectedIndex)?.traceTargetToken(),
+                ),
+            )
+        }
 
         downRawX = rawX
         downRawY = rawY
@@ -1985,6 +2073,7 @@ class SwitcherStateMachine(
                     onQuickFlipFeedback(activeEdge, target)
                     onCommitAction(SwitcherCommitAction.QuickFlip(activeEdge, target))
                     onTelemetryChanged(phase, SwitcherMode.HIDDEN, false, TelemetryCounterKind.QUICK_FLIP)
+                    emitGestureEnd(GestureEndTraceOutcome.QuickFlip(target.traceTargetToken()))
                     resetToIdle()
                 } else {
                     cancelActiveGesture(counter = null)
@@ -2014,6 +2103,7 @@ class SwitcherStateMachine(
                         hapticPerformer.performHaptic(SwitcherHapticCue.COMMIT_CLICK)
                         onCommitAction(SwitcherCommitAction.CloseItem(activeEdge, target))
                         onTelemetryChanged(phase, SwitcherMode.HIDDEN, false, TelemetryCounterKind.CLOSE_ATTEMPT)
+                        emitGestureEnd(GestureEndTraceOutcome.CloseApp(target.traceTargetToken()))
                         resetToIdle()
                     } else {
                         cancelActiveGesture(
@@ -2050,6 +2140,7 @@ class SwitcherStateMachine(
                     hapticPerformer.performHaptic(SwitcherHapticCue.COMMIT_CLICK)
                     onCommitAction(SwitcherCommitAction.GlobalAction(globalAction))
                     onTelemetryChanged(phase, SwitcherMode.HIDDEN, false, TelemetryCounterKind.SLIDE)
+                    emitGestureEnd(GestureEndTraceOutcome.GlobalAction(globalAction))
                     resetToIdle()
                     return
                 }
@@ -2063,6 +2154,7 @@ class SwitcherStateMachine(
                     val alreadyLive = !target.isAppPair && target.packageName == lastLiveSwitchedPackage
                     onCommitAction(SwitcherCommitAction.LaunchItem(target, alreadyLiveSwitched = alreadyLive))
                     onTelemetryChanged(phase, SwitcherMode.HIDDEN, false, TelemetryCounterKind.SLIDE)
+                    emitGestureEnd(GestureEndTraceOutcome.Commit(target.traceTargetToken()))
                     resetToIdle()
                 } else {
                     cancelActiveGesture(
@@ -2089,6 +2181,7 @@ class SwitcherStateMachine(
                     hapticPerformer.performHaptic(SwitcherHapticCue.COMMIT_CLICK)
                     onCommitAction(SwitcherCommitAction.GlobalAction(SystemGlobalAction.HOME))
                     onTelemetryChanged(phase, SwitcherMode.HIDDEN, false, TelemetryCounterKind.SLIDEBAR)
+                    emitGestureEnd(GestureEndTraceOutcome.GlobalAction(SystemGlobalAction.HOME))
                     resetToIdle()
                     return
                 }
@@ -2102,6 +2195,7 @@ class SwitcherStateMachine(
                     val alreadyLive = !target.isAppPair && target.packageName == lastLiveSwitchedPackage
                     onCommitAction(SwitcherCommitAction.LaunchItem(target, alreadyLiveSwitched = alreadyLive))
                     onTelemetryChanged(phase, SwitcherMode.HIDDEN, false, TelemetryCounterKind.SLIDEBAR)
+                    emitGestureEnd(GestureEndTraceOutcome.Commit(target.traceTargetToken()))
                     resetToIdle()
                 } else {
                     cancelActiveGesture(
@@ -2141,6 +2235,7 @@ class SwitcherStateMachine(
             LatchedSlidebarTouchOutcome.DismissOutside -> {
                 cancelActiveGesture(
                     counter = if (hasExecutedLiveSwitch) TelemetryCounterKind.LIVE_ROLLBACK else null,
+                    endOutcome = GestureEndTraceOutcome.DismissOutside,
                 )
             }
 
@@ -2151,6 +2246,7 @@ class SwitcherStateMachine(
                 hapticPerformer.performHaptic(SwitcherHapticCue.COMMIT_CLICK)
                 onCommitAction(SwitcherCommitAction.GlobalAction(SystemGlobalAction.HOME))
                 onTelemetryChanged(phase, SwitcherMode.HIDDEN, false, TelemetryCounterKind.SLIDEBAR)
+                emitGestureEnd(GestureEndTraceOutcome.GlobalAction(SystemGlobalAction.HOME))
                 resetToIdle()
             }
 
@@ -2165,6 +2261,7 @@ class SwitcherStateMachine(
                     val alreadyLive = !target.isAppPair && target.packageName == lastLiveSwitchedPackage
                     onCommitAction(SwitcherCommitAction.LaunchItem(target, alreadyLiveSwitched = alreadyLive))
                     onTelemetryChanged(phase, SwitcherMode.HIDDEN, false, TelemetryCounterKind.SLIDEBAR)
+                    emitGestureEnd(GestureEndTraceOutcome.Commit(target.traceTargetToken()))
                     resetToIdle()
                 }
             }
@@ -2512,7 +2609,17 @@ class SwitcherStateMachine(
         publishRenderAndTelemetry(counter = null)
     }
 
-    private fun cancelActiveGesture(counter: TelemetryCounterKind?) {
+    private fun emitGestureEnd(outcome: GestureEndTraceOutcome) {
+        val sink = gestureTraceSink
+        if (activeConfig.debugTracingEnabled && sink != null && sink.isEnabled) {
+            sink.onGestureEnd(activeEdge, activeRole, outcome)
+        }
+    }
+
+    private fun cancelActiveGesture(
+        counter: TelemetryCounterKind?,
+        endOutcome: GestureEndTraceOutcome = GestureEndTraceOutcome.Cancel,
+    ) {
         timerScheduler.cancelAll()
         stopFrameClock()
         val savedOriginPkg = originForegroundPackage
@@ -2525,6 +2632,7 @@ class SwitcherStateMachine(
             onCancelRollback(savedOriginPkg, savedOriginHome, false)
         }
         onTelemetryChanged(phase, SwitcherMode.HIDDEN, false, counter)
+        emitGestureEnd(endOutcome)
         resetToIdle()
     }
 
@@ -2818,7 +2926,9 @@ class SwitcherStateMachine(
  * Pure JVM snapshot hub exposed by SwitchrAccessibilityService.companion without retaining
  * Context, Service, View, Repository, or Bitmap references.
  */
-open class SwitcherRuntimeHub {
+open class SwitcherRuntimeHub(
+    private val onConfigChanged: (SwitcherConfig) -> Unit = {},
+) {
     val configFlow: MutableStateFlow<SwitcherConfig> = MutableStateFlow(SwitcherConfig())
     val telemetryFlow: MutableStateFlow<SwitcherTelemetryState> = MutableStateFlow(SwitcherTelemetryState())
     val privilegedCapabilityFlow: MutableStateFlow<PrivilegedCapabilityState> =
@@ -2828,6 +2938,7 @@ open class SwitcherRuntimeHub {
 
     fun publishConfig(config: SwitcherConfig) {
         configFlow.value = config
+        onConfigChanged(config)
     }
 
     fun publishPrivilegedCapability(state: PrivilegedCapabilityState) {
@@ -2998,6 +3109,9 @@ internal class SwitcherSessionCoordinator(
     private val liveForegroundPackageProvider: () -> String? = { null },
     private val onGestureStarted: () -> Unit = {},
     private val onItemClosed: (SwitcherItemModel) -> Unit = {},
+    private val debugTier1Provider: () -> String? = { null },
+    private val debugTier2Provider: () -> String? = { null },
+    private val gestureTraceSink: SwitcherGestureTraceSink? = null,
 ) {
     private val gestureGeneration = AtomicLong(0L)
     @Volatile
@@ -3076,6 +3190,9 @@ internal class SwitcherSessionCoordinator(
         onTelemetryChanged = { phase, mode, isLatched, counter ->
             publishTelemetry(phase, mode, isLatched, counter)
         },
+        debugTier1Provider = debugTier1Provider,
+        debugTier2Provider = debugTier2Provider,
+        gestureTraceSink = gestureTraceSink,
     )
 
     private var activeTargetZone: SwipeTargetZone? = null

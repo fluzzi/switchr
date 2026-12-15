@@ -122,6 +122,7 @@ class MainActivity : ComponentActivity() {
                 val switcherTelemetry by SwitchrAccessibilityService.switcherTelemetry.collectAsStateWithLifecycle()
                 val privilegedCapability by SwitchrAccessibilityService.privilegedCapabilityState.collectAsStateWithLifecycle()
                 val shizukuDiagnostics by SwitchrAccessibilityService.shizukuDiagnosticsState.collectAsStateWithLifecycle()
+                val debugTraceSnapshot by SwitchrAccessibilityService.debugTraceState.collectAsStateWithLifecycle()
 
                 LaunchedEffect(
                     iconPackState.isHydrated,
@@ -451,6 +452,23 @@ class MainActivity : ComponentActivity() {
                                 SwitchrAccessibilityService.dispatchMruCommand(
                                     MruRuntimeCommand.PerformGlobalAction(action),
                                 )
+                            },
+                            debugTracingEnabled = persistedSwitcherConfig.debugTracingEnabled,
+                            debugTraceSnapshot = debugTraceSnapshot,
+                            onSetDebugTracingEnabled = { enabled ->
+                                lifecycleScope.launch {
+                                    val result = switcherConfigRepository.updateConfig {
+                                        it.copy(debugTracingEnabled = enabled)
+                                    }
+                                    if (result !is SwitcherConfigMutationResult.Committed) {
+                                        SwitchrAccessibilityService.switcherRuntimeHub.publishConfig(
+                                            switcherConfigRepository.state.value,
+                                        )
+                                    }
+                                }
+                            },
+                            onClearDebugTrace = {
+                                SwitchrAccessibilityService.clearDebugTrace()
                             },
                             modifier = contentModifier,
                         )

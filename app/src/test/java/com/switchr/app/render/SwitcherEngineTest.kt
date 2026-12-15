@@ -3600,6 +3600,280 @@ class SwitcherEngineTest {
         )
     }
 
+    @Test
+    fun debugTracingFlagRoundTripsRollsBackOnIoErrorAndSkipsProvidersWhenDisabled() = runTest {
+        val defaultCfg = SwitcherConfig()
+        assertFalse(defaultCfg.debugTracingEnabled)
+        assertFalse(SwitcherPreferencesCodec.decodeConfig(emptyPreferences()).debugTracingEnabled)
+
+        val prefs = mutablePreferencesOf()
+        val enabledCfg = defaultCfg.copy(debugTracingEnabled = true)
+        SwitcherPreferencesCodec.writeConfig(prefs, enabledCfg)
+        assertTrue(SwitcherPreferencesCodec.decodeConfig(prefs).debugTracingEnabled)
+        assertEquals(enabledCfg, SwitcherPreferencesCodec.decodeConfig(prefs))
+
+        // Counterexample: IOException on writeConfig rolls back in-memory state & SwitcherRuntimeHub
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var diskConfig = SwitcherConfig()
+        var throwOnWrite = false
+        var hubCallbackCount = 0
+        val hub = SwitcherRuntimeHub(onConfigChanged = { hubCallbackCount++ })
+        val repo = SwitcherConfigRepository(
+            persistence = object : SwitcherConfigPersistenceStore {
+                override suspend fun readConfig(): SwitcherConfig = diskConfig
+                override suspend fun writeConfig(config: SwitcherConfig) {
+                    if (throwOnWrite) throw IOException("Read-only filesystem")
+                    diskConfig = config
+                }
+            },
+            ioDispatcher = dispatcher,
+            onConfigPublished = { cfg -> hub.publishConfig(cfg) },
+            onPersistenceHealthChanged = { hydrated, degraded ->
+                hub.publishPersistenceHealth(hydrated, degraded)
+            },
+        )
+        repo.hydrate()
+        assertFalse(repo.state.value.debugTracingEnabled)
+        assertEquals(1, hubCallbackCount)
+
+        throwOnWrite = true
+        val failed = repo.updateConfig { it.copy(debugTracingEnabled = true) }
+        assertTrue(failed is SwitcherConfigMutationResult.PersistenceFailed)
+        assertFalse(repo.state.value.debugTracingEnabled)
+        assertFalse(hub.configFlow.value.debugTracingEnabled)
+        assertFalse(diskConfig.debugTracingEnabled)
+        assertEquals(1, hubCallbackCount)
+
+        throwOnWrite = false
+        assertEquals(SwitcherConfigMutationResult.Committed, repo.updateConfig { it.copy(debugTracingEnabled = true) })
+        assertTrue(repo.state.value.debugTracingEnabled)
+        assertTrue(hub.configFlow.value.debugTracingEnabled)
+        assertTrue(diskConfig.debugTracingEnabled)
+        assertEquals(2, hubCallbackCount)
+
+        // Reset restores debugTracingEnabled = false
+        assertEquals(SwitcherConfigMutationResult.Committed, repo.resetConfig())
+        assertFalse(repo.state.value.debugTracingEnabled)
+        assertFalse(hub.configFlow.value.debugTracingEnabled)
+    }
+
+    @Test
+    fun gestureTraceSinkEmitsZeroEventsWhenDisabledAndAllSixOutcomesWhenEnabled() {
+        val items = listOf(
+            item(pkg = "com.spotify.music", label = "Spotify", pinned = true),
+            item(pkg = "com.app.a", label = "AppPair", pinned = true, secondaryPkg = "com.app.b"),
+            item(pkg = "com.twitter.android", label = "Twitter"),
+            item(pkg = "com.android.chrome", label = "Chrome"),
+            item(pkg = "org.telegram.messenger", label = "Telegram"),
+        )
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val homePkgs = setOf(homePkg)
+
+        var tier1Value: String? = "com.twitter.android"
+        var tier2Value: String? = "com.twitter.android"
+        var tierProviderCalls = 0
+        val downEvents = mutableListOf<GestureDownTracePayload>()
+        val endEvents = mutableListOf<Triple<EdgeSide, EdgeRole, GestureEndTraceOutcome>>()
+        var sinkEnabledFlag = true
+
+        val sink = object : SwitcherGestureTraceSink {
+            override val isEnabled: Boolean
+                get() = sinkEnabledFlag
+
+            override fun onGestureDown(payload: GestureDownTracePayload) {
+                downEvents += payload
+            }
+
+            override fun onGestureEnd(
+                edge: EdgeSide,
+                role: EdgeRole,
+                outcome: GestureEndTraceOutcome,
+            ) {
+                endEvents += Triple(edge, role, outcome)
+            }
+        }
+
+        val h = Harness(forceCloseSupported = true)
+        val sm = SwitcherStateMachine(
+            clock = h.clock,
+            timerScheduler = h.timers,
+            frameClockDriver = h.frames,
+            hapticPerformer = { cue -> h.haptics += cue },
+            scrollerPort = h.scroller,
+            liveForegroundPackageProvider = { tier1Value ?: tier2Value },
+            isForceCloseSupported = { h.actionCoordinator.isForceCloseSupported },
+            onRenderStateChanged = { state, viewport ->
+                h.renderHistory += state
+                h.viewportHistory += viewport
+            },
+            onQuickFlipFeedback = { edge, it -> h.quickFlips += edge to it },
+            onCommitAction = { act -> h.commits += act },
+            onCancelRollback = { _, _, _ -> },
+            onLiveSwitchTrigger = { false },
+            debugTier1Provider = {
+                tierProviderCalls++
+                tier1Value
+            },
+            debugTier2Provider = {
+                tierProviderCalls++
+                tier2Value
+            },
+            gestureTraceSink = sink,
+        )
+
+        val snapStale = MruRuntimeSnapshot(
+            isHydrated = true,
+            currentExternalForegroundPackage = "com.android.chrome",
+            quickSwitchTarget = items[3],
+            leftSwitcherItems = items,
+            rightSwitcherItems = items,
+        )
+
+        // 1. Counterexample: debugTracingEnabled = false -> 0 sink events & 0 tier provider calls
+        val disabledCfg = SwitcherConfig(debugTracingEnabled = false, quickFlipEnabled = true)
+        sm.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 1000L, pixel9Screen, pixel9Density,
+            snapStale, homePkgs, disabledCfg,
+        )
+        sm.onEdgeTouchMove(10f + dp(24f), 1200f, 1020L)
+        sm.onEdgeTouchUp(10f + dp(24f), 1200f, 1040L)
+        assertTrue(downEvents.isEmpty())
+        assertTrue(endEvents.isEmpty())
+        assertEquals(0, tierProviderCalls)
+
+        // 2. Enabled: QuickFlip -> QUICK_FLIP(com.android.chrome) + stale snapshot payload verification
+        val enabledCfg = SwitcherConfig(debugTracingEnabled = true, quickFlipEnabled = true)
+        sm.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 2000L, pixel9Screen, pixel9Density,
+            snapStale, homePkgs, enabledCfg,
+        )
+        assertEquals(1, downEvents.size)
+        val down1 = downEvents.last()
+        assertEquals(EdgeSide.LEFT, down1.edge)
+        assertEquals(EdgeRole.SLIDE, down1.role)
+        assertEquals("com.twitter.android", down1.tier1Foreground)
+        assertEquals("com.twitter.android", down1.tier2ShizukuTopTask)
+        assertEquals("com.android.chrome", down1.snapshotForeground)
+        assertEquals("com.twitter.android", down1.effectiveForeground)
+        assertFalse(down1.originIsHome)
+        assertTrue(down1.quickSwitchIsStale)
+        assertEquals(
+            listOf(
+                "pin:com.spotify.music",
+                "pin:com.app.a+com.app.b",
+                "mru:com.android.chrome",
+                "mru:org.telegram.messenger",
+            ),
+            down1.top4Items,
+        )
+        assertEquals(2, down1.selectedIndex)
+        assertEquals("com.android.chrome", down1.offeredPackage)
+
+        sm.onEdgeTouchMove(10f + dp(24f), 1200f, 2020L)
+        sm.onEdgeTouchUp(10f + dp(24f), 1200f, 2040L)
+        assertEquals(
+            Triple(EdgeSide.LEFT, EdgeRole.SLIDE, GestureEndTraceOutcome.QuickFlip("com.android.chrome")),
+            endEvents.last(),
+        )
+        assertEquals("QUICK_FLIP(com.android.chrome)", endEvents.last().third.formatToken())
+
+        // 3. Commit in Slide -> COMMIT(com.android.chrome)
+        sm.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 3000L, pixel9Screen, pixel9Density,
+            snapStale, homePkgs, enabledCfg.copy(quickFlipEnabled = false),
+        )
+        sm.onEdgeTouchMove(dp(120f), 1200f, 3020L)
+        sm.onEdgeTouchUp(dp(120f), 1200f, 3120L)
+        assertEquals(GestureEndTraceOutcome.Commit("com.android.chrome"), endEvents.last().third)
+        assertEquals("COMMIT(com.android.chrome)", endEvents.last().third.formatToken())
+
+        // 4. CloseApp on opposite edge -> CLOSE_APP(com.android.chrome)
+        sm.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 4000L, pixel9Screen, pixel9Density,
+            snapStale, homePkgs, enabledCfg.copy(quickFlipEnabled = false),
+        )
+        sm.onEdgeTouchMove(dp(120f), 1200f, 4020L)
+        sm.onEdgeTouchMove(pixel9Screen.right - dp(20f), 1200f, 4040L)
+        sm.onEdgeTouchUp(pixel9Screen.right - dp(20f), 1200f, 4060L)
+        assertEquals(GestureEndTraceOutcome.CloseApp("com.android.chrome"), endEvents.last().third)
+        assertEquals("CLOSE_APP(com.android.chrome)", endEvents.last().third.formatToken())
+
+        // 5. GlobalAction(HOME) via swipe down + GlobalAction(RECENTS) via swipe up
+        sm.onEdgeTouchDown(
+            EdgeSide.RIGHT, EdgeRole.SLIDE, pixel9Screen.right - 10f, 1200f, 5000L, pixel9Screen, pixel9Density,
+            snapStale, homePkgs, enabledCfg.copy(quickFlipEnabled = false, swipeUpAction = SlideVerticalAction.RECENTS),
+        )
+        sm.onEdgeTouchMove(pixel9Screen.right - dp(120f), 1200f, 5020L)
+        sm.onEdgeTouchMove(pixel9Screen.right - dp(120f), pixel9Screen.height * 0.90f, 5040L)
+        sm.onEdgeTouchUp(pixel9Screen.right - dp(120f), pixel9Screen.height * 0.90f, 5060L)
+        assertEquals(
+            Triple(EdgeSide.RIGHT, EdgeRole.SLIDE, GestureEndTraceOutcome.GlobalAction(SystemGlobalAction.HOME)),
+            endEvents.last(),
+        )
+
+        sm.onEdgeTouchDown(
+            EdgeSide.RIGHT, EdgeRole.SLIDE, pixel9Screen.right - 10f, 1200f, 6000L, pixel9Screen, pixel9Density,
+            snapStale, homePkgs, enabledCfg.copy(quickFlipEnabled = false, swipeUpAction = SlideVerticalAction.RECENTS),
+        )
+        sm.onEdgeTouchMove(pixel9Screen.right - dp(120f), 1200f, 6020L)
+        sm.onEdgeTouchMove(pixel9Screen.right - dp(120f), 1200f - dp(110f), 6040L)
+        sm.onEdgeTouchUp(pixel9Screen.right - dp(120f), 1200f - dp(110f), 6060L)
+        assertEquals(GestureEndTraceOutcome.GlobalAction(SystemGlobalAction.RECENTS), endEvents.last().third)
+        assertEquals("GLOBAL_ACTION(RECENTS)", endEvents.last().third.formatToken())
+
+        // 6. Cancel via origin wall release + Cancel via empty MRU list
+        sm.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 7000L, pixel9Screen, pixel9Density,
+            snapStale, homePkgs, enabledCfg.copy(quickFlipEnabled = false),
+        )
+        sm.onEdgeTouchMove(dp(120f), 1200f, 7020L)
+        sm.onEdgeTouchMove(dp(60f), 1200f, 7040L)
+        sm.onEdgeTouchUp(dp(60f), 1200f, 7060L)
+        assertEquals(GestureEndTraceOutcome.Cancel, endEvents.last().third)
+
+        val emptySnap = mruSnapshot(emptyList(), foreground = null, quickSwitchTarget = null)
+        sm.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 8000L, pixel9Screen, pixel9Density,
+            emptySnap, homePkgs, enabledCfg.copy(quickFlipEnabled = false),
+        )
+        sm.onEdgeTouchMove(dp(120f), 1200f, 8020L)
+        sm.onEdgeTouchUp(dp(120f), 1200f, 8040L)
+        assertEquals(GestureEndTraceOutcome.Cancel, endEvents.last().third)
+
+        // 7. OPEN_SLIDEBAR does NOT emit GESTURE_END when latching; DismissOutside emits DISMISS_OUTSIDE
+        val countBeforeLatch = endEvents.size
+        tier1Value = homePkg
+        tier2Value = null
+        sm.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDEBAR, 10f, 1200f, 9000L, pixel9Screen, pixel9Density,
+            snapStale.copy(currentExternalForegroundPackage = homePkg), homePkgs, enabledCfg,
+        )
+        assertTrue(downEvents.last().originIsHome)
+        sm.onEdgeTouchMove(10f + dp(20f), 1200f, 9020L)
+        sm.onEdgeTouchUp(10f + dp(20f), 1200f, 9040L)
+        assertTrue(sm.isLatchedInteractive)
+        assertEquals("Latching Slidebar must NOT prematurely emit GESTURE_END", countBeforeLatch, endEvents.size)
+
+        assertTrue(sm.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, 900f, 200f, 9100L))
+        assertEquals(
+            Triple(EdgeSide.LEFT, EdgeRole.SLIDEBAR, GestureEndTraceOutcome.DismissOutside),
+            endEvents.last(),
+        )
+        assertEquals("DISMISS_OUTSIDE", endEvents.last().third.formatToken())
+
+        // 8. Sink toggled off mid-session suppresses further events
+        sinkEnabledFlag = false
+        val downBefore = downEvents.size
+        val endBefore = endEvents.size
+        sm.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 10000L, pixel9Screen, pixel9Density,
+            snapStale, homePkgs, enabledCfg,
+        )
+        sm.onEdgeTouchCancel()
+        assertEquals(downBefore, downEvents.size)
+        assertEquals(endBefore, endEvents.size)
+    }
+
     private fun assertThrowsIllegalArgument(caseName: String, block: () -> Unit) {
         try {
             block()

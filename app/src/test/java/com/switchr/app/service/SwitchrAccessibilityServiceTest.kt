@@ -31,6 +31,7 @@ import com.switchr.app.mru.MruRuntimeCommand
 import com.switchr.app.mru.MruRuntimeSnapshot
 import com.switchr.app.mru.PinnedAppsConfig
 import com.switchr.app.mru.PinnedItemSpec
+import com.switchr.app.mru.PrivilegedMruSyncCoordinator
 import com.switchr.app.mru.SystemGlobalAction
 import com.switchr.app.mru.TriggerMruSyncCoordinator
 import com.switchr.app.mru.UsageResumeEvent
@@ -41,7 +42,10 @@ import com.switchr.app.privileged.LaunchAppResult
 import com.switchr.app.privileged.PrivilegedCapabilityState
 import com.switchr.app.privileged.PrivilegedConfigRepository
 import com.switchr.app.privileged.PrivilegedController
+import com.switchr.app.privileged.RunningTasksSnapshot
+import com.switchr.app.privileged.ShizukuBackendKind
 import com.switchr.app.privileged.ShizukuController
+import com.switchr.app.privileged.ShizukuDiagnosticsSnapshot
 import com.switchr.app.render.DeterministicInertialScroller
 import com.switchr.app.render.FrameClockDriver
 import com.switchr.app.render.FrameTickCallback
@@ -88,11 +92,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -308,162 +314,176 @@ class SwitchrAccessibilityServiceTest {
 
     @Test
     fun companionObjectHoldsZeroContextServiceOrViewReferences() {
-        SwitchrAccessibilityService.mruRuntimeHub.publishSnapshot(
-            MruRuntimeSnapshot(
-                isHydrated = true,
-                currentExternalForegroundPackage = "org.telegram.messenger",
-                quickSwitchTarget = SwitcherItemModel(packageName = "com.android.chrome", label = "Chrome"),
-                mruHistory = listOf(MruEntry(packageName = "org.telegram.messenger", lastActiveEpochMs = 1000L)),
-                pinnedApps = PinnedAppsConfig(sharedPinned = listOf(PinnedItemSpec("com.android.chrome"))),
-                pinnedSetBinding = PinnedSetBinding.PER_EDGE,
-                blacklistedPackages = setOf("com.bad.app"),
-                edgeExclusions = mapOf("org.telegram.messenger" to EdgeExclusionMode.LEFT_ONLY),
-                installedLaunchableCount = 2,
-                usageStatsPermission = UsageStatsPermissionState.GRANTED,
-                leftSwitcherItems = listOf(SwitcherItemModel(packageName = "com.android.chrome", label = "Chrome", isPinned = true)),
-                rightSwitcherItems = listOf(SwitcherItemModel(packageName = "com.android.chrome", label = "Chrome", isPinned = true)),
-            ),
+        SwitchrAccessibilityService.debugTraceHub.setEnabled(true)
+        SwitchrAccessibilityService.debugTraceHub.record(
+            uptimeMs = 123L,
+            kind = DebugTraceEventKind.WIN_EVENT,
+            message = "reflection-check",
         )
-        SwitchrAccessibilityService.iconPackRuntimeHub.publishSnapshot(
-            IconPackRuntimeSnapshot(
-                isHydrated = true,
-                activePackPackageName = "com.example.pack",
-                activePackInfo = IconPackInfo("com.example.pack", "Example Pack", versionCode = 3L),
-                installedPacks = listOf(IconPackInfo("com.example.pack", "Example Pack", versionCode = 3L)),
-                themedMonochromeFallback = true,
-                activeFilterXmlOrigin = AppFilterXmlOrigin.RES_XML,
-                activeFilterItemCount = 42,
-                overrides = mapOf(
-                    NormalizedComponent("com.android.chrome", "com.google.android.apps.chrome.Main") to
-                        AppIconOverride.CustomPackDrawable("com.example.pack", "chrome_alt"),
+        try {
+            SwitchrAccessibilityService.mruRuntimeHub.publishSnapshot(
+                MruRuntimeSnapshot(
+                    isHydrated = true,
+                    currentExternalForegroundPackage = "org.telegram.messenger",
+                    quickSwitchTarget = SwitcherItemModel(packageName = "com.android.chrome", label = "Chrome"),
+                    mruHistory = listOf(MruEntry(packageName = "org.telegram.messenger", lastActiveEpochMs = 1000L)),
+                    pinnedApps = PinnedAppsConfig(sharedPinned = listOf(PinnedItemSpec("com.android.chrome"))),
+                    pinnedSetBinding = PinnedSetBinding.PER_EDGE,
+                    blacklistedPackages = setOf("com.bad.app"),
+                    edgeExclusions = mapOf("org.telegram.messenger" to EdgeExclusionMode.LEFT_ONLY),
+                    installedLaunchableCount = 2,
+                    usageStatsPermission = UsageStatsPermissionState.GRANTED,
+                    leftSwitcherItems = listOf(SwitcherItemModel(packageName = "com.android.chrome", label = "Chrome", isPinned = true)),
+                    rightSwitcherItems = listOf(SwitcherItemModel(packageName = "com.android.chrome", label = "Chrome", isPinned = true)),
                 ),
-                resolvedAccentsByPackage = mapOf("com.android.chrome" to 0xFF336699.toInt()),
-                cacheMetrics = IconCacheMetrics(ramHits = 5L, diskHits = 2L),
-                generation = 7L,
-            ),
-        )
-        SwitchrAccessibilityService.runtimeHub.publishPersistenceSnapshot(
-            EdgeTriggerPersistenceSnapshot(
-                isHydrated = true,
-                isPersistenceDegraded = false,
-                onboardingCompleted = true,
-            ),
-        )
-        SwitchrAccessibilityService.switcherRuntimeHub.publishConfig(
-            SwitcherConfig(
-                slidePreset = SlideVisualPreset.FROSTED_GLASS,
-                swipeDownAction = SlideVerticalAction.RECENTS,
-                swipeUpAction = SlideVerticalAction.LOCK_SCREEN,
-                liveSwitchingEnabled = true,
-                bottomUpOrder = true,
-                quickFlipEnabled = true,
-                overlayOpacity = 0.85f,
-                slidebarDwellMs = 420L,
-                dynamicAppAccentEnabled = false,
-                slidebarTransitionAnimationEnabled = false,
-                slidebarHomeButtonEnabled = false,
-                thumbAnchorEnabled = false,
-            ),
-        )
-        SwitchrAccessibilityService.switcherRuntimeHub.publishPrivilegedCapability(
-            PrivilegedCapabilityState.Degraded("shizuku_binder_died"),
-        )
-        SwitchrAccessibilityService.switcherRuntimeHub.publishTelemetry(
-            SwitcherTelemetryState(
-                isHydrated = true,
-                activePhase = SwitcherGesturePhase.SLIDE_ACTIVE,
-                activeMode = com.switchr.app.model.SwitcherMode.SLIDE,
-                quickFlipCommits = 2,
-                slideCommits = 3,
-                lastActionSummary = "COMMIT -> com.android.chrome",
-            ),
-        )
-        assertTrue(SwitchrAccessibilityService.triggerPersistenceState.value.onboardingCompleted)
-        assertTrue(
-            SwitchrAccessibilityService.privilegedCapabilityState.value is PrivilegedCapabilityState.Degraded,
-        )
-        assertTrue(
-            SwitchrAccessibilityService.dispatchMruCommand(
-                MruRuntimeCommand.PerformGlobalAction(SystemGlobalAction.HOME),
-            ),
-        )
+            )
+            SwitchrAccessibilityService.iconPackRuntimeHub.publishSnapshot(
+                IconPackRuntimeSnapshot(
+                    isHydrated = true,
+                    activePackPackageName = "com.example.pack",
+                    activePackInfo = IconPackInfo("com.example.pack", "Example Pack", versionCode = 3L),
+                    installedPacks = listOf(IconPackInfo("com.example.pack", "Example Pack", versionCode = 3L)),
+                    themedMonochromeFallback = true,
+                    activeFilterXmlOrigin = AppFilterXmlOrigin.RES_XML,
+                    activeFilterItemCount = 42,
+                    overrides = mapOf(
+                        NormalizedComponent("com.android.chrome", "com.google.android.apps.chrome.Main") to
+                            AppIconOverride.CustomPackDrawable("com.example.pack", "chrome_alt"),
+                    ),
+                    resolvedAccentsByPackage = mapOf("com.android.chrome" to 0xFF336699.toInt()),
+                    cacheMetrics = IconCacheMetrics(ramHits = 5L, diskHits = 2L),
+                    generation = 7L,
+                ),
+            )
+            SwitchrAccessibilityService.runtimeHub.publishPersistenceSnapshot(
+                EdgeTriggerPersistenceSnapshot(
+                    isHydrated = true,
+                    isPersistenceDegraded = false,
+                    onboardingCompleted = true,
+                ),
+            )
+            SwitchrAccessibilityService.switcherRuntimeHub.publishConfig(
+                SwitcherConfig(
+                    slidePreset = SlideVisualPreset.FROSTED_GLASS,
+                    swipeDownAction = SlideVerticalAction.RECENTS,
+                    swipeUpAction = SlideVerticalAction.LOCK_SCREEN,
+                    liveSwitchingEnabled = true,
+                    bottomUpOrder = true,
+                    quickFlipEnabled = true,
+                    overlayOpacity = 0.85f,
+                    slidebarDwellMs = 420L,
+                    dynamicAppAccentEnabled = false,
+                    slidebarTransitionAnimationEnabled = false,
+                    slidebarHomeButtonEnabled = false,
+                    thumbAnchorEnabled = false,
+                    debugTracingEnabled = true,
+                ),
+            )
+            SwitchrAccessibilityService.switcherRuntimeHub.publishPrivilegedCapability(
+                PrivilegedCapabilityState.Degraded("shizuku_binder_died"),
+            )
+            SwitchrAccessibilityService.switcherRuntimeHub.publishTelemetry(
+                SwitcherTelemetryState(
+                    isHydrated = true,
+                    activePhase = SwitcherGesturePhase.SLIDE_ACTIVE,
+                    activeMode = com.switchr.app.model.SwitcherMode.SLIDE,
+                    quickFlipCommits = 2,
+                    slideCommits = 3,
+                    lastActionSummary = "COMMIT -> com.android.chrome",
+                ),
+            )
+            assertTrue(SwitchrAccessibilityService.triggerPersistenceState.value.onboardingCompleted)
+            assertTrue(
+                SwitchrAccessibilityService.privilegedCapabilityState.value is PrivilegedCapabilityState.Degraded,
+            )
+            assertTrue(SwitchrAccessibilityService.debugTraceState.value.enabled)
+            assertEquals(1, SwitchrAccessibilityService.debugTraceState.value.entries.size)
+            assertTrue(
+                SwitchrAccessibilityService.dispatchMruCommand(
+                    MruRuntimeCommand.PerformGlobalAction(SystemGlobalAction.HOME),
+                ),
+            )
 
-        val staticFields = SwitchrAccessibilityService::class.java.declaredFields
-            .filter { Modifier.isStatic(it.modifiers) }
-        val forbiddenTypes = listOf(
-            Context::class.java,
-            Activity::class.java,
-            AccessibilityService::class.java,
-            SwitchrAccessibilityService::class.java,
-            View::class.java,
-            WindowManager::class.java,
-            MruEngine::class.java,
-            IconPackRepository::class.java,
-            EdgeTriggerConfigRepository::class.java,
-            com.switchr.app.render.SwitcherConfigRepository::class.java,
-            ShizukuController::class.java,
-            PrivilegedConfigRepository::class.java,
-            Bitmap::class.java,
-            Drawable::class.java,
-        )
+            val staticFields = SwitchrAccessibilityService::class.java.declaredFields
+                .filter { Modifier.isStatic(it.modifiers) }
+            val forbiddenTypes = listOf(
+                Context::class.java,
+                Activity::class.java,
+                AccessibilityService::class.java,
+                SwitchrAccessibilityService::class.java,
+                View::class.java,
+                WindowManager::class.java,
+                MruEngine::class.java,
+                IconPackRepository::class.java,
+                EdgeTriggerConfigRepository::class.java,
+                com.switchr.app.render.SwitcherConfigRepository::class.java,
+                ShizukuController::class.java,
+                PrivilegedConfigRepository::class.java,
+                Bitmap::class.java,
+                Drawable::class.java,
+            )
 
-        val visited = IdentityHashMap<Any, Boolean>()
-        val queue = ArrayDeque<Pair<String, Any>>()
+            val visited = IdentityHashMap<Any, Boolean>()
+            val queue = ArrayDeque<Pair<String, Any>>()
 
-        for (field in staticFields) {
-            for (forbidden in forbiddenTypes) {
-                assertFalse(
-                    "Static/companion field ${field.name} must not retain ${forbidden.simpleName}",
-                    forbidden.isAssignableFrom(field.type),
-                )
-            }
-            if (runCatching { field.isAccessible = true }.isSuccess) {
-                val value = field.get(null)
-                if (value != null && visited.put(value, true) == null) {
-                    queue.addLast(field.name to value)
+            for (field in staticFields) {
+                for (forbidden in forbiddenTypes) {
+                    assertFalse(
+                        "Static/companion field ${field.name} must not retain ${forbidden.simpleName}",
+                        forbidden.isAssignableFrom(field.type),
+                    )
+                }
+                if (runCatching { field.isAccessible = true }.isSuccess) {
+                    val value = field.get(null)
+                    if (value != null && visited.put(value, true) == null) {
+                        queue.addLast(field.name to value)
+                    }
                 }
             }
-        }
 
-        while (queue.isNotEmpty()) {
-            val (path, instance) = queue.removeFirst()
-            val runtimeClass = instance.javaClass
-            for (forbidden in forbiddenTypes) {
-                assertFalse(
-                    "Reachable static graph at '$path' (${runtimeClass.name}) must not retain ${forbidden.simpleName}",
-                    forbidden.isAssignableFrom(runtimeClass),
-                )
-            }
-            if (instance is String || instance is Number || instance is Boolean || instance is Enum<*> || instance is Class<*>) {
-                continue
-            }
-            if (instance is StateFlow<*>) {
-                val flowValue = instance.value
-                if (flowValue != null && visited.put(flowValue, true) == null) {
-                    queue.addLast("$path.value" to flowValue)
+            while (queue.isNotEmpty()) {
+                val (path, instance) = queue.removeFirst()
+                val runtimeClass = instance.javaClass
+                for (forbidden in forbiddenTypes) {
+                    assertFalse(
+                        "Reachable static graph at '$path' (${runtimeClass.name}) must not retain ${forbidden.simpleName}",
+                        forbidden.isAssignableFrom(runtimeClass),
+                    )
                 }
-            }
-            if (runtimeClass.name.startsWith("com.switchr.app.")) {
-                var cls: Class<*>? = runtimeClass
-                while (cls != null && cls.name.startsWith("com.switchr.app.")) {
-                    for (nestedField in cls.declaredFields) {
-                        if (Modifier.isStatic(nestedField.modifiers)) continue
-                        for (forbidden in forbiddenTypes) {
-                            assertFalse(
-                                "Nested field $path.${nestedField.name} must not declare ${forbidden.simpleName}",
-                                forbidden.isAssignableFrom(nestedField.type),
-                            )
-                        }
-                        if (runCatching { nestedField.isAccessible = true }.isSuccess) {
-                            val nestedVal = nestedField.get(instance)
-                            if (nestedVal != null && visited.put(nestedVal, true) == null) {
-                                queue.addLast("$path.${nestedField.name}" to nestedVal)
+                if (instance is String || instance is Number || instance is Boolean || instance is Enum<*> || instance is Class<*>) {
+                    continue
+                }
+                if (instance is StateFlow<*>) {
+                    val flowValue = instance.value
+                    if (flowValue != null && visited.put(flowValue, true) == null) {
+                        queue.addLast("$path.value" to flowValue)
+                    }
+                }
+                if (runtimeClass.name.startsWith("com.switchr.app.")) {
+                    var cls: Class<*>? = runtimeClass
+                    while (cls != null && cls.name.startsWith("com.switchr.app.")) {
+                        for (nestedField in cls.declaredFields) {
+                            if (Modifier.isStatic(nestedField.modifiers)) continue
+                            for (forbidden in forbiddenTypes) {
+                                assertFalse(
+                                    "Nested field $path.${nestedField.name} must not declare ${forbidden.simpleName}",
+                                    forbidden.isAssignableFrom(nestedField.type),
+                                )
+                            }
+                            if (runCatching { nestedField.isAccessible = true }.isSuccess) {
+                                val nestedVal = nestedField.get(instance)
+                                if (nestedVal != null && visited.put(nestedVal, true) == null) {
+                                    queue.addLast("$path.${nestedField.name}" to nestedVal)
+                                }
                             }
                         }
+                        cls = cls.superclass
                     }
-                    cls = cls.superclass
                 }
             }
+        } finally {
+            SwitchrAccessibilityService.clearDebugTrace()
+            SwitchrAccessibilityService.switcherRuntimeHub.publishConfig(SwitcherConfig())
         }
     }
 
@@ -1451,5 +1471,300 @@ class SwitchrAccessibilityServiceTest {
         )
         assertEquals(twitter0.packageName, selectedPkg())
         coord.teardown()
+    }
+
+    @Test
+    fun optInDebugTracingCapturesWinEventShizuku4bAndGesturesAcrossFalseTrueFalseLifecycle() = runTest {
+        SwitchrAccessibilityService.clearDebugTrace()
+        SwitchrAccessibilityService.switcherRuntimeHub.publishConfig(SwitcherConfig(debugTracingEnabled = false))
+
+        val ownPkg = "com.switchr.app"
+        val twitterPkg = "com.twitter.android"
+        val chromePkg = "com.android.chrome"
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val knownNonApps = setOf(WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE, "com.google.android.inputmethod.latin")
+        val knownValid = setOf(twitterPkg, chromePkg, homePkg)
+        val screen = ScreenRect(0, 0, 1080, 2424)
+        val strip = ScreenRect(0, 500, 53, 1000)
+
+        val logLines = mutableListOf<String>()
+        var nowMs = 5_000L
+        var sessionValid = true
+        val tracer = ServiceDebugTracer(
+            hub = SwitchrAccessibilityService.debugTraceHub,
+            clock = { nowMs },
+            logSink = { line -> logLines += line },
+            isSessionValid = { sessionValid },
+        )
+
+        val syncSupervisor = SupervisorJob(coroutineContext[Job])
+        val syncScope = CoroutineScope(coroutineContext + syncSupervisor)
+        val testDispatcher = StandardTestDispatcher(testScheduler)
+        var persistedMru = MruPersistedState(
+            mruEntries = listOf(
+                MruEntry(twitterPkg, lastActiveEpochMs = 2_000L),
+                MruEntry(chromePkg, lastActiveEpochMs = 1_000L),
+            ),
+        )
+        val engine = MruEngine(
+            catalog = object : LaunchableAppCatalog {
+                override fun queryLaunchableApps(): CatalogSnapshot = CatalogSnapshot(
+                    mapOf(
+                        twitterPkg to LaunchableAppInfo(twitterPkg, label = "Twitter"),
+                        chromePkg to LaunchableAppInfo(chromePkg, label = "Chrome"),
+                    ),
+                )
+            },
+            imeResolver = object : ImePackageResolver {
+                override fun queryImePackages(): Set<String> = emptySet()
+            },
+            usageStatsGateway = object : UsageStatsGateway {
+                override fun checkPermission(): UsageStatsPermissionState = UsageStatsPermissionState.DENIED
+                override fun queryResumeEvents(beginEpochMs: Long, endEpochMs: Long): List<UsageResumeEvent> = emptyList()
+            },
+            persistence = object : MruPersistenceStore {
+                override suspend fun readState(): MruPersistedState = persistedMru
+                override suspend fun writeState(state: MruPersistedState) { persistedMru = state }
+                override suspend fun writeMruEntries(entries: List<MruEntry>) {
+                    persistedMru = persistedMru.copy(mruEntries = entries)
+                }
+            },
+            engineScope = syncScope,
+        )
+        engine.hydrate()
+
+        var nextRunning = RunningTasksSnapshot(
+            runningPackages = setOf(twitterPkg, chromePkg),
+            taskIdsByPackage = mapOf(twitterPkg to 11, chromePkg to 22),
+            topTaskPackage = twitterPkg,
+            capturedAtUptimeMs = 5_000L,
+        )
+        val rawPriv = object : PrivilegedController {
+            override val capabilityState: PrivilegedCapabilityState = PrivilegedCapabilityState.ShizukuReady
+            override val isForceCloseSupported: Boolean = true
+            override fun launchApp(packageName: String): LaunchAppResult = LaunchAppResult.Launched(true)
+            override fun launchAppAdjacent(packageName: String): LaunchAppResult = LaunchAppResult.Launched(true)
+            override fun queryRunningPackages(): Set<String> = nextRunning.runningPackages
+            override fun queryRunningTasksSnapshot(): RunningTasksSnapshot = nextRunning
+            override fun closeApp(packageName: String, taskId: Int?): CloseAppResult = CloseAppResult.Closed(true)
+        }
+        val diagFlow = MutableStateFlow(
+            ShizukuDiagnosticsSnapshot(
+                shizukuEnabled = true,
+                capabilityState = PrivilegedCapabilityState.ShizukuReady,
+                activeBackend = ShizukuBackendKind.BINDER,
+            ),
+        )
+        val refreshSignals = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+        val tracingPriv = TracingPrivilegedController(
+            delegate = rawPriv,
+            activeBackendProvider = { diagFlow.value.activeBackend },
+            tracer = tracer,
+        )
+        val syncJob = PrivilegedMruSyncCoordinator.start(
+            scope = syncScope,
+            ioDispatcher = testDispatcher,
+            mruEngine = engine,
+            privilegedController = tracingPriv,
+            diagnosticsFlow = diagFlow,
+            externalRefreshSignals = refreshSignals,
+            isSessionValid = { sessionValid },
+        )
+
+        var currentFg: String? = twitterPkg
+        val renderer = NoOpSwitcherRenderer()
+        val actionCoord = AppSwitcherActionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { sessionValid },
+            globalActionPerformer = { true },
+            privilegedController = tracingPriv,
+        )
+        val coord = SwitcherSessionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { sessionValid },
+            renderer = renderer,
+            actionCoordinator = actionCoord,
+            triggerRuntimeHub = EdgeTriggerRuntimeHub(ownPackageName = ownPkg),
+            switcherRuntimeHub = SwitchrAccessibilityService.switcherRuntimeHub,
+            clock = SwitcherClock { nowMs },
+            timerScheduler = object : GestureTimerScheduler {
+                override fun scheduleAt(token: TimerToken, uptimeMs: Long) = Unit
+                override fun cancel(token: TimerToken) = Unit
+                override fun cancelAll() = Unit
+            },
+            frameClockDriver = object : FrameClockDriver {
+                override var isRunning: Boolean = false
+                override fun start(callback: FrameTickCallback) { isRunning = true }
+                override fun stop() { isRunning = false }
+            },
+            hapticPerformer = {},
+            scrollerPort = DeterministicInertialScroller(SwitcherClock { nowMs }),
+            onDelegatedBack = { true },
+            mruSnapshotProvider = { engine.state.value },
+            homePackagesProvider = { setOf(homePkg) },
+            actionExecutor = SwitcherActionExecutor.INLINE,
+            ownPackageName = ownPkg,
+            liveForegroundPackageProvider = {
+                resolveLiveExternalForegroundPackage(
+                    currentForegroundPackage = currentFg,
+                    shizukuTopTaskPackage = nextRunning.topTaskPackage,
+                    mruExternalForegroundPackage = engine.state.value.currentExternalForegroundPackage,
+                    ownPackageName = ownPkg,
+                    knownNonAppPackages = knownNonApps,
+                )
+            },
+            debugTier1Provider = {
+                normalizeTier1ExternalForeground(currentFg, knownNonApps)
+            },
+            debugTier2Provider = {
+                normalizeTier2ShizukuForeground(nextRunning.topTaskPackage, ownPkg, knownNonApps)
+            },
+            gestureTraceSink = tracer,
+        )
+
+        try {
+            // 1. Disabled by default: 4B sync, WIN_EVENT, and gesture produce 0 entries & 0 logSink lines
+            advanceUntilIdle()
+            val disabledRes = WindowSnapshotAnalyzer.resolveForegroundAppPackageDetailed(
+                currentForegroundPackage = currentFg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                eventWindowId = 10,
+                eventPackageName = chromePkg,
+                windows = listOf(ObservedWindow(id = 10, kind = WindowKind.APPLICATION, bounds = screen)),
+                knownNonAppPackages = knownNonApps,
+                ownPackageName = ownPkg,
+                knownValidForegroundPackages = knownValid,
+                homePackages = setOf(homePkg),
+            )
+            tracer.recordWinEvent(chromePkg, 10, disabledRes.matchedWindowKind, currentFg, disabledRes.packageName, disabledRes.reason)
+            assertTrue(SwitchrAccessibilityService.debugTraceState.value.entries.isEmpty())
+            assertTrue(logLines.isEmpty())
+
+            // 2. Enable via SwitcherRuntimeHub -> SHIZUKU_4B refresh wakes and records BINDER snapshot
+            SwitchrAccessibilityService.switcherRuntimeHub.publishConfig(
+                SwitcherConfig(debugTracingEnabled = true, quickFlipEnabled = false),
+            )
+            coord.onSwitcherConfigUpdated(SwitcherConfig(debugTracingEnabled = true, quickFlipEnabled = false))
+            assertTrue(SwitchrAccessibilityService.debugTraceState.value.enabled)
+            assertTrue(refreshSignals.tryEmit(Unit))
+            advanceUntilIdle()
+
+            // Duplicate identical refresh within TTL is deduplicated
+            assertTrue(refreshSignals.tryEmit(Unit))
+            advanceUntilIdle()
+            assertEquals(1, SwitchrAccessibilityService.debugTraceState.value.entries.count { it.kind == DebugTraceEventKind.SHIZUKU_4B })
+
+            // Backend / topTask change emits new SHIZUKU_4B
+            nowMs += 100L
+            nextRunning = nextRunning.copy(topTaskPackage = chromePkg)
+            diagFlow.value = diagFlow.value.copy(activeBackend = ShizukuBackendKind.SHELL_FALLBACK)
+            assertTrue(refreshSignals.tryEmit(Unit))
+            advanceUntilIdle()
+
+            // Leaving ShizukuReady emits topTask=null runningCount=0
+            nowMs += 50L
+            diagFlow.value = ShizukuDiagnosticsSnapshot(
+                shizukuEnabled = true,
+                capabilityState = PrivilegedCapabilityState.Degraded("binder_dead"),
+                activeBackend = ShizukuBackendKind.NONE,
+            )
+            tracingPriv.onCapabilityLeftReady(ShizukuBackendKind.NONE)
+            advanceUntilIdle()
+
+            val shizukuEntries = SwitchrAccessibilityService.debugTraceState.value.entries.filter {
+                it.kind == DebugTraceEventKind.SHIZUKU_4B
+            }
+            assertEquals(3, shizukuEntries.size)
+            assertTrue(shizukuEntries[0].message.contains("topTask=$twitterPkg runningCount=2 backend=BINDER"))
+            assertTrue(shizukuEntries[1].message.contains("topTask=$chromePkg runningCount=2 backend=SHELL_FALLBACK"))
+            assertTrue(shizukuEntries[2].message.contains("topTask=null runningCount=0 backend=NONE"))
+
+            // 3. WIN_EVENT accepted + rejected_own_missing_window
+            nowMs += 50L
+            val prev = currentFg
+            val accepted = WindowSnapshotAnalyzer.resolveForegroundAppPackageDetailed(
+                currentForegroundPackage = prev,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                eventWindowId = 10,
+                eventPackageName = twitterPkg,
+                windows = listOf(ObservedWindow(id = 10, kind = WindowKind.APPLICATION, bounds = screen)),
+                knownNonAppPackages = knownNonApps,
+                ownPackageName = ownPkg,
+                knownValidForegroundPackages = knownValid,
+                homePackages = setOf(homePkg),
+            )
+            currentFg = accepted.packageName
+            tracer.recordWinEvent(twitterPkg, 10, accepted.matchedWindowKind, prev, accepted.packageName, accepted.reason)
+
+            nowMs += 20L
+            val rejected = WindowSnapshotAnalyzer.resolveForegroundAppPackageDetailed(
+                currentForegroundPackage = currentFg,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                eventWindowId = 888,
+                eventPackageName = ownPkg,
+                windows = listOf(ObservedWindow(id = 10, kind = WindowKind.APPLICATION, bounds = screen)),
+                knownNonAppPackages = knownNonApps,
+                ownPackageName = ownPkg,
+                knownValidForegroundPackages = knownValid,
+                homePackages = setOf(homePkg),
+            )
+            tracer.recordWinEvent(ownPkg, 888, rejected.matchedWindowKind, currentFg, rejected.packageName, rejected.reason)
+
+            // 4. Full gesture records GESTURE_DOWN + GESTURE_END
+            nowMs += 30L
+            coord.onEdgeTouch(
+                EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+                10f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+            )
+            nowMs += 90L
+            coord.onEdgeTouch(
+                EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+                320f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+            )
+            nowMs += 20L
+            coord.onEdgeTouch(
+                EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP,
+                320f, 850f, nowMs, strip, emptyList(), screen, 2.625f,
+            )
+
+            val activeEntries = SwitchrAccessibilityService.debugTraceState.value.entries
+            assertEquals(7, activeEntries.size)
+            assertEquals(7, logLines.size)
+            assertTrue(activeEntries.any { it.kind == DebugTraceEventKind.WIN_EVENT && it.message.contains("reason=accepted_app") })
+            assertTrue(activeEntries.any { it.kind == DebugTraceEventKind.WIN_EVENT && it.message.contains("reason=rejected_own_missing_window") })
+            assertTrue(activeEntries.any { it.kind == DebugTraceEventKind.GESTURE_DOWN && it.message.contains("offered=$chromePkg") })
+            assertTrue(activeEntries.any { it.kind == DebugTraceEventKind.GESTURE_END && it.message.contains("outcome=COMMIT($chromePkg)") })
+
+            // 5. Disable tracing -> preserves buffered 7 entries for copy while blocking new entries
+            SwitchrAccessibilityService.switcherRuntimeHub.publishConfig(
+                SwitcherConfig(debugTracingEnabled = false, quickFlipEnabled = false),
+            )
+            coord.onSwitcherConfigUpdated(SwitcherConfig(debugTracingEnabled = false, quickFlipEnabled = false))
+            assertFalse(SwitchrAccessibilityService.debugTraceState.value.enabled)
+            tracer.recordWinEvent(homePkg, -1, null, currentFg, homePkg, WindowSnapshotAnalyzer.REASON_ACCEPTED_HOME)
+            assertEquals(7, SwitchrAccessibilityService.debugTraceState.value.entries.size)
+            assertEquals(7, logLines.size)
+
+            // 6. Stale session blocked even when hub re-enabled
+            SwitchrAccessibilityService.switcherRuntimeHub.publishConfig(SwitcherConfig(debugTracingEnabled = true))
+            sessionValid = false
+            tracer.recordWinEvent(homePkg, -1, null, currentFg, homePkg, WindowSnapshotAnalyzer.REASON_ACCEPTED_HOME)
+            assertEquals(7, SwitchrAccessibilityService.debugTraceState.value.entries.size)
+
+            // 7. clearDebugTrace empties buffer & resets counters
+            SwitchrAccessibilityService.clearDebugTrace()
+            val cleared = SwitchrAccessibilityService.debugTraceState.value
+            assertTrue(cleared.entries.isEmpty())
+            assertEquals(0L, cleared.totalRecordedCount)
+            assertEquals(0L, cleared.droppedCount)
+        } finally {
+            sessionValid = false
+            coord.teardown()
+            syncJob.cancelAndJoin()
+            engine.close()
+            syncSupervisor.cancelAndJoin()
+            SwitchrAccessibilityService.clearDebugTrace()
+            SwitchrAccessibilityService.switcherRuntimeHub.publishConfig(SwitcherConfig())
+        }
     }
 }

@@ -27,6 +27,7 @@
    - **Cero** `android.permission.QUERY_ALL_PACKAGES`.
    - Esta prohibición aplica al manifiesto fuente (`app/src/main/AndroidManifest.xml`), al manifiesto fusionado (`processDebugManifest`) y al APK final (auditado fail-closed por `ManifestSecurityTest` y por `aapt2 dump permissions` en `scripts/verify.sh --check-apk`).
 2. **Cero Telemetría:** Prohibido incluir analytics, crash reporters remotos, clientes HTTP, WebSockets o `WebView` con acceso a red.
+   - **Modo Debug Local Opt-In (`TKT-013`):** El diagnóstico en vivo de foreground (`Tier 1`/`Tier 2`/`Tier 3`), Shizuku `4B` y gestos (`debugTracingEnabled = false` por defecto en `SwitcherConfig`) opera exclusivamente en RAM mediante un buffer circular acotado (`100` entradas en `DebugTraceHub`), `0` archivos de traza en disco, `0` red, fast-path `@Volatile` con `0` asignaciones cuando está desactivado y `0` inspección de `AccessibilityNodeInfo`, con espejo opcional en `Logcat` (`SwitchrDebug`) y copia manual explícita al portapapeles desde `IconPacksAndDiagnosticsScreen`.
 3. **Aislamiento de Backups y Transferencias:**
    - `android:allowBackup="false"` obligatorio en `<application>`.
    - `android:dataExtractionRules="@xml/data_extraction_rules"` obligatorio excluyendo todos los dominios (`root`, `file`, `database`, `sharedpref`, `external`) tanto en `<cloud-backup>` como en `<device-transfer>`.
