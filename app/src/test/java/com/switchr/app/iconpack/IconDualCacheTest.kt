@@ -430,6 +430,20 @@ class IconDualCacheTest {
                 bottomLeft = 0.4f,
             ),
         )
+        val customMixedTension = IconShapeSpec(
+            preset = IconShapePreset.CUSTOM,
+            custom = customCut.custom.copy(
+                topLeftFamily = CustomCornerFamily.SQUARE,
+                topRightFamily = CustomCornerFamily.ROUNDED,
+                bottomRightFamily = CustomCornerFamily.CUT,
+                bottomLeftFamily = CustomCornerFamily.ROUNDED,
+                curveTension = 0.85f,
+            ),
+        )
+        assertNotEquals(customCut.cacheToken, customMixedTension.cacheToken)
+        assertFalse(customMixedTension.cacheToken.contains(':'))
+        assertFalse(customMixedTension.cacheToken.contains('|'))
+
         val packMonoShaped = IconCacheKey.buildPackIdentity(
             activePackPackageName = "com.pack.adaptive",
             activePackVersionCode = 77L,
@@ -437,11 +451,11 @@ class IconDualCacheTest {
             forceSystemOverride = false,
             themedMonochromeFallback = true,
             monochromePalette = MonochromePalette(0xFF112233.toInt(), 0xFFAABBCC.toInt()),
-            iconShape = customCut,
+            iconShape = customMixedTension,
             legacyReshapeMode = LegacyIconReshapeMode.ALWAYS,
         )
         assertEquals(expectedMonoToken, IconCacheKey.extractMonochromeToken(packMonoShaped))
-        assertEquals(customCut.cacheToken, IconCacheKey.extractShapeToken(packMonoShaped))
+        assertEquals(customMixedTension.cacheToken, IconCacheKey.extractShapeToken(packMonoShaped))
         assertEquals(LegacyIconReshapeMode.ALWAYS.name, IconCacheKey.extractLegacyModeToken(packMonoShaped))
 
         val workShapedKey = IconCacheKey(

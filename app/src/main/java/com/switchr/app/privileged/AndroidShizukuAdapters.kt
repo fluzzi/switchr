@@ -916,6 +916,7 @@ object SwitchrPrivilegedStoreProvider {
             onErrorLogger = { message, error ->
                 Log.e(TAG, message, error)
             },
+            sleeper = PrivilegedSleeper { ms -> if (ms > 0L) Thread.sleep(ms) },
         )
 
         val repository = PrivilegedConfigRepository(

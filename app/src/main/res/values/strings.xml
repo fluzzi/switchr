@@ -291,6 +291,7 @@
     <string name="apps_pairs_duplicate_warning">Ese par exacto ya existe en este slot.</string>
     <string name="apps_pairs_same_warning">Elige dos apps o perfiles distintos.</string>
     <string name="apps_pairs_empty">Sin App Pairs fijados en este slot.</string>
+    <string name="split_screen_requires_shizuku_banner" formatted="false">Pantalla dividida automática requiere Shizuku o estar ya en multi-ventana</string>
 
     <!-- 3C Quick Search -->
     <string name="switcher_quick_search_toggle">3C Búsqueda rápida en Slidebar</string>
@@ -309,14 +310,20 @@
     <string name="icons_shape_more_title">Elegir forma de ícono</string>
     <string name="icons_shape_custom_title">Forma personalizada</string>
     <string name="icons_shape_corner_family">Tipo de esquina</string>
-    <string name="icons_shape_family_rounded">Redondeada</string>
+    <string name="icons_shape_family_square">Cuadrada</string>
+    <string name="icons_shape_family_rounded">Circular</string>
     <string name="icons_shape_family_cut">Cortada</string>
     <string name="icons_shape_corners_linked">Vincular las 4 esquinas</string>
     <string name="icons_shape_corner_all">Radio uniforme (%1$d%%)</string>
+    <string name="icons_shape_corner_tl_title">Sup. izquierda</string>
+    <string name="icons_shape_corner_tr_title">Sup. derecha</string>
+    <string name="icons_shape_corner_br_title">Inf. derecha</string>
+    <string name="icons_shape_corner_bl_title">Inf. izquierda</string>
     <string name="icons_shape_corner_tl">Sup. izquierda (%1$d%%)</string>
     <string name="icons_shape_corner_tr">Sup. derecha (%1$d%%)</string>
     <string name="icons_shape_corner_br">Inf. derecha (%1$d%%)</string>
     <string name="icons_shape_corner_bl">Inf. izquierda (%1$d%%)</string>
+    <string name="icons_shape_curve_tension">Curvatura (%1$d%%)</string>
     <string name="icons_shape_apply">Aplicar forma</string>
     <string name="icons_legacy_reshape_title">Adaptar íconos antiguos (Reshape Legacy)</string>
     <string name="icons_legacy_reshape_off">Desactivado</string>

@@ -496,6 +496,12 @@ fun createFileBackedSwitcherConfigDataStore(
     },
 )
 
+internal fun formatUnreadBadgeLabel(count: Int): String = when {
+    count <= 0 -> ""
+    count <= 99 -> count.toString()
+    else -> "99+"
+}
+
 /**
  * Process-wide singleton providing the single SwitcherConfig DataStore and [SwitcherConfigRepository].
  * Publishes unidirectionally to [SwitchrAccessibilityService.switcherRuntimeHub] without retaining
@@ -1159,6 +1165,15 @@ internal class SwitcherOverlayView(
     fun triggerCloseUnsupportedFeedback(targetItem: SwitcherItemModel) {
         closeUnsupportedStartMs = SystemClock.uptimeMillis()
         closeUnsupportedLabel = "${targetItem.label}: Force-close requires Shizuku (TKT-007)"
+        startLocalAnimations()
+        invalidate()
+    }
+
+    fun triggerSplitScreenUnsupportedFeedback(targetItem: SwitcherItemModel) {
+        closeUnsupportedStartMs = SystemClock.uptimeMillis()
+        val msg = runCatching { context.getString(R.string.split_screen_requires_shizuku_banner) }
+            .getOrDefault("Pantalla dividida automática requiere Shizuku o estar ya en multi-ventana")
+        closeUnsupportedLabel = "${targetItem.label}: $msg"
         startLocalAnimations()
         invalidate()
     }
@@ -2321,10 +2336,8 @@ internal class SwitcherOverlayView(
             val badgeText = BADGE_LABELS[badgeIdx]
             val bx = cx + half * 0.72f
             val by = cy - half * 0.72f
-            val isSingleDot = badgeIdx == 1
-            val badgeHalfH = if (isSingleDot) 5.5f * d else 7.5f * d
+            val badgeHalfH = 7.5f * d
             val badgeHalfW = when {
-                isSingleDot -> badgeHalfH
                 badgeText.length >= 3 -> 11.5f * d
                 badgeText.length == 2 -> 9.2f * d
                 else -> badgeHalfH
@@ -2339,12 +2352,11 @@ internal class SwitcherOverlayView(
             badgeRingPaint.alpha = (255f * alphaFraction).roundToInt().coerceIn(0, 255)
             canvas.drawRoundRect(badgeRectF, badgeHalfH, badgeHalfH, badgeRingPaint)
 
-            if (!isSingleDot) {
-                badgeTextPaint.color = sysOnPrimary
-                badgeTextPaint.textSize = 9.0f * d
-                badgeTextPaint.alpha = (255f * alphaFraction).roundToInt().coerceIn(0, 255)
-                canvas.drawText(badgeText, bx, by + 3.2f * d, badgeTextPaint)
-            }
+            badgeTextPaint.color = sysOnPrimary
+            badgeTextPaint.textSize = 9.0f * d
+            badgeTextPaint.alpha = (255f * alphaFraction).roundToInt().coerceIn(0, 255)
+            val baselineY = by - (badgeTextPaint.ascent() + badgeTextPaint.descent()) * 0.5f
+            canvas.drawText(badgeText, bx, baselineY, badgeTextPaint)
         }
 
         // 4B Live-in-memory indicator dot
@@ -2473,8 +2485,16 @@ internal class SwitcherOverlayView(
         alphaFraction: Float,
     ) {
         if (closeUnsupportedLabel.isEmpty()) return
-        titlePaint.textSize = 12f * d
-        val textW = titlePaint.measureText(closeUnsupportedLabel).coerceAtMost(screenW - 48f * d)
+        val maxTextW = (screenW - 48f * d).coerceAtLeast(64f * d)
+        var textSizePx = 12f * d
+        titlePaint.textSize = textSizePx
+        var rawW = titlePaint.measureText(closeUnsupportedLabel)
+        if (rawW > maxTextW && rawW > 0f) {
+            textSizePx = (textSizePx * (maxTextW / rawW)).coerceAtLeast(9.5f * d)
+            titlePaint.textSize = textSizePx
+            rawW = titlePaint.measureText(closeUnsupportedLabel)
+        }
+        val textW = rawW.coerceAtMost(maxTextW)
         val pillW = textW + 28f * d
         val pillH = 34f * d
         val cx = screenW * 0.5f
@@ -2770,12 +2790,7 @@ internal class SwitcherOverlayView(
         const val LABEL_NO_RECENT_APPS = "No Recent Apps"
 
         val BADGE_LABELS: Array<String> = Array(101) { count ->
-            when {
-                count <= 0 -> ""
-                count == 1 -> "•"
-                count <= 99 -> count.toString()
-                else -> "99+"
-            }
+            formatUnreadBadgeLabel(count)
         }
 
         fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t
@@ -2850,7 +2865,8 @@ private class SearchEditText(
 private class OverlayFrameContainer(
     context: Context,
     private val onOverlayBackPressed: () -> Boolean,
-    private val onImeBottomInsetChanged: (topInsetPx: Int, bottomInsetPx: Int) -> Unit,
+    private val onImeBottomInsetChanged: (topInsetPx: Int, bottomInsetPx: Int, imeShown: Boolean) -> Unit,
+    private val onHostWindowFocusChanged: (Boolean) -> Unit = {},
 ) : FrameLayout(context) {
     private val api33Bridge: BackInvokedBridge? =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -2864,9 +2880,14 @@ private class OverlayFrameContainer(
         setOnApplyWindowInsetsListener { _, insets ->
             val imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom
             val sysBars = insets.getInsets(WindowInsets.Type.systemBars())
-            onImeBottomInsetChanged(sysBars.top, max(imeBottom, sysBars.bottom))
+            onImeBottomInsetChanged(sysBars.top, max(imeBottom, sysBars.bottom), imeBottom > 0)
             insets
         }
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        onHostWindowFocusChanged(hasWindowFocus)
     }
 
     fun setBackCallbackDesired(desired: Boolean) {
@@ -3168,6 +3189,12 @@ private class QuickSearchOverlayPanel(
     private var catalog: List<LaunchableAppInfo> = emptyList()
     private var mruKeys: List<AppProfileKey> = emptyList()
     private var suppressWatcher: Boolean = false
+    private var pendingAutoShowIme: Boolean = false
+    private val retryShowImeRunnable = Runnable {
+        if (pendingAutoShowIme && visibility == View.VISIBLE) {
+            triggerShowImeNow(allowRetry = false)
+        }
+    }
 
     private val searchEditText = SearchEditText(context, onPreImeBack = onDismissRequested)
     private val clearButton = TextView(context)
@@ -3200,6 +3227,9 @@ private class QuickSearchOverlayPanel(
             background = null
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             isSingleLine = true
+            isFocusable = true
+            isFocusableInTouchMode = true
+            showSoftInputOnFocus = true
             imeOptions = EditorInfo.IME_ACTION_SEARCH or EditorInfo.IME_FLAG_NO_EXTRACT_UI
             addTextChangedListener(
                 object : TextWatcher {
@@ -3280,7 +3310,7 @@ private class QuickSearchOverlayPanel(
         }
     }
 
-    fun showAndFocus(newCatalog: List<LaunchableAppInfo>, newMruKeys: List<AppProfileKey>) {
+    fun prepareToShow(newCatalog: List<LaunchableAppInfo>, newMruKeys: List<AppProfileKey>) {
         catalog = newCatalog
         mruKeys = newMruKeys
         refreshSurfaceColors()
@@ -3289,17 +3319,50 @@ private class QuickSearchOverlayPanel(
         suppressWatcher = false
         updateFilteredResults("")
         visibility = View.VISIBLE
+    }
+
+    fun requestSearchFocusAndIme() {
+        if (visibility != View.VISIBLE) return
+        pendingAutoShowIme = true
         searchEditText.requestFocus()
-        searchEditText.post {
-            if (visibility == View.VISIBLE) {
-                searchEditText.requestFocus()
-                val imm = context.getSystemService(InputMethodManager::class.java)
-                imm?.showSoftInput(searchEditText, InputMethodManager.SHOW_IMPLICIT)
+        if (hasWindowFocus()) {
+            triggerShowImeNow(allowRetry = true)
+        }
+    }
+
+    fun onHostWindowFocusChanged(hasWindowFocus: Boolean) {
+        if (hasWindowFocus && pendingAutoShowIme && visibility == View.VISIBLE) {
+            triggerShowImeNow(allowRetry = true)
+        }
+    }
+
+    fun onImeShownObserved() {
+        if (visibility == View.VISIBLE) {
+            pendingAutoShowIme = false
+        }
+    }
+
+    private fun triggerShowImeNow(allowRetry: Boolean) {
+        searchEditText.requestFocus()
+        searchEditText.windowInsetsController?.show(WindowInsets.Type.ime())
+        val imm = context.getSystemService(InputMethodManager::class.java)
+        val accepted = imm?.showSoftInput(searchEditText, InputMethodManager.SHOW_IMPLICIT) ?: false
+        if (accepted) {
+            if (!allowRetry) {
+                pendingAutoShowIme = false
             }
+        } else if (allowRetry) {
+            searchEditText.removeCallbacks(retryShowImeRunnable)
+            searchEditText.postDelayed(retryShowImeRunnable, IME_SHOW_RETRY_DELAY_MS)
+        } else {
+            pendingAutoShowIme = false
         }
     }
 
     fun hideAndClearIme() {
+        pendingAutoShowIme = false
+        searchEditText.removeCallbacks(retryShowImeRunnable)
+        searchEditText.windowInsetsController?.hide(WindowInsets.Type.ime())
         val imm = context.getSystemService(InputMethodManager::class.java)
         imm?.hideSoftInputFromWindow(searchEditText.windowToken, 0)
         searchEditText.clearFocus()
@@ -3308,6 +3371,10 @@ private class QuickSearchOverlayPanel(
         suppressWatcher = false
         resultsView.setResults(emptyList())
         visibility = View.GONE
+    }
+
+    private companion object {
+        const val IME_SHOW_RETRY_DELAY_MS: Long = 60L
     }
 
     private fun updateFilteredResults(query: String) {
@@ -3387,12 +3454,18 @@ internal class AndroidWindowSwitcherRenderer(
                 false
             }
         },
-        onImeBottomInsetChanged = { topPx, bottomPx ->
+        onImeBottomInsetChanged = { topPx, bottomPx, imeShown ->
+            if (imeShown) {
+                quickSearchPanel.onImeShownObserved()
+            }
             if (topPx != imeTopInsetPx || bottomPx != imeBottomInsetPx) {
                 imeTopInsetPx = topPx
                 imeBottomInsetPx = bottomPx
                 updateQuickSearchPanelMargins()
             }
+        },
+        onHostWindowFocusChanged = { hasFocus ->
+            quickSearchPanel.onHostWindowFocusChanged(hasFocus)
         },
     ).apply {
         addView(
@@ -3497,6 +3570,11 @@ internal class AndroidWindowSwitcherRenderer(
         syncOverlayWindowState()
     }
 
+    override fun triggerSplitScreenUnsupportedFeedback(targetItem: SwitcherItemModel) {
+        overlayView.triggerSplitScreenUnsupportedFeedback(targetItem)
+        syncOverlayWindowState()
+    }
+
     override fun setOverlayInteractive(interactive: Boolean) {
         if (!interactive) {
             if (committedFocusMode == OverlayWindowFocusMode.IME_SEARCH_FOCUSABLE) {
@@ -3556,19 +3634,24 @@ internal class AndroidWindowSwitcherRenderer(
 
     private fun syncOverlayWindowState() {
         val targetMode = deriveOverlayWindowFocusMode(currentState, latestViewport)
-        if (committedFocusMode == OverlayWindowFocusMode.IME_SEARCH_FOCUSABLE &&
+        val exitingImeSearch = committedFocusMode == OverlayWindowFocusMode.IME_SEARCH_FOCUSABLE &&
             targetMode != OverlayWindowFocusMode.IME_SEARCH_FOCUSABLE
-        ) {
-            quickSearchPanel.hideAndClearIme()
-        } else if (committedFocusMode != OverlayWindowFocusMode.IME_SEARCH_FOCUSABLE &&
+        val enteringImeSearch = committedFocusMode != OverlayWindowFocusMode.IME_SEARCH_FOCUSABLE &&
             targetMode == OverlayWindowFocusMode.IME_SEARCH_FOCUSABLE
-        ) {
+
+        if (exitingImeSearch) {
+            quickSearchPanel.hideAndClearIme()
+        } else if (enteringImeSearch) {
             updateQuickSearchPanelMargins()
-            quickSearchPanel.showAndFocus(launchableAppsCatalog, latestMruOrderKeys)
+            quickSearchPanel.prepareToShow(launchableAppsCatalog, latestMruOrderKeys)
         }
 
         val needsVisible = targetMode != OverlayWindowFocusMode.PASSIVE || overlayView.hasActiveVisuals()
         applyWindowFocusMode(targetMode, keepVisibleIfActive = needsVisible)
+
+        if (enteringImeSearch && committedFocusMode == OverlayWindowFocusMode.IME_SEARCH_FOCUSABLE) {
+            quickSearchPanel.requestSearchFocusAndIme()
+        }
     }
 
     private fun applyWindowFocusMode(
@@ -3676,7 +3759,7 @@ internal class AndroidWindowSwitcherRenderer(
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
         }
         val softInput = if (focusMode == OverlayWindowFocusMode.IME_SEARCH_FOCUSABLE) {
-            WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE or
+            WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE or
                 WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
         } else {
             WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED

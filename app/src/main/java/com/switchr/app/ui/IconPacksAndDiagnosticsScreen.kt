@@ -992,8 +992,11 @@ fun IconPacksAndDiagnosticsScreen(
     }
 
     if (showCustomShapeDialog) {
+        val seededCustom = remember(iconPackState.iconShape) {
+            CustomIconShapeSpec.fromShape(iconPackState.iconShape)
+        }
         CustomIconShapeDialog(
-            initialCustom = iconPackState.iconShape.custom,
+            initialCustom = seededCustom,
             onDismiss = { showCustomShapeDialog = false },
             onApplyCustom = { customSpec ->
                 onSetIconShape(
@@ -1112,34 +1115,8 @@ private fun CustomIconShapeDialog(
                         spec = previewSpec,
                         fillColor = MaterialTheme.colorScheme.primaryContainer,
                         strokeColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.size(64.dp),
+                        modifier = Modifier.size(84.dp),
                     )
-                }
-
-                Text(
-                    text = stringResource(R.string.icons_shape_corner_family),
-                    style = MaterialTheme.typography.titleSmall,
-                )
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                    val families = CustomCornerFamily.entries
-                    families.forEachIndexed { idx, family ->
-                        SegmentedButton(
-                            selected = draft.cornerFamily == family,
-                            onClick = { draft = draft.copy(cornerFamily = family) },
-                            shape = SegmentedButtonDefaults.itemShape(index = idx, count = families.size),
-                        ) {
-                            Text(
-                                text = stringResource(
-                                    if (family == CustomCornerFamily.ROUNDED) {
-                                        R.string.icons_shape_family_rounded
-                                    } else {
-                                        R.string.icons_shape_family_cut
-                                    },
-                                ),
-                                maxLines = 1,
-                            )
-                        }
-                    }
                 }
 
                 Row(
@@ -1154,17 +1131,43 @@ private fun CustomIconShapeDialog(
                     )
                     Switch(
                         checked = draft.cornersLinked,
-                        onCheckedChange = { linked -> draft = draft.copy(cornersLinked = linked) },
+                        onCheckedChange = { linked ->
+                            draft = if (!linked && draft.cornersLinked) {
+                                val g = draft.globalCornerSize
+                                draft.copy(
+                                    cornersLinked = false,
+                                    topLeft = g,
+                                    topRight = g,
+                                    bottomRight = g,
+                                    bottomLeft = g,
+                                    topLeftFamily = draft.topLeftFamily ?: draft.cornerFamily,
+                                    topRightFamily = draft.topRightFamily ?: draft.cornerFamily,
+                                    bottomRightFamily = draft.bottomRightFamily ?: draft.cornerFamily,
+                                    bottomLeftFamily = draft.bottomLeftFamily ?: draft.cornerFamily,
+                                )
+                            } else {
+                                draft.copy(cornersLinked = linked)
+                            }
+                        },
                     )
                 }
 
                 if (draft.cornersLinked) {
+                    Text(
+                        text = stringResource(R.string.icons_shape_corner_family),
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    CornerFamilySelectorRow(
+                        selected = draft.cornerFamily,
+                        onSelect = { family -> draft = draft.copy(cornerFamily = family) },
+                    )
                     CornerSizeSlider(
                         label = stringResource(
                             R.string.icons_shape_corner_all,
                             (draft.globalCornerSize * 100f).roundToInt(),
                         ),
                         value = draft.globalCornerSize,
+                        enabled = draft.cornerFamily != CustomCornerFamily.SQUARE,
                         onValueChange = { next ->
                             draft = draft.copy(
                                 globalCornerSize = next,
@@ -1176,39 +1179,61 @@ private fun CustomIconShapeDialog(
                         },
                     )
                 } else {
-                    CornerSizeSlider(
-                        label = stringResource(
+                    CornerShapeControlBlock(
+                        title = stringResource(R.string.icons_shape_corner_tl_title),
+                        sliderLabel = stringResource(
                             R.string.icons_shape_corner_tl,
                             (draft.topLeft * 100f).roundToInt(),
                         ),
-                        value = draft.topLeft,
-                        onValueChange = { next -> draft = draft.copy(topLeft = next) },
+                        family = draft.effectiveTopLeftFamily,
+                        cornerSize = draft.topLeft,
+                        onFamilyChange = { family -> draft = draft.copy(topLeftFamily = family) },
+                        onSizeChange = { next -> draft = draft.copy(topLeft = next) },
                     )
-                    CornerSizeSlider(
-                        label = stringResource(
+                    CornerShapeControlBlock(
+                        title = stringResource(R.string.icons_shape_corner_tr_title),
+                        sliderLabel = stringResource(
                             R.string.icons_shape_corner_tr,
                             (draft.topRight * 100f).roundToInt(),
                         ),
-                        value = draft.topRight,
-                        onValueChange = { next -> draft = draft.copy(topRight = next) },
+                        family = draft.effectiveTopRightFamily,
+                        cornerSize = draft.topRight,
+                        onFamilyChange = { family -> draft = draft.copy(topRightFamily = family) },
+                        onSizeChange = { next -> draft = draft.copy(topRight = next) },
                     )
-                    CornerSizeSlider(
-                        label = stringResource(
+                    CornerShapeControlBlock(
+                        title = stringResource(R.string.icons_shape_corner_br_title),
+                        sliderLabel = stringResource(
                             R.string.icons_shape_corner_br,
                             (draft.bottomRight * 100f).roundToInt(),
                         ),
-                        value = draft.bottomRight,
-                        onValueChange = { next -> draft = draft.copy(bottomRight = next) },
+                        family = draft.effectiveBottomRightFamily,
+                        cornerSize = draft.bottomRight,
+                        onFamilyChange = { family -> draft = draft.copy(bottomRightFamily = family) },
+                        onSizeChange = { next -> draft = draft.copy(bottomRight = next) },
                     )
-                    CornerSizeSlider(
-                        label = stringResource(
+                    CornerShapeControlBlock(
+                        title = stringResource(R.string.icons_shape_corner_bl_title),
+                        sliderLabel = stringResource(
                             R.string.icons_shape_corner_bl,
                             (draft.bottomLeft * 100f).roundToInt(),
                         ),
-                        value = draft.bottomLeft,
-                        onValueChange = { next -> draft = draft.copy(bottomLeft = next) },
+                        family = draft.effectiveBottomLeftFamily,
+                        cornerSize = draft.bottomLeft,
+                        onFamilyChange = { family -> draft = draft.copy(bottomLeftFamily = family) },
+                        onSizeChange = { next -> draft = draft.copy(bottomLeft = next) },
                     )
                 }
+
+                CornerSizeSlider(
+                    label = stringResource(
+                        R.string.icons_shape_curve_tension,
+                        (draft.curveTension * 100f).roundToInt(),
+                    ),
+                    value = draft.curveTension,
+                    enabled = draft.hasAnyRoundedCorner,
+                    onValueChange = { next -> draft = draft.copy(curveTension = next) },
+                )
             }
         },
         dismissButton = {
@@ -1225,15 +1250,80 @@ private fun CustomIconShapeDialog(
 }
 
 @Composable
+private fun CornerFamilySelectorRow(
+    selected: CustomCornerFamily,
+    onSelect: (CustomCornerFamily) -> Unit,
+) {
+    val families = CustomCornerFamily.entries
+    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+        families.forEachIndexed { idx, family ->
+            SegmentedButton(
+                selected = selected == family,
+                onClick = { onSelect(family) },
+                shape = SegmentedButtonDefaults.itemShape(index = idx, count = families.size),
+            ) {
+                Text(
+                    text = stringResource(
+                        when (family) {
+                            CustomCornerFamily.SQUARE -> R.string.icons_shape_family_square
+                            CustomCornerFamily.ROUNDED -> R.string.icons_shape_family_rounded
+                            CustomCornerFamily.CUT -> R.string.icons_shape_family_cut
+                        },
+                    ),
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CornerShapeControlBlock(
+    title: String,
+    sliderLabel: String,
+    family: CustomCornerFamily,
+    cornerSize: Float,
+    onFamilyChange: (CustomCornerFamily) -> Unit,
+    onSizeChange: (Float) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleSmall,
+        )
+        CornerFamilySelectorRow(
+            selected = family,
+            onSelect = onFamilyChange,
+        )
+        CornerSizeSlider(
+            label = sliderLabel,
+            value = cornerSize,
+            enabled = family != CustomCornerFamily.SQUARE,
+            onValueChange = onSizeChange,
+        )
+    }
+}
+
+@Composable
 private fun CornerSizeSlider(
     label: String,
     value: Float,
+    enabled: Boolean = true,
     onValueChange: (Float) -> Unit,
 ) {
     Column {
-        Text(text = label, style = MaterialTheme.typography.bodySmall)
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = if (enabled) {
+                MaterialTheme.colorScheme.onSurface
+            } else {
+                MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
+            },
+        )
         Slider(
             value = value,
+            enabled = enabled,
             onValueChange = { raw ->
                 if (raw.isFinite()) {
                     onValueChange(raw.coerceIn(0f, 1f))

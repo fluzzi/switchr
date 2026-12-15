@@ -28,6 +28,11 @@ object IconPackPreferencesCodec {
     val KEY_CUSTOM_CORNER_TR: Preferences.Key<Float> = floatPreferencesKey("icon_shape_custom_tr_v1")
     val KEY_CUSTOM_CORNER_BR: Preferences.Key<Float> = floatPreferencesKey("icon_shape_custom_br_v1")
     val KEY_CUSTOM_CORNER_BL: Preferences.Key<Float> = floatPreferencesKey("icon_shape_custom_bl_v1")
+    val KEY_CUSTOM_FAMILY_TL: Preferences.Key<String> = stringPreferencesKey("icon_shape_custom_family_tl_v2")
+    val KEY_CUSTOM_FAMILY_TR: Preferences.Key<String> = stringPreferencesKey("icon_shape_custom_family_tr_v2")
+    val KEY_CUSTOM_FAMILY_BR: Preferences.Key<String> = stringPreferencesKey("icon_shape_custom_family_br_v2")
+    val KEY_CUSTOM_FAMILY_BL: Preferences.Key<String> = stringPreferencesKey("icon_shape_custom_family_bl_v2")
+    val KEY_CUSTOM_CURVE_TENSION: Preferences.Key<Float> = floatPreferencesKey("icon_shape_custom_curve_tension_v2")
     val KEY_LEGACY_RESHAPE_MODE: Preferences.Key<String> = stringPreferencesKey("legacy_icon_reshape_mode_v1")
 
     private const val KIND_PACK = "PACK"
@@ -90,6 +95,15 @@ object IconPackPreferencesCodec {
     private fun decodeCornerFraction(raw: Float?): Float =
         if (raw != null && raw.isFinite() && raw in 0f..1f) raw else CustomIconShapeSpec.DEFAULT.globalCornerSize
 
+    private fun decodeCurveTension(raw: Float?): Float =
+        if (raw != null && raw.isFinite() && raw in 0f..1f) raw else CustomIconShapeSpec.DEFAULT_CURVE_TENSION
+
+    private fun decodeCornerFamilyOrNull(raw: String?): CustomCornerFamily? = raw
+        ?.trim()
+        ?.uppercase()
+        ?.takeIf { it.isNotEmpty() }
+        ?.let { name -> runCatching { CustomCornerFamily.valueOf(name) }.getOrNull() }
+
     fun decodeConfig(prefs: Preferences): IconPackPersistedConfig {
         val activePack = prefs[KEY_ACTIVE_ICON_PACK]
             ?.trim()
@@ -101,10 +115,7 @@ object IconPackPreferencesCodec {
             ?.uppercase()
             ?.let { name -> runCatching { IconShapePreset.valueOf(name) }.getOrNull() }
             ?: IconShapePreset.ROUND
-        val cornerFamily = prefs[KEY_CUSTOM_CORNER_FAMILY]
-            ?.trim()
-            ?.uppercase()
-            ?.let { name -> runCatching { CustomCornerFamily.valueOf(name) }.getOrNull() }
+        val cornerFamily = decodeCornerFamilyOrNull(prefs[KEY_CUSTOM_CORNER_FAMILY])
             ?: CustomCornerFamily.ROUNDED
         val customSpec = CustomIconShapeSpec(
             cornerFamily = cornerFamily,
@@ -114,6 +125,11 @@ object IconPackPreferencesCodec {
             topRight = decodeCornerFraction(prefs[KEY_CUSTOM_CORNER_TR]),
             bottomRight = decodeCornerFraction(prefs[KEY_CUSTOM_CORNER_BR]),
             bottomLeft = decodeCornerFraction(prefs[KEY_CUSTOM_CORNER_BL]),
+            topLeftFamily = decodeCornerFamilyOrNull(prefs[KEY_CUSTOM_FAMILY_TL]),
+            topRightFamily = decodeCornerFamilyOrNull(prefs[KEY_CUSTOM_FAMILY_TR]),
+            bottomRightFamily = decodeCornerFamilyOrNull(prefs[KEY_CUSTOM_FAMILY_BR]),
+            bottomLeftFamily = decodeCornerFamilyOrNull(prefs[KEY_CUSTOM_FAMILY_BL]),
+            curveTension = decodeCurveTension(prefs[KEY_CUSTOM_CURVE_TENSION]),
         )
         val legacyMode = prefs[KEY_LEGACY_RESHAPE_MODE]
             ?.trim()
@@ -138,15 +154,33 @@ object IconPackPreferencesCodec {
         }
         prefs[KEY_THEMED_MONOCHROME] = config.themedMonochromeFallback
         prefs[KEY_APP_OVERRIDES] = encodeOverrides(config.overrides)
+        val custom = config.iconShape.custom
         prefs[KEY_ICON_SHAPE_PRESET] = config.iconShape.preset.name
-        prefs[KEY_CUSTOM_CORNER_FAMILY] = config.iconShape.custom.cornerFamily.name
-        prefs[KEY_CUSTOM_CORNERS_LINKED] = config.iconShape.custom.cornersLinked
-        prefs[KEY_CUSTOM_CORNER_GLOBAL] = config.iconShape.custom.globalCornerSize
-        prefs[KEY_CUSTOM_CORNER_TL] = config.iconShape.custom.topLeft
-        prefs[KEY_CUSTOM_CORNER_TR] = config.iconShape.custom.topRight
-        prefs[KEY_CUSTOM_CORNER_BR] = config.iconShape.custom.bottomRight
-        prefs[KEY_CUSTOM_CORNER_BL] = config.iconShape.custom.bottomLeft
+        prefs[KEY_CUSTOM_CORNER_FAMILY] = custom.cornerFamily.name
+        prefs[KEY_CUSTOM_CORNERS_LINKED] = custom.cornersLinked
+        prefs[KEY_CUSTOM_CORNER_GLOBAL] = custom.globalCornerSize
+        prefs[KEY_CUSTOM_CORNER_TL] = custom.topLeft
+        prefs[KEY_CUSTOM_CORNER_TR] = custom.topRight
+        prefs[KEY_CUSTOM_CORNER_BR] = custom.bottomRight
+        prefs[KEY_CUSTOM_CORNER_BL] = custom.bottomLeft
+        writeOptionalCornerFamily(prefs, KEY_CUSTOM_FAMILY_TL, custom.topLeftFamily)
+        writeOptionalCornerFamily(prefs, KEY_CUSTOM_FAMILY_TR, custom.topRightFamily)
+        writeOptionalCornerFamily(prefs, KEY_CUSTOM_FAMILY_BR, custom.bottomRightFamily)
+        writeOptionalCornerFamily(prefs, KEY_CUSTOM_FAMILY_BL, custom.bottomLeftFamily)
+        prefs[KEY_CUSTOM_CURVE_TENSION] = custom.curveTension
         prefs[KEY_LEGACY_RESHAPE_MODE] = config.legacyReshapeMode.name
+    }
+
+    private fun writeOptionalCornerFamily(
+        prefs: MutablePreferences,
+        key: Preferences.Key<String>,
+        family: CustomCornerFamily?,
+    ) {
+        if (family == null) {
+            prefs.remove(key)
+        } else {
+            prefs[key] = family.name
+        }
     }
 }
 

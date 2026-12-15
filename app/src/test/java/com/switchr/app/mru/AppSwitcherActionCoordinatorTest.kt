@@ -8,6 +8,7 @@ import com.switchr.app.privileged.AppPairPrivilegedLaunchResult
 import com.switchr.app.privileged.LaunchAppResult
 import com.switchr.app.privileged.PrivilegedCapabilityState
 import com.switchr.app.privileged.PrivilegedController
+import com.switchr.app.privileged.SingleAppPrivilegedSplitResult
 import com.switchr.app.privileged.StandardController
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -563,6 +564,7 @@ class AppSwitcherActionCoordinatorTest {
         var capability: PrivilegedCapabilityState = PrivilegedCapabilityState.StandardOnly
         var missingPackages = emptySet<AppProfileKey>()
         var privPairResult: AppPairPrivilegedLaunchResult? = null
+        var privSingleResult: SingleAppPrivilegedSplitResult? = null
         val notFound = mutableListOf<AppProfileKey>()
 
         val fakePrivController = object : PrivilegedController {
@@ -582,6 +584,19 @@ class AppSwitcherActionCoordinatorTest {
             ): AppPairPrivilegedLaunchResult? {
                 actions += "PRIV_PAIR:${primaryPackageName}@${primaryUserId}+${secondaryPackageName}@${secondaryUserId}:$transitionMode"
                 return privPairResult
+            }
+
+            override fun tryLaunchSingleAppSplitScreenPrivileged(
+                targetPackageName: String,
+                targetActivityName: String?,
+                targetUserId: Int,
+                originPackageName: String?,
+                originUserId: Int,
+                transitionMode: AppLaunchTransitionMode,
+            ): SingleAppPrivilegedSplitResult? {
+                val originTok = if (originPackageName != null) "${originPackageName}@$originUserId" else "none"
+                actions += "PRIV_SINGLE:${targetPackageName}@${targetUserId}<-${originTok}:$transitionMode"
+                return privSingleResult
             }
 
             override fun launchApp(packageName: String): LaunchAppResult =
@@ -644,7 +659,7 @@ class AppSwitcherActionCoordinatorTest {
             onAppNotFound = { notFound += it },
         )
 
-        // 1. Pixel 9 Android 17 fullscreen rejection: TOGGLE_SPLIT_SCREEN returns false, degrades cleanly without crash
+        // 1. Pixel 9 Android 17 fullscreen rejection without Shizuku: aborts adjacent launch cleanly (never overwrites screen)
         toggleResponse = false
         val singleFullscreen = coordinator.launchSingleAppInSplitScreen(
             packageName = "org.telegram.messenger",
@@ -653,14 +668,41 @@ class AppSwitcherActionCoordinatorTest {
             userId = 0,
         )
         assertFalse(singleFullscreen.splitEntryConfirmed)
+        assertTrue(singleFullscreen.primaryResult is LaunchAppResult.FailedSafe)
+        assertNull(singleFullscreen.secondaryResult)
         assertEquals(
             SplitScreenDegradationReason.TOGGLE_SPLIT_REJECTED_FROM_FULLSCREEN,
             singleFullscreen.degradationReason,
         )
+        assertEquals(listOf("GLOBAL:TOGGLE_SPLIT_SCREEN"), actions)
+
+        // 1b. App Pair fullscreen rejection without Shizuku: launches primary, aborts secondary (never overwrites primary!)
+        actions.clear()
+        val okPair = SwitcherItemModel(
+            packageName = "com.primary",
+            label = "Primary + Secondary",
+            isPinned = true,
+            secondaryPackageName = "com.secondary",
+            userId = 0,
+            secondaryUserId = 10,
+            isSecondaryWorkProfile = true,
+        )
+        val abortedPairFullscreen = coordinator.launchAppPairInSplitScreen(
+            item = okPair,
+            isAlreadyMultiWindow = false,
+            transitionMode = AppLaunchTransitionMode.INSTANT_NONE,
+        )
+        assertTrue(abortedPairFullscreen.primaryResult is LaunchAppResult.Launched)
+        assertNull(abortedPairFullscreen.secondaryResult)
+        assertFalse(abortedPairFullscreen.splitEntryConfirmed)
+        assertEquals(
+            SplitScreenDegradationReason.TOGGLE_SPLIT_REJECTED_FROM_FULLSCREEN,
+            abortedPairFullscreen.degradationReason,
+        )
         assertEquals(
             listOf(
+                "SINGLE:com.primary@0:INSTANT_NONE",
                 "GLOBAL:TOGGLE_SPLIT_SCREEN",
-                "ADJACENT:org.telegram.messenger@0:INSTANT_NONE",
             ),
             actions,
         )
@@ -695,7 +737,7 @@ class AppSwitcherActionCoordinatorTest {
         assertEquals(listOf("SINGLE:com.missing@0:SYSTEM_DEFAULT"), actions)
         assertEquals(listOf(AppProfileKey("com.missing", 0)), notFound)
 
-        // 4. ShizukuReady privileged AppPair seam short-circuits when returning non-null result
+        // 4. ShizukuReady privileged AppPair & SingleApp split seams short-circuit with origin propagation
         actions.clear()
         missingPackages = emptySet()
         capability = PrivilegedCapabilityState.ShizukuReady
@@ -718,6 +760,23 @@ class AppSwitcherActionCoordinatorTest {
         assertTrue(privOutcome.splitEntryConfirmed)
         assertEquals(SplitScreenDegradationReason.NONE, privOutcome.degradationReason)
         assertEquals(listOf("PRIV_PAIR:com.slack@0+com.slack@10:SYSTEM_DEFAULT"), actions)
+
+        actions.clear()
+        privSingleResult = SingleAppPrivilegedSplitResult(
+            targetResult = LaunchAppResult.Launched(usedPrivilegedBypass = true),
+            splitConfirmed = true,
+        )
+        val privSingleOutcome = coordinator.launchSingleAppInSplitScreen(
+            packageName = "com.slack",
+            isAlreadyMultiWindow = false,
+            userId = 10,
+            originPackageName = "com.origin",
+            originUserId = 0,
+        )
+        assertTrue(privSingleOutcome.usedPrivilegedSplit)
+        assertTrue(privSingleOutcome.splitEntryConfirmed)
+        assertEquals(SplitScreenDegradationReason.NONE, privSingleOutcome.degradationReason)
+        assertEquals(listOf("PRIV_SINGLE:com.slack@10<-com.origin@0:SYSTEM_DEFAULT"), actions)
 
         // 5. Disconnected session fails closed immediately
         actions.clear()

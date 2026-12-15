@@ -60,6 +60,7 @@ enum class IconShapePreset {
 }
 
 enum class CustomCornerFamily {
+    SQUARE,
     ROUNDED,
     CUT,
 }
@@ -72,6 +73,11 @@ data class CustomIconShapeSpec(
     val topRight: Float = 0.25f,
     val bottomRight: Float = 0.25f,
     val bottomLeft: Float = 0.25f,
+    val topLeftFamily: CustomCornerFamily? = null,
+    val topRightFamily: CustomCornerFamily? = null,
+    val bottomRightFamily: CustomCornerFamily? = null,
+    val bottomLeftFamily: CustomCornerFamily? = null,
+    val curveTension: Float = DEFAULT_CURVE_TENSION,
 ) {
     init {
         validateUnitFraction(globalCornerSize, "globalCornerSize")
@@ -79,31 +85,187 @@ data class CustomIconShapeSpec(
         validateUnitFraction(topRight, "topRight")
         validateUnitFraction(bottomRight, "bottomRight")
         validateUnitFraction(bottomLeft, "bottomLeft")
+        validateUnitFraction(curveTension, "curveTension")
     }
 
+    val effectiveTopLeftFamily: CustomCornerFamily
+        get() = if (cornersLinked) cornerFamily else (topLeftFamily ?: cornerFamily)
+
+    val effectiveTopRightFamily: CustomCornerFamily
+        get() = if (cornersLinked) cornerFamily else (topRightFamily ?: cornerFamily)
+
+    val effectiveBottomRightFamily: CustomCornerFamily
+        get() = if (cornersLinked) cornerFamily else (bottomRightFamily ?: cornerFamily)
+
+    val effectiveBottomLeftFamily: CustomCornerFamily
+        get() = if (cornersLinked) cornerFamily else (bottomLeftFamily ?: cornerFamily)
+
     val effectiveTopLeft: Float
-        get() = if (cornersLinked) globalCornerSize else topLeft
+        get() = if (effectiveTopLeftFamily == CustomCornerFamily.SQUARE) {
+            0f
+        } else if (cornersLinked) {
+            globalCornerSize
+        } else {
+            topLeft
+        }
 
     val effectiveTopRight: Float
-        get() = if (cornersLinked) globalCornerSize else topRight
+        get() = if (effectiveTopRightFamily == CustomCornerFamily.SQUARE) {
+            0f
+        } else if (cornersLinked) {
+            globalCornerSize
+        } else {
+            topRight
+        }
 
     val effectiveBottomRight: Float
-        get() = if (cornersLinked) globalCornerSize else bottomRight
+        get() = if (effectiveBottomRightFamily == CustomCornerFamily.SQUARE) {
+            0f
+        } else if (cornersLinked) {
+            globalCornerSize
+        } else {
+            bottomRight
+        }
 
     val effectiveBottomLeft: Float
-        get() = if (cornersLinked) globalCornerSize else bottomLeft
+        get() = if (effectiveBottomLeftFamily == CustomCornerFamily.SQUARE) {
+            0f
+        } else if (cornersLinked) {
+            globalCornerSize
+        } else {
+            bottomLeft
+        }
+
+    val hasAnyRoundedCorner: Boolean
+        get() = effectiveTopLeftFamily == CustomCornerFamily.ROUNDED ||
+            effectiveTopRightFamily == CustomCornerFamily.ROUNDED ||
+            effectiveBottomRightFamily == CustomCornerFamily.ROUNDED ||
+            effectiveBottomLeftFamily == CustomCornerFamily.ROUNDED
 
     fun cacheToken(): String {
-        val familyCode = if (cornerFamily == CustomCornerFamily.ROUNDED) "R" else "C"
-        val tl = (effectiveTopLeft * 1000f).roundToInt().coerceIn(0, 1000)
-        val tr = (effectiveTopRight * 1000f).roundToInt().coerceIn(0, 1000)
-        val br = (effectiveBottomRight * 1000f).roundToInt().coerceIn(0, 1000)
-        val bl = (effectiveBottomLeft * 1000f).roundToInt().coerceIn(0, 1000)
-        return "CUSTOM_${familyCode}_${tl}_${tr}_${br}_${bl}"
+        val fTl = familyCode(effectiveTopLeftFamily)
+        val fTr = familyCode(effectiveTopRightFamily)
+        val fBr = familyCode(effectiveBottomRightFamily)
+        val fBl = familyCode(effectiveBottomLeftFamily)
+        val tl = quantizeUnit(effectiveTopLeft)
+        val tr = quantizeUnit(effectiveTopRight)
+        val br = quantizeUnit(effectiveBottomRight)
+        val bl = quantizeUnit(effectiveBottomLeft)
+        val tension = quantizeUnit(curveTension)
+        return "CUSTOM_${fTl}${tl}_${fTr}${tr}_${fBr}${br}_${fBl}${bl}_T${tension}"
     }
 
     companion object {
+        const val DEFAULT_CURVE_TENSION: Float = 0.5f
+
         val DEFAULT = CustomIconShapeSpec()
+
+        fun fromShape(current: IconShapeSpec): CustomIconShapeSpec = when (current.preset) {
+            IconShapePreset.CUSTOM -> current.custom
+            IconShapePreset.ROUND -> uniformSeed(CustomCornerFamily.ROUNDED, 1.00f, 0.50f)
+            IconShapePreset.SQUIRCLE -> uniformSeed(CustomCornerFamily.ROUNDED, 0.90f, 0.88f)
+            IconShapePreset.ROUNDED_SQUARE -> uniformSeed(CustomCornerFamily.ROUNDED, 0.22f, 0.50f)
+            IconShapePreset.SQUARE -> uniformSeed(CustomCornerFamily.ROUNDED, 0.04f, 0.50f)
+            IconShapePreset.TEARDROP -> CustomIconShapeSpec(
+                cornerFamily = CustomCornerFamily.ROUNDED,
+                cornersLinked = false,
+                globalCornerSize = 0.50f,
+                topLeft = 0.50f,
+                topRight = 0.50f,
+                bottomRight = 0.10f,
+                bottomLeft = 0.50f,
+                topLeftFamily = CustomCornerFamily.ROUNDED,
+                topRightFamily = CustomCornerFamily.ROUNDED,
+                bottomRightFamily = CustomCornerFamily.ROUNDED,
+                bottomLeftFamily = CustomCornerFamily.ROUNDED,
+                curveTension = 0.50f,
+            )
+            IconShapePreset.CROP -> uniformSeed(CustomCornerFamily.CUT, 0.21f, 0.50f)
+            IconShapePreset.OCTAGON -> uniformSeed(CustomCornerFamily.CUT, 0.293f, 0.50f)
+            IconShapePreset.PEBBLE -> CustomIconShapeSpec(
+                cornerFamily = CustomCornerFamily.ROUNDED,
+                cornersLinked = false,
+                globalCornerSize = 0.45f,
+                topLeft = 0.56f,
+                topRight = 0.38f,
+                bottomRight = 0.52f,
+                bottomLeft = 0.34f,
+                topLeftFamily = CustomCornerFamily.ROUNDED,
+                topRightFamily = CustomCornerFamily.ROUNDED,
+                bottomRightFamily = CustomCornerFamily.ROUNDED,
+                bottomLeftFamily = CustomCornerFamily.ROUNDED,
+                curveTension = 0.62f,
+            )
+            IconShapePreset.VESSEL -> CustomIconShapeSpec(
+                cornerFamily = CustomCornerFamily.ROUNDED,
+                cornersLinked = false,
+                globalCornerSize = 0.46f,
+                topLeft = 0.24f,
+                topRight = 0.24f,
+                bottomRight = 0.68f,
+                bottomLeft = 0.68f,
+                topLeftFamily = CustomCornerFamily.ROUNDED,
+                topRightFamily = CustomCornerFamily.ROUNDED,
+                bottomRightFamily = CustomCornerFamily.ROUNDED,
+                bottomLeftFamily = CustomCornerFamily.ROUNDED,
+                curveTension = 0.68f,
+            )
+            IconShapePreset.FLOWER -> uniformSeed(CustomCornerFamily.ROUNDED, 0.42f, 0.72f)
+            IconShapePreset.PENTAGON -> CustomIconShapeSpec(
+                cornerFamily = CustomCornerFamily.CUT,
+                cornersLinked = false,
+                globalCornerSize = 0.32f,
+                topLeft = 0.45f,
+                topRight = 0.45f,
+                bottomRight = 0.18f,
+                bottomLeft = 0.18f,
+                topLeftFamily = CustomCornerFamily.CUT,
+                topRightFamily = CustomCornerFamily.CUT,
+                bottomRightFamily = CustomCornerFamily.CUT,
+                bottomLeftFamily = CustomCornerFamily.CUT,
+                curveTension = 0.50f,
+            )
+            IconShapePreset.HEXAGON_FLAT -> CustomIconShapeSpec(
+                cornerFamily = CustomCornerFamily.CUT,
+                cornersLinked = false,
+                globalCornerSize = 0.34f,
+                topLeft = 0.34f,
+                topRight = 0.34f,
+                bottomRight = 0.34f,
+                bottomLeft = 0.34f,
+                topLeftFamily = CustomCornerFamily.CUT,
+                topRightFamily = CustomCornerFamily.CUT,
+                bottomRightFamily = CustomCornerFamily.CUT,
+                bottomLeftFamily = CustomCornerFamily.CUT,
+                curveTension = 0.50f,
+            )
+            IconShapePreset.HEXAGON_POINTY -> uniformSeed(CustomCornerFamily.CUT, 0.36f, 0.50f)
+            IconShapePreset.HEPTAGON -> uniformSeed(CustomCornerFamily.CUT, 0.26f, 0.50f)
+        }
+
+        private fun uniformSeed(
+            family: CustomCornerFamily,
+            size: Float,
+            tension: Float,
+        ): CustomIconShapeSpec = CustomIconShapeSpec(
+            cornerFamily = family,
+            cornersLinked = true,
+            globalCornerSize = size,
+            topLeft = size,
+            topRight = size,
+            bottomRight = size,
+            bottomLeft = size,
+            curveTension = tension,
+        )
+
+        private fun familyCode(family: CustomCornerFamily): String = when (family) {
+            CustomCornerFamily.SQUARE -> "S"
+            CustomCornerFamily.ROUNDED -> "R"
+            CustomCornerFamily.CUT -> "C"
+        }
+
+        private fun quantizeUnit(value: Float): Int =
+            (value * 1000f).roundToInt().coerceIn(0, 1000)
 
         private fun validateUnitFraction(value: Float, name: String) {
             require(value.isFinite() && value in 0f..1f) {
@@ -163,7 +325,18 @@ sealed interface NormalizedPathCommand {
  * for all 14 adaptive icon presets and arbitrary [CustomIconShapeSpec] geometry.
  */
 object IconShapeGeometryGenerator {
+    private const val MIN_CURVE_KAPPA = 0.30f
     private const val CIRCLE_KAPPA = 0.5522848f
+    private const val MAX_CURVE_KAPPA = 0.95f
+
+    internal fun kappaForTension(curveTension: Float): Float {
+        val t = curveTension.coerceIn(0f, 1f)
+        return if (t <= 0.5f) {
+            MIN_CURVE_KAPPA + (CIRCLE_KAPPA - MIN_CURVE_KAPPA) * (t * 2f)
+        } else {
+            CIRCLE_KAPPA + (MAX_CURVE_KAPPA - CIRCLE_KAPPA) * ((t - 0.5f) * 2f)
+        }
+    }
 
     fun generateNormalizedCommands(spec: IconShapeSpec): List<NormalizedPathCommand> = when (spec.preset) {
         IconShapePreset.ROUND -> buildCircleCommands()
@@ -255,11 +428,15 @@ object IconShapeGeometryGenerator {
         IconShapePreset.CUSTOM -> {
             val c = spec.custom
             buildCornerSquareCommands(
-                family = c.cornerFamily,
-                tl = c.effectiveTopLeft * 0.5f,
-                tr = c.effectiveTopRight * 0.5f,
-                br = c.effectiveBottomRight * 0.5f,
-                bl = c.effectiveBottomLeft * 0.5f,
+                tlFamily = c.effectiveTopLeftFamily,
+                trFamily = c.effectiveTopRightFamily,
+                brFamily = c.effectiveBottomRightFamily,
+                blFamily = c.effectiveBottomLeftFamily,
+                tl = c.effectiveTopLeft,
+                tr = c.effectiveTopRight,
+                br = c.effectiveBottomRight,
+                bl = c.effectiveBottomLeft,
+                kappa = kappaForTension(c.curveTension),
             )
         }
     }
@@ -292,25 +469,58 @@ object IconShapeGeometryGenerator {
         tr: Float,
         br: Float,
         bl: Float,
+    ): List<NormalizedPathCommand> = buildCornerSquareCommands(
+        tlFamily = family,
+        trFamily = family,
+        brFamily = family,
+        blFamily = family,
+        tl = tl,
+        tr = tr,
+        br = br,
+        bl = bl,
+        kappa = CIRCLE_KAPPA,
+    )
+
+    private fun buildCornerSquareCommands(
+        tlFamily: CustomCornerFamily,
+        trFamily: CustomCornerFamily,
+        brFamily: CustomCornerFamily,
+        blFamily: CustomCornerFamily,
+        tl: Float,
+        tr: Float,
+        br: Float,
+        bl: Float,
+        kappa: Float,
     ): List<NormalizedPathCommand> {
-        val rTl = tl.coerceIn(0f, 0.5f)
-        val rTr = tr.coerceIn(0f, 0.5f)
-        val rBr = br.coerceIn(0f, 0.5f)
-        val rBl = bl.coerceIn(0f, 0.5f)
+        val rawTl = if (tlFamily == CustomCornerFamily.SQUARE) 0f else tl.coerceIn(0f, 1f)
+        val rawTr = if (trFamily == CustomCornerFamily.SQUARE) 0f else tr.coerceIn(0f, 1f)
+        val rawBr = if (brFamily == CustomCornerFamily.SQUARE) 0f else br.coerceIn(0f, 1f)
+        val rawBl = if (blFamily == CustomCornerFamily.SQUARE) 0f else bl.coerceIn(0f, 1f)
+        val scale = minOf(
+            1f,
+            1f / maxOf(1f, rawTl + rawTr),
+            1f / maxOf(1f, rawTr + rawBr),
+            1f / maxOf(1f, rawBr + rawBl),
+            1f / maxOf(1f, rawBl + rawTl),
+        )
+        val rTl = rawTl * scale
+        val rTr = rawTr * scale
+        val rBr = rawBr * scale
+        val rBl = rawBl * scale
         val cmds = ArrayList<NormalizedPathCommand>(16)
 
         cmds += NormalizedPathCommand.MoveTo(rTl, 0f)
         cmds += NormalizedPathCommand.LineTo(1f - rTr, 0f)
-        appendCorner(cmds, corner = Corner.TOP_RIGHT, r = rTr, family = family)
+        appendCorner(cmds, corner = Corner.TOP_RIGHT, r = rTr, family = trFamily, kappa = kappa)
 
         cmds += NormalizedPathCommand.LineTo(1f, 1f - rBr)
-        appendCorner(cmds, corner = Corner.BOTTOM_RIGHT, r = rBr, family = family)
+        appendCorner(cmds, corner = Corner.BOTTOM_RIGHT, r = rBr, family = brFamily, kappa = kappa)
 
         cmds += NormalizedPathCommand.LineTo(rBl, 1f)
-        appendCorner(cmds, corner = Corner.BOTTOM_LEFT, r = rBl, family = family)
+        appendCorner(cmds, corner = Corner.BOTTOM_LEFT, r = rBl, family = blFamily, kappa = kappa)
 
         cmds += NormalizedPathCommand.LineTo(0f, rTl)
-        appendCorner(cmds, corner = Corner.TOP_LEFT, r = rTl, family = family)
+        appendCorner(cmds, corner = Corner.TOP_LEFT, r = rTl, family = tlFamily, kappa = kappa)
 
         cmds += NormalizedPathCommand.Close
         return cmds
@@ -323,8 +533,9 @@ object IconShapeGeometryGenerator {
         corner: Corner,
         r: Float,
         family: CustomCornerFamily,
+        kappa: Float,
     ) {
-        if (r <= 0.0005f) return
+        if (r <= 0.0005f || family == CustomCornerFamily.SQUARE) return
         if (family == CustomCornerFamily.CUT) {
             when (corner) {
                 Corner.TOP_RIGHT -> out += NormalizedPathCommand.LineTo(1f, r)
@@ -334,7 +545,7 @@ object IconShapeGeometryGenerator {
             }
             return
         }
-        val c = r * (1f - CIRCLE_KAPPA)
+        val c = r * (1f - kappa)
         when (corner) {
             Corner.TOP_RIGHT -> out += NormalizedPathCommand.CubicTo(1f - c, 0f, 1f, c, 1f, r)
             Corner.BOTTOM_RIGHT -> out += NormalizedPathCommand.CubicTo(1f, 1f - c, 1f - c, 1f, 1f - r, 1f)

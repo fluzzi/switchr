@@ -105,7 +105,7 @@ class IconShapeModelsTest {
         assertEquals(false, maskRounded[6 * 96 + 6])
         assertEquals(true, maskRounded[6 * 96 + (96 - 7)])
 
-        // Counterexamples: reject NaN and out-of-range fractions
+        // Counterexamples: reject NaN and out-of-range fractions (including curveTension)
         listOf(Float.NaN, Float.POSITIVE_INFINITY, -0.01f, 1.01f).forEach { invalid ->
             try {
                 CustomIconShapeSpec(topLeft = invalid)
@@ -119,7 +119,126 @@ class IconShapeModelsTest {
             } catch (_: IllegalArgumentException) {
                 // expected
             }
+            try {
+                CustomIconShapeSpec(curveTension = invalid)
+                fail("Expected IllegalArgumentException for curveTension=$invalid")
+            } catch (_: IllegalArgumentException) {
+                // expected
+            }
         }
+    }
+
+    @Test
+    fun customShapeSeedsFromAllPresetsAndSupportsFullEdgePerCornerFamiliesAndCurveTension() {
+        val allPresets = IconShapePreset.PRIMARY_PRESETS + IconShapePreset.MORE_PRESETS
+        assertEquals(14, allPresets.size)
+        for (preset in allPresets) {
+            val seeded = CustomIconShapeSpec.fromShape(IconShapeSpec(preset = preset))
+            assertTrue(seeded.cacheToken().startsWith("CUSTOM_"))
+            val cmds = IconShapeGeometryGenerator.generateNormalizedCommands(
+                IconShapeSpec(preset = IconShapePreset.CUSTOM, custom = seeded),
+            )
+            assertEquals(NormalizedPathCommand.Close, cmds.last())
+            for (cmd in cmds) {
+                when (cmd) {
+                    is NormalizedPathCommand.MoveTo -> assertInUnitSquare("$preset:MoveTo", cmd.x, cmd.y)
+                    is NormalizedPathCommand.LineTo -> assertInUnitSquare("$preset:LineTo", cmd.x, cmd.y)
+                    is NormalizedPathCommand.CubicTo -> {
+                        assertInUnitSquare("$preset:c1", cmd.x1, cmd.y1)
+                        assertInUnitSquare("$preset:c2", cmd.x2, cmd.y2)
+                        assertInUnitSquare("$preset:end", cmd.x3, cmd.y3)
+                    }
+                    NormalizedPathCommand.Close -> Unit
+                }
+            }
+        }
+
+        val customSample = CustomIconShapeSpec(
+            cornerFamily = CustomCornerFamily.CUT,
+            cornersLinked = false,
+            globalCornerSize = 0.50f,
+            topLeft = 0.90f,
+            topRight = 0.10f,
+            bottomRight = 0.90f,
+            bottomLeft = 0.10f,
+            topLeftFamily = CustomCornerFamily.ROUNDED,
+            topRightFamily = CustomCornerFamily.SQUARE,
+            bottomRightFamily = CustomCornerFamily.ROUNDED,
+            bottomLeftFamily = CustomCornerFamily.CUT,
+            curveTension = 0.85f,
+        )
+        assertEquals(
+            customSample,
+            CustomIconShapeSpec.fromShape(IconShapeSpec(preset = IconShapePreset.CUSTOM, custom = customSample)),
+        )
+
+        // Full-edge 0f..1f leaf: TL=1.0 ROUNDED, TR=SQUARE (effective 0), BR=1.0 ROUNDED, BL=SQUARE
+        val fullLeafSpec = IconShapeSpec(
+            preset = IconShapePreset.CUSTOM,
+            custom = CustomIconShapeSpec(
+                cornersLinked = false,
+                topLeft = 1.0f,
+                topRight = 0.8f, // Ignored because SQUARE forces 0f!
+                bottomRight = 1.0f,
+                bottomLeft = 0.8f,
+                topLeftFamily = CustomCornerFamily.ROUNDED,
+                topRightFamily = CustomCornerFamily.SQUARE,
+                bottomRightFamily = CustomCornerFamily.ROUNDED,
+                bottomLeftFamily = CustomCornerFamily.SQUARE,
+                curveTension = 0.5f,
+            ),
+        )
+        val halfLeafSpec = IconShapeSpec(
+            preset = IconShapePreset.CUSTOM,
+            custom = fullLeafSpec.custom.copy(topLeft = 0.5f, bottomRight = 0.5f),
+        )
+        val maskFullLeaf = rasterizeMask(IconShapeGeometryGenerator.generateNormalizedCommands(fullLeafSpec), 96)
+        val maskHalfLeaf = rasterizeMask(IconShapeGeometryGenerator.generateNormalizedCommands(halfLeafSpec), 96)
+        assertEquals(0f, fullLeafSpec.custom.effectiveTopRight, 0.0001f)
+        assertEquals(true, maskFullLeaf[9 * 96 + 86]) // Near sharp top-right leaf tip (0.90, 0.10)
+        assertEquals(false, maskFullLeaf[6 * 96 + 6]) // Top-left deeply carved out
+        assertTrue(
+            "Expected full-edge leaf to differ substantially from 50% capped leaf",
+            countDifferingPixels(maskFullLeaf, maskHalfLeaf) > 1000,
+        )
+
+        // Uniform 100% ROUNDED auto-scales adjacent edges to radius 0.5f -> exact circle
+        val customRoundMask = rasterizeMask(
+            IconShapeGeometryGenerator.generateNormalizedCommands(
+                IconShapeSpec(
+                    preset = IconShapePreset.CUSTOM,
+                    custom = CustomIconShapeSpec.fromShape(IconShapeSpec(preset = IconShapePreset.ROUND)),
+                ),
+            ),
+            96,
+        )
+        val presetRoundMask = rasterizeMask(
+            IconShapeGeometryGenerator.generateNormalizedCommands(IconShapeSpec(preset = IconShapePreset.ROUND)),
+            96,
+        )
+        assertTrue(countDifferingPixels(customRoundMask, presetRoundMask) <= 1)
+
+        // Curve tension affects both cacheToken and rasterized curvature
+        val lowTension = IconShapeSpec(
+            preset = IconShapePreset.CUSTOM,
+            custom = CustomIconShapeSpec(
+                cornerFamily = CustomCornerFamily.ROUNDED,
+                cornersLinked = true,
+                globalCornerSize = 0.55f,
+                curveTension = 0.05f,
+            ),
+        )
+        val highTension = IconShapeSpec(
+            preset = IconShapePreset.CUSTOM,
+            custom = lowTension.custom.copy(curveTension = 0.95f),
+        )
+        assertTrue(lowTension.cacheToken != highTension.cacheToken)
+        val lowMask = rasterizeMask(IconShapeGeometryGenerator.generateNormalizedCommands(lowTension), 96)
+        val highMask = rasterizeMask(IconShapeGeometryGenerator.generateNormalizedCommands(highTension), 96)
+        assertTrue(
+            "Expected different Bezier curveTension to change rasterized shape",
+            countDifferingPixels(lowMask, highMask) > 80,
+        )
     }
 
     private fun assertInUnitSquare(label: String, x: Float, y: Float) {

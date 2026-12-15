@@ -251,6 +251,10 @@ class PrivilegedConfigRepository(
     }
 }
 
+fun interface PrivilegedSleeper {
+    fun sleepMs(durationMs: Long)
+}
+
 /**
  * Opt-in fail-safe [PrivilegedController] implementing 4A (privileged launch),
  * 4B (TTL-cached running tasks snapshot), and 4C (force-stop + removeTask),
@@ -270,6 +274,7 @@ class ShizukuController(
     private val onCapabilityChanged: (PrivilegedCapabilityState) -> Unit = {},
     private val onErrorLogger: (String, Throwable) -> Unit = { _, _ -> },
     private val isPostHomeBypassNeeded: (() -> Boolean)? = null,
+    private val sleeper: PrivilegedSleeper = PrivilegedSleeper { ms -> if (ms > 0L) Thread.sleep(ms) },
 ) : PrivilegedController {
 
     private val stateLock = Any()
@@ -674,6 +679,453 @@ class ShizukuController(
         if (!recordedVisit) return false
         val now = clock.nowUptimeMs()
         return now >= visitedAt && (now - visitedAt) <= POST_HOME_BYPASS_WINDOW_MS
+    }
+
+    override fun tryLaunchAppPairPrivileged(
+        primaryPackageName: String,
+        primaryActivityName: String?,
+        primaryUserId: Int,
+        secondaryPackageName: String,
+        secondaryActivityName: String?,
+        secondaryUserId: Int,
+        transitionMode: AppLaunchTransitionMode,
+    ): AppPairPrivilegedLaunchResult? {
+        val primaryPkg = primaryPackageName.trim()
+        val secondaryPkg = secondaryPackageName.trim()
+        val readyEpoch = captureReadySplitEpochOrNull() ?: return null
+        if (primaryPkg.isEmpty() ||
+            secondaryPkg.isEmpty() ||
+            primaryUserId < 0 ||
+            secondaryUserId < 0 ||
+            !PackageTokenValidator.isValidPackageName(primaryPkg) ||
+            !PackageTokenValidator.isValidPackageName(secondaryPkg)
+        ) {
+            return AppPairPrivilegedLaunchResult(
+                primaryResult = LaunchAppResult.FailedSafe(primaryPkg.ifEmpty { primaryPackageName }, "invalid_split_args"),
+                secondaryResult = LaunchAppResult.FailedSafe(secondaryPkg.ifEmpty { secondaryPackageName }, "invalid_split_args"),
+                splitConfirmed = false,
+            )
+        }
+
+        when (val priCheck = resolveSplitComponentSafe(primaryPkg, primaryUserId, primaryActivityName)) {
+            SplitComponentResolution.NotFound -> {
+                return AppPairPrivilegedLaunchResult(
+                    primaryResult = LaunchAppResult.NotFound(primaryPkg),
+                    secondaryResult = LaunchAppResult.FailedSafe(secondaryPkg, "aborted_primary_not_found"),
+                    splitConfirmed = false,
+                )
+            }
+            is SplitComponentResolution.Failed -> {
+                return AppPairPrivilegedLaunchResult(
+                    primaryResult = LaunchAppResult.FailedSafe(primaryPkg, priCheck.reason),
+                    secondaryResult = LaunchAppResult.FailedSafe(secondaryPkg, "aborted_primary_failed"),
+                    splitConfirmed = false,
+                )
+            }
+            SplitComponentResolution.Available -> Unit
+        }
+
+        when (val secCheck = resolveSplitComponentSafe(secondaryPkg, secondaryUserId, secondaryActivityName)) {
+            SplitComponentResolution.NotFound -> {
+                val priLaunch = launchApp(primaryPkg, transitionMode, primaryUserId, primaryActivityName)
+                return AppPairPrivilegedLaunchResult(
+                    primaryResult = priLaunch,
+                    secondaryResult = LaunchAppResult.NotFound(secondaryPkg),
+                    splitConfirmed = false,
+                )
+            }
+            is SplitComponentResolution.Failed -> {
+                val priLaunch = launchApp(primaryPkg, transitionMode, primaryUserId, primaryActivityName)
+                return AppPairPrivilegedLaunchResult(
+                    primaryResult = priLaunch,
+                    secondaryResult = LaunchAppResult.FailedSafe(secondaryPkg, secCheck.reason),
+                    splitConfirmed = false,
+                )
+            }
+            SplitComponentResolution.Available -> Unit
+        }
+
+        val primaryKey = AppProfileKey(primaryPkg, primaryUserId)
+        val secondaryKey = AppProfileKey(secondaryPkg, secondaryUserId)
+        invalidateRunningTasksCache()
+        val initialSnap = queryRunningTasksSnapshot()
+        var secondaryTaskId = initialSnap.taskIdsByApp[secondaryKey]?.takeIf { it >= 0 }
+
+        if (secondaryTaskId == null) {
+            val secLaunch = launchApp(
+                packageName = secondaryPkg,
+                transitionMode = AppLaunchTransitionMode.INSTANT_NONE,
+                userId = secondaryUserId,
+                activityName = secondaryActivityName,
+            )
+            if (secLaunch !is LaunchAppResult.Launched) {
+                val priLaunch = launchApp(primaryPkg, transitionMode, primaryUserId, primaryActivityName)
+                return AppPairPrivilegedLaunchResult(
+                    primaryResult = priLaunch,
+                    secondaryResult = secLaunch,
+                    splitConfirmed = false,
+                )
+            }
+            secondaryTaskId = pollForTaskId(
+                key = secondaryKey,
+                expectedEpoch = readyEpoch,
+            )?.second
+        }
+
+        val priLaunch = launchApp(
+            packageName = primaryPkg,
+            transitionMode = transitionMode,
+            userId = primaryUserId,
+            activityName = primaryActivityName,
+        )
+        if (priLaunch !is LaunchAppResult.Launched) {
+            return AppPairPrivilegedLaunchResult(
+                primaryResult = priLaunch,
+                secondaryResult = LaunchAppResult.Launched(usedPrivilegedBypass = true),
+                splitConfirmed = false,
+            )
+        }
+
+        val resolvedPairTasks = pollUntilDistinctPairTasks(
+            primaryKey = primaryKey,
+            secondaryKey = secondaryKey,
+            initialSecondaryTaskId = secondaryTaskId,
+            expectedEpoch = readyEpoch,
+        )
+        if (resolvedPairTasks == null) {
+            invalidateRunningTasksCache()
+            return AppPairPrivilegedLaunchResult(
+                primaryResult = priLaunch,
+                secondaryResult = LaunchAppResult.Launched(usedPrivilegedBypass = true),
+                splitConfirmed = false,
+            )
+        }
+
+        val moveConfirmed = executeWmShellMoveToSideStage(resolvedPairTasks.second)
+        invalidateRunningTasksCache()
+        return AppPairPrivilegedLaunchResult(
+            primaryResult = priLaunch,
+            secondaryResult = LaunchAppResult.Launched(usedPrivilegedBypass = true),
+            splitConfirmed = moveConfirmed,
+        )
+    }
+
+    override fun tryLaunchSingleAppSplitScreenPrivileged(
+        targetPackageName: String,
+        targetActivityName: String?,
+        targetUserId: Int,
+        originPackageName: String?,
+        originUserId: Int,
+        transitionMode: AppLaunchTransitionMode,
+    ): SingleAppPrivilegedSplitResult? {
+        val targetPkg = targetPackageName.trim()
+        val readyEpoch = captureReadySplitEpochOrNull() ?: return null
+        if (targetPkg.isEmpty() ||
+            targetUserId < 0 ||
+            !PackageTokenValidator.isValidPackageName(targetPkg)
+        ) {
+            return SingleAppPrivilegedSplitResult(
+                targetResult = LaunchAppResult.FailedSafe(targetPkg.ifEmpty { targetPackageName }, "invalid_split_args"),
+                splitConfirmed = false,
+            )
+        }
+
+        when (val check = resolveSplitComponentSafe(targetPkg, targetUserId, targetActivityName)) {
+            SplitComponentResolution.NotFound -> {
+                return SingleAppPrivilegedSplitResult(
+                    targetResult = LaunchAppResult.NotFound(targetPkg),
+                    splitConfirmed = false,
+                )
+            }
+            is SplitComponentResolution.Failed -> {
+                return SingleAppPrivilegedSplitResult(
+                    targetResult = LaunchAppResult.FailedSafe(targetPkg, check.reason),
+                    splitConfirmed = false,
+                )
+            }
+            SplitComponentResolution.Available -> Unit
+        }
+
+        val targetKey = AppProfileKey(targetPkg, targetUserId)
+        invalidateRunningTasksCache()
+        val initialSnap = queryRunningTasksSnapshot()
+        val homes = homePackagesProvider()
+        val explicitOrigin = originPackageName
+            ?.trim()
+            ?.takeIf {
+                it.isNotEmpty() &&
+                    originUserId >= 0 &&
+                    PackageTokenValidator.isValidPackageName(it) &&
+                    it != ownPackageName &&
+                    it !in homes
+            }
+            ?.let { AppProfileKey(it, originUserId) }
+        val inferredOrigin = initialSnap.topTaskApp?.takeIf {
+            initialSnap.isTopTaskVisible &&
+                it.packageName != ownPackageName &&
+                it.packageName !in homes
+        }
+        val originKey = (explicitOrigin ?: inferredOrigin)?.takeIf { it != targetKey }
+
+        var targetTaskId = initialSnap.taskIdsByApp[targetKey]?.takeIf { it >= 0 }
+        if (targetTaskId == null) {
+            val targetLaunch = launchApp(
+                packageName = targetPkg,
+                transitionMode = AppLaunchTransitionMode.INSTANT_NONE,
+                userId = targetUserId,
+                activityName = targetActivityName,
+            )
+            if (targetLaunch !is LaunchAppResult.Launched) {
+                return SingleAppPrivilegedSplitResult(
+                    targetResult = targetLaunch,
+                    splitConfirmed = false,
+                )
+            }
+            targetTaskId = pollForTaskId(
+                key = targetKey,
+                expectedEpoch = readyEpoch,
+            )?.second
+
+            if (originKey != null) {
+                val originLaunch = launchApp(
+                    packageName = originKey.packageName,
+                    transitionMode = AppLaunchTransitionMode.INSTANT_NONE,
+                    userId = originKey.userId,
+                    activityName = null,
+                )
+                if (originLaunch is LaunchAppResult.Launched) {
+                    val settled = pollUntilOriginRestoredToTop(
+                        originKey = originKey,
+                        targetKey = targetKey,
+                        knownTargetTaskId = targetTaskId,
+                        expectedEpoch = readyEpoch,
+                    )
+                    if (settled != null) {
+                        targetTaskId = settled
+                    }
+                }
+            }
+        }
+
+        if (targetTaskId == null || targetTaskId < 0) {
+            invalidateRunningTasksCache()
+            return SingleAppPrivilegedSplitResult(
+                targetResult = LaunchAppResult.Launched(usedPrivilegedBypass = true),
+                splitConfirmed = false,
+            )
+        }
+
+        val moveConfirmed = executeWmShellMoveToSideStage(targetTaskId)
+        invalidateRunningTasksCache()
+        return SingleAppPrivilegedSplitResult(
+            targetResult = LaunchAppResult.Launched(usedPrivilegedBypass = true),
+            splitConfirmed = moveConfirmed,
+        )
+    }
+
+    private sealed interface SplitComponentResolution {
+        data object Available : SplitComponentResolution
+        data object NotFound : SplitComponentResolution
+        data class Failed(val reason: String) : SplitComponentResolution
+    }
+
+    private fun captureReadySplitEpochOrNull(): Long? = synchronized(stateLock) {
+        if (publishedCapabilityState is PrivilegedCapabilityState.ShizukuReady &&
+            isOptInEnabled &&
+            !isCircuitOpen &&
+            shellPort != null
+        ) {
+            stateEpoch
+        } else {
+            null
+        }
+    }
+
+    private fun isSplitEpochStillValid(expectedEpoch: Long): Boolean = synchronized(stateLock) {
+        publishedCapabilityState is PrivilegedCapabilityState.ShizukuReady &&
+            isOptInEnabled &&
+            !isCircuitOpen &&
+            stateEpoch == expectedEpoch &&
+            shellPort != null
+    }
+
+    private fun resolveSplitComponentSafe(
+        packageName: String,
+        userId: Int,
+        activityName: String?,
+    ): SplitComponentResolution {
+        val resolved = try {
+            gateway.resolveLaunchComponent(packageName, userId, activityName)
+        } catch (t: Throwable) {
+            val chain = causalChain(t)
+            rethrowVmErrors(chain)
+            return if (isCrossProfileRestrictedFailure(userId, chain)) {
+                onErrorLogger("Cross-profile component resolution restricted for $packageName@u$userId", t)
+                SplitComponentResolution.Failed(CROSS_PROFILE_RESTRICTED_REASON)
+            } else {
+                val reason = reasonFromChain(chain)
+                tripCircuitBreaker(reason, t)
+                SplitComponentResolution.Failed(reason)
+            }
+        } ?: return SplitComponentResolution.NotFound
+        if (!PackageTokenValidator.isValidPackageName(resolved.packageName) ||
+            !PackageTokenValidator.isValidClassName(resolved.activityClassName) ||
+            resolved.userId < 0
+        ) {
+            return SplitComponentResolution.Failed("invalid_component_token")
+        }
+        return SplitComponentResolution.Available
+    }
+
+    private fun pollForTaskId(
+        key: AppProfileKey,
+        expectedEpoch: Long,
+    ): Pair<RunningTasksSnapshot, Int>? {
+        val startedMs = clock.nowUptimeMs()
+        for (step in 0..SPLIT_TASK_POLL_MAX_STEPS) {
+            if (!isSplitEpochStillValid(expectedEpoch) || Thread.currentThread().isInterrupted) {
+                return null
+            }
+            invalidateRunningTasksCache()
+            val snap = queryRunningTasksSnapshot()
+            val tid = snap.taskIdsByApp[key]?.takeIf { it >= 0 }
+            if (tid != null) {
+                return snap to tid
+            }
+            val elapsedMs = clock.nowUptimeMs() - startedMs
+            if (step == SPLIT_TASK_POLL_MAX_STEPS || elapsedMs >= SPLIT_TASK_POLL_TIMEOUT_MS) {
+                break
+            }
+            try {
+                sleeper.sleepMs(SPLIT_TASK_POLL_INTERVAL_MS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            }
+        }
+        return null
+    }
+
+    private fun pollUntilDistinctPairTasks(
+        primaryKey: AppProfileKey,
+        secondaryKey: AppProfileKey,
+        initialSecondaryTaskId: Int?,
+        expectedEpoch: Long,
+    ): Pair<Int, Int>? {
+        val startedMs = clock.nowUptimeMs()
+        var latestSecondaryTaskId = initialSecondaryTaskId?.takeIf { it >= 0 }
+        for (step in 0..SPLIT_TASK_POLL_MAX_STEPS) {
+            if (!isSplitEpochStillValid(expectedEpoch) || Thread.currentThread().isInterrupted) {
+                return null
+            }
+            invalidateRunningTasksCache()
+            val snap = queryRunningTasksSnapshot()
+            snap.taskIdsByApp[secondaryKey]?.takeIf { it >= 0 }?.let { freshSec ->
+                latestSecondaryTaskId = freshSec
+            }
+            val priId = snap.taskIdsByApp[primaryKey]?.takeIf { it >= 0 }
+            val secId = latestSecondaryTaskId
+            if (priId != null && secId != null && priId != secId) {
+                return priId to secId
+            }
+            val elapsedMs = clock.nowUptimeMs() - startedMs
+            if (step == SPLIT_TASK_POLL_MAX_STEPS || elapsedMs >= SPLIT_TASK_POLL_TIMEOUT_MS) {
+                break
+            }
+            try {
+                sleeper.sleepMs(SPLIT_TASK_POLL_INTERVAL_MS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            }
+        }
+        return null
+    }
+
+    private fun pollUntilOriginRestoredToTop(
+        originKey: AppProfileKey,
+        targetKey: AppProfileKey,
+        knownTargetTaskId: Int?,
+        expectedEpoch: Long,
+    ): Int? {
+        val startedMs = clock.nowUptimeMs()
+        var latestTargetTaskId = knownTargetTaskId?.takeIf { it >= 0 }
+        for (step in 0..SPLIT_TASK_POLL_MAX_STEPS) {
+            if (!isSplitEpochStillValid(expectedEpoch) || Thread.currentThread().isInterrupted) {
+                return latestTargetTaskId
+            }
+            invalidateRunningTasksCache()
+            val snap = queryRunningTasksSnapshot()
+            snap.taskIdsByApp[targetKey]?.takeIf { it >= 0 }?.let { freshTarget ->
+                latestTargetTaskId = freshTarget
+            }
+            val originTaskId = snap.taskIdsByApp[originKey]?.takeIf { it >= 0 }
+            val tId = latestTargetTaskId
+            if (originTaskId != null && tId != null && originTaskId != tId && snap.topTaskApp == originKey) {
+                return tId
+            }
+            val elapsedMs = clock.nowUptimeMs() - startedMs
+            if (step == SPLIT_TASK_POLL_MAX_STEPS || elapsedMs >= SPLIT_TASK_POLL_TIMEOUT_MS) {
+                break
+            }
+            try {
+                sleeper.sleepMs(SPLIT_TASK_POLL_INTERVAL_MS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return latestTargetTaskId
+            }
+        }
+        return latestTargetTaskId
+    }
+
+    private fun executeWmShellMoveToSideStage(taskId: Int): Boolean {
+        if (taskId < 0) return false
+        val shell = synchronized(stateLock) {
+            if (publishedCapabilityState is PrivilegedCapabilityState.ShizukuReady &&
+                isOptInEnabled &&
+                !isCircuitOpen
+            ) {
+                shellPort
+            } else {
+                null
+            }
+        } ?: return false
+
+        val argv = listOf(
+            "/system/bin/dumpsys",
+            "activity",
+            "service",
+            "SystemUIService",
+            "WMShell",
+            "splitscreen",
+            "moveToSideStage",
+            taskId.toString(),
+            WMSHELL_MOVE_TO_SIDE_STAGE_POSITION_BOTTOM_RIGHT,
+        )
+        return try {
+            val res = shell.executeCommand(argv, shellTimeoutMs)
+            val failed = res.timedOut ||
+                res.exitCode != 0 ||
+                containsWmShellError(res.stdout, res.stderr)
+            if (failed) {
+                onErrorLogger(
+                    "WMShell splitscreen moveToSideStage rejected for taskId=$taskId",
+                    ShizukuRemoteExecutionException("wmshell_exit_${res.exitCode}_timedOut_${res.timedOut}"),
+                )
+            } else {
+                updateActiveBackend(ShizukuBackendKind.SHELL_FALLBACK)
+            }
+            !failed
+        } catch (t: Throwable) {
+            val chain = causalChain(t)
+            rethrowVmErrors(chain)
+            if (isFatalBinderOrPermissionFailure(chain)) {
+                tripCircuitBreaker(reasonFromChain(chain), t)
+            } else {
+                onErrorLogger("WMShell splitscreen moveToSideStage threw for taskId=$taskId", t)
+            }
+            false
+        }
     }
 
     override fun launchApp(packageName: String): LaunchAppResult =
@@ -1838,6 +2290,10 @@ class ShizukuController(
         const val SETTING_BACK_GESTURE_INSET_LEFT: String = "back_gesture_inset_scale_left"
         const val SETTING_BACK_GESTURE_INSET_RIGHT: String = "back_gesture_inset_scale_right"
         const val SETTING_BACK_GESTURE_DISABLED_VALUE: String = "-1"
+        private const val WMSHELL_MOVE_TO_SIDE_STAGE_POSITION_BOTTOM_RIGHT: String = "1"
+        private const val SPLIT_TASK_POLL_INTERVAL_MS: Long = 80L
+        private const val SPLIT_TASK_POLL_TIMEOUT_MS: Long = 1_400L
+        private const val SPLIT_TASK_POLL_MAX_STEPS: Int = 17
         private const val MAX_CAUSAL_CHAIN_DEPTH: Int = 16
 
         private val TASK_ID_LINE_REGEX = Regex("""\btaskId=(\d+):\s*([^\s/]+)/([^\s]+)""")
@@ -1890,6 +2346,24 @@ class ShizukuController(
                     text.contains("Error type ", ignoreCase = true) ||
                     text.contains("SecurityException", ignoreCase = true) ||
                     text.contains("Exception:", ignoreCase = true)
+                ) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        internal fun containsWmShellError(stdout: String, stderr: String): Boolean {
+            if (containsShellError(stdout, stderr)) return true
+            val inputs = arrayOf(stdout, stderr)
+            for (text in inputs) {
+                if (text.isEmpty()) continue
+                if (text.contains("error", ignoreCase = true) ||
+                    text.contains("exception", ignoreCase = true) ||
+                    text.contains("invalid", ignoreCase = true) ||
+                    text.contains("unknown", ignoreCase = true) ||
+                    text.contains("failed", ignoreCase = true) ||
+                    text.contains("permission denial", ignoreCase = true)
                 ) {
                     return true
                 }

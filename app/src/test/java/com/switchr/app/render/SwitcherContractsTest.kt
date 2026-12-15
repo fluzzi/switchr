@@ -333,4 +333,15 @@ class SwitcherContractsTest {
             ),
         )
     }
+
+    @Test
+    fun formatUnreadBadgeLabelDisplaysExplicitCountStartingAtOne() {
+        assertEquals("", formatUnreadBadgeLabel(-5))
+        assertEquals("", formatUnreadBadgeLabel(0))
+        assertEquals("1", formatUnreadBadgeLabel(1))
+        assertEquals("2", formatUnreadBadgeLabel(2))
+        assertEquals("99", formatUnreadBadgeLabel(99))
+        assertEquals("99+", formatUnreadBadgeLabel(100))
+        assertEquals("99+", formatUnreadBadgeLabel(250))
+    }
 }

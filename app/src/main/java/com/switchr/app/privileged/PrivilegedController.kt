@@ -296,6 +296,11 @@ data class AppPairPrivilegedLaunchResult(
     val splitConfirmed: Boolean,
 )
 
+data class SingleAppPrivilegedSplitResult(
+    val targetResult: LaunchAppResult,
+    val splitConfirmed: Boolean,
+)
+
 /**
  * Abstraction separating standard Android package launching from optional Shizuku capabilities (4A-4C).
  */
@@ -312,6 +317,15 @@ interface PrivilegedController {
         secondaryUserId: Int = AppProfileKey.PERSONAL_USER_ID,
         transitionMode: AppLaunchTransitionMode = AppLaunchTransitionMode.SYSTEM_DEFAULT,
     ): AppPairPrivilegedLaunchResult? = null
+
+    fun tryLaunchSingleAppSplitScreenPrivileged(
+        targetPackageName: String,
+        targetActivityName: String? = null,
+        targetUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+        originPackageName: String? = null,
+        originUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+        transitionMode: AppLaunchTransitionMode = AppLaunchTransitionMode.SYSTEM_DEFAULT,
+    ): SingleAppPrivilegedSplitResult? = null
 
     fun launchApp(packageName: String): LaunchAppResult
 

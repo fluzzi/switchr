@@ -4445,4 +4445,193 @@ class SwitcherEngineTest {
             orderedEvents,
         )
     }
+
+    @Test
+    fun slidebarLongPressPopoverPersistsAcrossInitialFingerReleaseAndHandlesSplitUnsupportedBanner() {
+        val pin0 = item("com.pin.zero", "Pin 0", pinned = true)
+        val mru1 = item("com.mru.one", "MRU 1", pinned = false)
+        val mru2 = item("com.mru.two", "MRU 2", pinned = false)
+        val pair = item("com.pair.one", "Pair 1 + 2", pinned = true, secondaryPkg = "com.pair.two")
+        val items = listOf(pin0, pair, mru1, mru2)
+        val snap = mruSnapshot(items, foreground = null, quickSwitchTarget = mru1)
+
+        // 1. State machine QA-3 counterexample: ACTION_DOWN -> 420 ms -> ACTION_MOVE jitter -> ACTION_UP outside popover keeps popover OPEN!
+        val h = Harness()
+        h.liveForegroundAppOverride = AppProfileKey("com.origin.app", 0)
+        h.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDEBAR, 10f, 1200f, 1000L, pixel9Screen, pixel9Density, snap, emptySet(),
+            SwitcherConfig(),
+        )
+        h.stateMachine.onEdgeTouchMove(10f + dp(24f), 1200f, 1020L)
+        h.stateMachine.onEdgeTouchUp(dp(200f), 1200f, 1040L)
+        assertTrue(h.stateMachine.isLatchedInteractive)
+
+        val metrics = SlidebarGeometryMath.computeMetrics(
+            EdgeSide.LEFT, items, 1200f, false, pixel9Screen, pixel9Density,
+            mruAnchorItemIndex = h.viewportHistory.last().mruAnchorItemIndex,
+            isLatched = true,
+        )
+        val mru1CenterY = metrics.mruViewportTopPx + metrics.itemSlotHeightPx * 0.5f
+        val capCx = (metrics.capsuleLeftPx + metrics.capsuleRightPx) * 0.5f
+
+        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, capCx, mru1CenterY, 1100L)
+        h.advanceTo(1100L + 420L)
+        val openedPop = h.viewportHistory.last().popoverState!!
+        assertEquals(mru1.identityKey(), openedPop.targetIdentity)
+        assertEquals(
+            OverlayWindowFocusMode.POPOVER_BACK_FOCUSABLE,
+            deriveOverlayWindowFocusMode(h.renderHistory.last(), h.viewportHistory.last()),
+        )
+
+        // Initial finger jitter + release OUTSIDE popover rect -> popover MUST remain open!
+        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_MOVE, capCx + dp(4f), mru1CenterY + dp(2f), 1530L)
+        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_UP, capCx, mru1CenterY, 1550L)
+        assertNotNull(h.viewportHistory.last().popoverState)
+        assertEquals(mru1.identityKey(), h.viewportHistory.last().popoverState!!.targetIdentity)
+        assertEquals(
+            OverlayWindowFocusMode.POPOVER_BACK_FOCUSABLE,
+            deriveOverlayWindowFocusMode(h.renderHistory.last(), h.viewportHistory.last()),
+        )
+
+        // Second tap outside popover DOES dismiss popover cleanly preserving Slidebar
+        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, dp(360f), dp(120f), 1650L)
+        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_UP, dp(360f), dp(120f), 1670L)
+        assertNull(h.viewportHistory.last().popoverState)
+        assertTrue(h.stateMachine.isLatchedInteractive)
+        assertEquals(
+            OverlayWindowFocusMode.TOUCH_INTERACTIVE,
+            deriveOverlayWindowFocusMode(h.renderHistory.last(), h.viewportHistory.last()),
+        )
+
+        // Reopen popover, lift initial finger (stays open!), then tap OPEN_SPLIT_SCREEN on second touch -> propagates originForegroundApp
+        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, capCx, mru1CenterY, 1800L)
+        h.advanceTo(1800L + 420L)
+        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_UP, capCx, mru1CenterY, 2240L)
+        val popSplit = h.viewportHistory.last().popoverState!!
+        val popRect = SlidebarPopoverGeometryMath.computeRect(popSplit, pixel9Screen, pixel9Density)
+        val splitIdx = SlidebarPopoverAction.entries.indexOf(SlidebarPopoverAction.OPEN_SPLIT_SCREEN)
+        val popCx = (popRect.left + popRect.right) * 0.5f
+        val splitCy = popRect.top + popRect.verticalPaddingPx + (splitIdx + 0.5f) * popRect.rowHeightPx
+        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, popCx, splitCy, 2300L)
+        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_UP, popCx, splitCy, 2320L)
+
+        val splitCommit = h.commits.filterIsInstance<SwitcherCommitAction.OpenItemInSplitScreen>().single()
+        assertEquals(mru1.identityKey(), splitCommit.targetItem.identityKey())
+        assertEquals(AppProfileKey("com.origin.app", 0), splitCommit.originForegroundApp)
+
+        // 2. End-to-end Coordinator QA-4: fullscreen split rejection without Shizuku triggers banner feedback & aborts adjacent secondary launch
+        val hCoord = Harness()
+        val launchedAppsLog = mutableListOf<String>()
+        val adjacentAppsLog = mutableListOf<String>()
+        val confirmedAttempts = mutableListOf<Pair<AppProfileKey, AppProfileKey?>>()
+        val stdPriv = object : PrivilegedController {
+            override val capabilityState = PrivilegedCapabilityState.StandardOnly
+            override val isForceCloseSupported = false
+            override fun launchApp(packageName: String) = LaunchAppResult.Launched(false).also {
+                launchedAppsLog += packageName
+            }
+            override fun launchApp(packageName: String, transitionMode: AppLaunchTransitionMode) =
+                launchApp(packageName, transitionMode, 0, null)
+            override fun launchApp(packageName: String, transitionMode: AppLaunchTransitionMode, userId: Int, activityName: String?): LaunchAppResult {
+                launchedAppsLog += packageName
+                return LaunchAppResult.Launched(false)
+            }
+            override fun launchAppAdjacent(packageName: String) = LaunchAppResult.Launched(false).also {
+                adjacentAppsLog += packageName
+            }
+            override fun launchAppAdjacent(packageName: String, transitionMode: AppLaunchTransitionMode) =
+                launchAppAdjacent(packageName, transitionMode, 0, null)
+            override fun launchAppAdjacent(packageName: String, transitionMode: AppLaunchTransitionMode, userId: Int, activityName: String?): LaunchAppResult {
+                adjacentAppsLog += packageName
+                return LaunchAppResult.Launched(false)
+            }
+            override fun queryRunningPackages(): Set<String> = emptySet()
+            override fun closeApp(packageName: String, taskId: Int?) = CloseAppResult.UnsupportedInStandardMode(packageName)
+        }
+        val coordAction = AppSwitcherActionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            globalActionPerformer = { false }, // TOGGLE_SPLIT_SCREEN rejected on Pixel 9 Android 17 fullscreen
+            privilegedController = stdPriv,
+        )
+        val coordRenderer = NoOpSwitcherRenderer()
+        val coord = SwitcherSessionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            renderer = coordRenderer,
+            actionCoordinator = coordAction,
+            triggerRuntimeHub = hCoord.triggerHub,
+            switcherRuntimeHub = hCoord.switcherHub,
+            clock = hCoord.clock,
+            timerScheduler = hCoord.timers,
+            frameClockDriver = hCoord.frames,
+            hapticPerformer = {},
+            scrollerPort = hCoord.scroller,
+            onDelegatedBack = { true },
+            mruSnapshotProvider = { snap },
+            homePackagesProvider = { emptySet() },
+            liveForegroundAppProvider = { AppProfileKey("com.origin.app", 0) },
+            onLaunchAttemptConfirmedApp = { pri, sec, _ -> confirmedAttempts += pri to sec },
+            isSplitScreenActiveProvider = { false },
+        )
+        val strip = ScreenRect(0, 500, 53, 1600)
+        // Open Slidebar interactive -> long press mru1 -> lift finger (keeps open) -> tap OPEN_SPLIT_SCREEN -> banner fires!
+        coord.onEdgeTouch(EdgeSide.LEFT, EdgeRole.SLIDEBAR, OverlayTouchListener.ACTION_DOWN, 10f, 1200f, 2500L, strip, emptyList(), pixel9Screen, pixel9Density)
+        coord.onEdgeTouch(EdgeSide.LEFT, EdgeRole.SLIDEBAR, OverlayTouchListener.ACTION_MOVE, 10f + dp(24f), 1200f, 2520L, strip, emptyList(), pixel9Screen, pixel9Density)
+        coord.onEdgeTouch(EdgeSide.LEFT, EdgeRole.SLIDEBAR, OverlayTouchListener.ACTION_UP, dp(200f), 1200f, 2540L, strip, emptyList(), pixel9Screen, pixel9Density)
+        val cMetrics = SlidebarGeometryMath.computeMetrics(
+            EdgeSide.LEFT, items, 1200f, false, pixel9Screen, pixel9Density,
+            mruAnchorItemIndex = coordRenderer.lastViewportState.mruAnchorItemIndex,
+            isLatched = true,
+        )
+        val cCapCx = (cMetrics.capsuleLeftPx + cMetrics.capsuleRightPx) * 0.5f
+        val cMru1Y = cMetrics.mruViewportTopPx + cMetrics.itemSlotHeightPx * 0.5f
+        val coordListener = coordRenderer.overlayTouchListener!!
+        assertTrue(coordListener.onOverlayTouch(OverlayTouchListener.ACTION_DOWN, cCapCx, cMru1Y, 2600L))
+        hCoord.clock.nowMs = 2600L + 420L
+        hCoord.timers.advanceAndFireDue(hCoord.clock) { token, at -> coord.onTimerTick(token, at) }
+        assertNotNull(coordRenderer.lastViewportState.popoverState)
+        assertTrue(coordListener.onOverlayTouch(OverlayTouchListener.ACTION_UP, cCapCx, cMru1Y, 3030L))
+        val cPop = coordRenderer.lastViewportState.popoverState!!
+        val cPopRect = SlidebarPopoverGeometryMath.computeRect(cPop, pixel9Screen, pixel9Density)
+        val cSplitCy = cPopRect.top + cPopRect.verticalPaddingPx + (splitIdx + 0.5f) * cPopRect.rowHeightPx
+        val cPopCx = (cPopRect.left + cPopRect.right) * 0.5f
+        assertTrue(coordListener.onOverlayTouch(OverlayTouchListener.ACTION_DOWN, cPopCx, cSplitCy, 3080L))
+        assertTrue(coordListener.onOverlayTouch(OverlayTouchListener.ACTION_UP, cPopCx, cSplitCy, 3100L))
+        assertTrue("Single-app adjacent launch MUST be aborted from fullscreen without Shizuku", adjacentAppsLog.isEmpty())
+        assertEquals("com.mru.one", coordRenderer.lastSplitUnsupportedItem?.packageName)
+
+        // QuickFlip onto AppPair in fullscreen without Shizuku -> launches com.pair.one only (never com.pair.two!) and fires banner!
+        launchedAppsLog.clear()
+        adjacentAppsLog.clear()
+        confirmedAttempts.clear()
+        val pairOnlySnap = mruSnapshot(listOf(pair), foreground = null, quickSwitchTarget = pair)
+        val coordPairRenderer = NoOpSwitcherRenderer()
+        val coordPair = SwitcherSessionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            renderer = coordPairRenderer,
+            actionCoordinator = coordAction,
+            triggerRuntimeHub = hCoord.triggerHub,
+            switcherRuntimeHub = hCoord.switcherHub,
+            clock = hCoord.clock,
+            timerScheduler = hCoord.timers,
+            frameClockDriver = hCoord.frames,
+            hapticPerformer = {},
+            scrollerPort = hCoord.scroller,
+            onDelegatedBack = { true },
+            mruSnapshotProvider = { pairOnlySnap },
+            homePackagesProvider = { emptySet() },
+            liveForegroundAppProvider = { AppProfileKey("com.origin.app", 0) },
+            onLaunchAttemptConfirmedApp = { pri, sec, _ -> confirmedAttempts += pri to sec },
+            isSplitScreenActiveProvider = { false },
+        )
+        coordPair.onEdgeTouch(EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN, 10f, 1200f, 3200L, strip, emptyList(), pixel9Screen, pixel9Density)
+        coordPair.onEdgeTouch(EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE, dp(24f), 1200f, 3215L, strip, emptyList(), pixel9Screen, pixel9Density)
+        coordPair.onEdgeTouch(EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP, dp(40f), 1200f, 3230L, strip, emptyList(), pixel9Screen, pixel9Density)
+        assertEquals(listOf("com.pair.one"), launchedAppsLog)
+        assertTrue("Secondary adjacent launch MUST be aborted from fullscreen without Shizuku", adjacentAppsLog.isEmpty())
+        assertEquals("com.pair.one", coordPairRenderer.lastSplitUnsupportedItem?.packageName)
+        assertEquals(listOf(AppProfileKey("com.pair.one", 0) to null), confirmedAttempts)
+    }
 }

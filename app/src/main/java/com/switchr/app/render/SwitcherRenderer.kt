@@ -1,5 +1,6 @@
 package com.switchr.app.render
 
+import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.EdgeSide
 import com.switchr.app.model.SwitcherItemIdentityKey
 import com.switchr.app.model.SwitcherItemModel
@@ -382,7 +383,10 @@ sealed interface SwitcherCommitAction {
     data class CloseSlidebarItem(val edge: EdgeSide, val targetItem: SwitcherItemModel) : SwitcherCommitAction
     data class RemoveSlidebarMruItem(val targetItem: SwitcherItemModel) : SwitcherCommitAction
     data class TogglePinItem(val edge: EdgeSide, val targetItem: SwitcherItemModel) : SwitcherCommitAction
-    data class OpenItemInSplitScreen(val targetItem: SwitcherItemModel) : SwitcherCommitAction
+    data class OpenItemInSplitScreen(
+        val targetItem: SwitcherItemModel,
+        val originForegroundApp: AppProfileKey? = null,
+    ) : SwitcherCommitAction
     data class OpenAppInfo(val targetItem: SwitcherItemModel) : SwitcherCommitAction
     data class LaunchQuickSearchApp(val targetItem: SwitcherItemModel) : SwitcherCommitAction
     data class GlobalAction(val action: SystemGlobalAction) : SwitcherCommitAction
@@ -649,6 +653,8 @@ interface SwitcherRenderer {
 
     fun triggerCloseUnsupportedFeedback(edge: EdgeSide, targetItem: SwitcherItemModel) {}
 
+    fun triggerSplitScreenUnsupportedFeedback(targetItem: SwitcherItemModel) {}
+
     fun setOverlayInteractive(interactive: Boolean) {}
 
     fun setOverlayTouchListener(listener: OverlayTouchListener?) {}
@@ -684,6 +690,10 @@ class NoOpSwitcherRenderer : SwitcherRenderer {
 
     @Volatile
     var lastCloseUnsupportedItem: QuickFlipEvent? = null
+        private set
+
+    @Volatile
+    var lastSplitUnsupportedItem: SwitcherItemModel? = null
         private set
 
     @Volatile
@@ -726,6 +736,10 @@ class NoOpSwitcherRenderer : SwitcherRenderer {
         lastCloseUnsupportedItem = QuickFlipEvent(edge = edge, targetItem = targetItem)
     }
 
+    override fun triggerSplitScreenUnsupportedFeedback(targetItem: SwitcherItemModel) {
+        lastSplitUnsupportedItem = targetItem
+    }
+
     override fun setOverlayInteractive(interactive: Boolean) {
         isOverlayInteractive = interactive
     }
@@ -740,6 +754,7 @@ class NoOpSwitcherRenderer : SwitcherRenderer {
         lastViewportState = SlidebarViewportSnapshot()
         lastDelegatedBackState = DelegatedBackVisualState()
         lastCloseUnsupportedItem = null
+        lastSplitUnsupportedItem = null
         isOverlayInteractive = false
     }
 }

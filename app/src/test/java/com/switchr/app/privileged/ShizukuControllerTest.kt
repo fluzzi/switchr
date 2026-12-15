@@ -2294,4 +2294,253 @@ class ShizukuControllerTest {
             ShizukuController.parseShellStackList(stackListDump),
         )
     }
+
+    @Test
+    fun privilegedSplitScreenExecutesWmShellMoveToSideStageAndHandlesCounterexamples() {
+        var nowMs = 1_000L
+        var sleepCalls = 0
+        val sleeper = PrivilegedSleeper { ms ->
+            sleepCalls++
+            nowMs += ms
+        }
+        val fallback = RecordingFallbackController()
+        var missingPackages = emptySet<AppProfileKey>()
+        val gateway = object : ShizukuRuntimeGateway {
+            override fun isShizukuInstalled(): Boolean = true
+            override fun pingBinder(): Boolean = true
+            override fun isPermissionGranted(): Boolean = true
+            override fun requestPermission(requestCode: Int): Boolean = true
+            override fun resolveLaunchComponent(packageName: String): ResolvedComponentTarget? =
+                resolveLaunchComponent(packageName, AppProfileKey.PERSONAL_USER_ID, null)
+            override fun resolveLaunchComponent(
+                packageName: String,
+                userId: Int,
+                preferredActivityName: String?,
+            ): ResolvedComponentTarget? {
+                val key = AppProfileKey(packageName, userId)
+                if (key in missingPackages) return null
+                return ResolvedComponentTarget(
+                    packageName = packageName,
+                    activityClassName = preferredActivityName ?: "$packageName.MainActivity",
+                    userId = userId,
+                )
+            }
+        }
+
+        val currentTasks = mutableListOf<ObservedRunningTask>()
+        val launchHistory = mutableListOf<Pair<AppProfileKey, AppLaunchTransitionMode>>()
+        val shellCommands = mutableListOf<List<String>>()
+        var binderGetRunningTasksCalls = 0
+        var pollStep = 0
+        var wmShellHandler: (List<String>) -> ShellCommandResult = { _ -> ShellCommandResult(0, "") }
+
+        val binder = object : ShizukuBinderPort {
+            override fun startActivityPrivileged(target: ResolvedComponentTarget, adjacent: Boolean): Int =
+                startActivityPrivileged(target, adjacent, AppLaunchTransitionMode.SYSTEM_DEFAULT)
+
+            override fun startActivityPrivileged(
+                target: ResolvedComponentTarget,
+                adjacent: Boolean,
+                transitionMode: AppLaunchTransitionMode,
+            ): Int {
+                val key = AppProfileKey(target.packageName, target.userId)
+                launchHistory += key to transitionMode
+                // Simulate tasks appearing after 1 poll step for launched cold apps
+                pollStep = 0
+                return 0
+            }
+
+            override fun getRunningTasks(maxTasks: Int): List<ObservedRunningTask> {
+                binderGetRunningTasksCalls++
+                pollStep++
+                if (launchHistory.isNotEmpty() && pollStep >= 2) {
+                    val (lastKey, _) = launchHistory.last()
+                    if (currentTasks.none { it.packageName == lastKey.packageName && it.userId == lastKey.userId }) {
+                        val nextId = 200 + launchHistory.size
+                        currentTasks.add(
+                            0,
+                            ObservedRunningTask(
+                                taskId = nextId,
+                                packageName = lastKey.packageName,
+                                isVisible = true,
+                                hasLiveActivities = true,
+                                userId = lastKey.userId,
+                            ),
+                        )
+                    } else {
+                        val existing = currentTasks.first { it.packageName == lastKey.packageName && it.userId == lastKey.userId }
+                        currentTasks.remove(existing)
+                        currentTasks.add(0, existing.copy(isVisible = true))
+                    }
+                }
+                return currentTasks.toList()
+            }
+
+            override fun forceStopPackage(packageName: String): Boolean = true
+            override fun removeTask(taskId: Int): Boolean = true
+        }
+
+        val shell = FakeShellPort { argv, _ ->
+            shellCommands += argv
+            wmShellHandler(argv)
+        }
+
+        val controller = ShizukuController(
+            standardFallback = fallback,
+            gateway = gateway,
+            binderPort = binder,
+            shellPort = shell,
+            clock = PrivilegedClock { nowMs },
+            ownPackageName = "com.switchr.app",
+            homePackagesProvider = { setOf("com.google.android.apps.nexuslauncher") },
+            sleeper = sleeper,
+        )
+        controller.setOptInEnabled(true)
+        assertTrue(controller.capabilityState is PrivilegedCapabilityState.ShizukuReady)
+
+        // 1. Happy path AppPair (both cold, multi-profile u0 + u10): launches secondary -> polls -> launches primary -> polls -> moveToSideStage
+        val pairRes = controller.tryLaunchAppPairPrivileged(
+            primaryPackageName = "com.primary.app",
+            primaryUserId = 0,
+            secondaryPackageName = "com.secondary.work",
+            secondaryUserId = 10,
+            transitionMode = AppLaunchTransitionMode.SYSTEM_DEFAULT,
+        )!!
+        assertTrue(pairRes.splitConfirmed)
+        assertTrue(pairRes.primaryResult is LaunchAppResult.Launched)
+        assertTrue(pairRes.secondaryResult is LaunchAppResult.Launched)
+        assertTrue("Expected polling sleep for cold launch", sleepCalls >= 2)
+        assertEquals(
+            listOf(
+                AppProfileKey("com.secondary.work", 10) to AppLaunchTransitionMode.INSTANT_NONE,
+                AppProfileKey("com.primary.app", 0) to AppLaunchTransitionMode.SYSTEM_DEFAULT,
+            ),
+            launchHistory,
+        )
+        val secTaskId = 201 // first launched task
+        assertEquals(
+            listOf(
+                listOf(
+                    "/system/bin/dumpsys",
+                    "activity",
+                    "service",
+                    "SystemUIService",
+                    "WMShell",
+                    "splitscreen",
+                    "moveToSideStage",
+                    secTaskId.toString(),
+                    "1",
+                ),
+            ),
+            shellCommands,
+        )
+        // 4B cache invalidated after split command (subsequent query within TTL hits Binder again)
+        val callsBeforePostSplitQuery = binderGetRunningTasksCalls
+        controller.queryRunningTasksSnapshot()
+        assertEquals(callsBeforePostSplitQuery + 1, binderGetRunningTasksCalls)
+
+        // 2. SingleApp split when target is ALREADY alive: executes moveToSideStage directly with zero relaunches
+        launchHistory.clear()
+        shellCommands.clear()
+        sleepCalls = 0
+        currentTasks.clear()
+        currentTasks += ObservedRunningTask(101, "com.origin.app", isVisible = true, userId = 0)
+        currentTasks += ObservedRunningTask(303, "com.warm.target", isVisible = false, userId = 0)
+        val warmSingle = controller.tryLaunchSingleAppSplitScreenPrivileged(
+            targetPackageName = "com.warm.target",
+            targetUserId = 0,
+            originPackageName = "com.origin.app",
+            originUserId = 0,
+        )!!
+        assertTrue(warmSingle.splitConfirmed)
+        assertTrue(launchHistory.isEmpty())
+        assertEquals(
+            listOf(
+                listOf(
+                    "/system/bin/dumpsys",
+                    "activity",
+                    "service",
+                    "SystemUIService",
+                    "WMShell",
+                    "splitscreen",
+                    "moveToSideStage",
+                    "303",
+                    "1",
+                ),
+            ),
+            shellCommands,
+        )
+
+        // 3. SingleApp split when target is COLD: launches target, restores origin on top, moves target to side stage
+        launchHistory.clear()
+        shellCommands.clear()
+        currentTasks.clear()
+        currentTasks += ObservedRunningTask(101, "com.origin.app", isVisible = true, userId = 0)
+        val coldSingle = controller.tryLaunchSingleAppSplitScreenPrivileged(
+            targetPackageName = "com.cold.target",
+            targetUserId = 10,
+            originPackageName = "com.origin.app",
+            originUserId = 0,
+        )!!
+        assertTrue(coldSingle.splitConfirmed)
+        assertEquals(
+            listOf(
+                AppProfileKey("com.cold.target", 10),
+                AppProfileKey("com.origin.app", 0),
+            ),
+            launchHistory.map { it.first },
+        )
+        assertEquals("201", shellCommands.single()[7])
+        assertEquals("1", shellCommands.single()[8])
+
+        // 4. Counterexample: missing primary aborts BEFORE launching secondary or calling WMShell
+        launchHistory.clear()
+        shellCommands.clear()
+        missingPackages = setOf(AppProfileKey("com.missing.primary", 0))
+        val abortedMissingPrimary = controller.tryLaunchAppPairPrivileged(
+            primaryPackageName = "com.missing.primary",
+            primaryUserId = 0,
+            secondaryPackageName = "com.secondary.work",
+            secondaryUserId = 10,
+        )!!
+        assertTrue(abortedMissingPrimary.primaryResult is LaunchAppResult.NotFound)
+        assertTrue(abortedMissingPrimary.secondaryResult is LaunchAppResult.FailedSafe)
+        assertFalse(abortedMissingPrimary.splitConfirmed)
+        assertTrue(launchHistory.isEmpty())
+        assertTrue(shellCommands.isEmpty())
+
+        // 5. Counterexample: missing secondary launches primary once and returns NotFound for MRU healing (0 WMShell)
+        missingPackages = setOf(AppProfileKey("com.missing.secondary", 0))
+        val missingSecRes = controller.tryLaunchAppPairPrivileged(
+            primaryPackageName = "com.primary.app",
+            primaryUserId = 0,
+            secondaryPackageName = "com.missing.secondary",
+            secondaryUserId = 0,
+        )!!
+        assertTrue(missingSecRes.primaryResult is LaunchAppResult.Launched)
+        assertTrue(missingSecRes.secondaryResult is LaunchAppResult.NotFound)
+        assertFalse(missingSecRes.splitConfirmed)
+        assertEquals(listOf(AppProfileKey("com.primary.app", 0)), launchHistory.map { it.first })
+        assertTrue(shellCommands.isEmpty())
+
+        // 6. Counterexample: WMShell returning error / exit!=0 reports splitConfirmed=false WITHOUT tripping Circuit Breaker
+        missingPackages = emptySet()
+        wmShellHandler = { ShellCommandResult(exitCode = 1, stdout = "Error: Invalid taskId", stderr = "") }
+        val rejectedWmShell = controller.tryLaunchSingleAppSplitScreenPrivileged(
+            targetPackageName = "com.primary.app",
+            targetUserId = 0,
+        )!!
+        assertTrue(rejectedWmShell.targetResult is LaunchAppResult.Launched)
+        assertFalse(rejectedWmShell.splitConfirmed)
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
+
+        // 7. Counterexample: DeadObjectException thrown by shellPort trips Circuit Breaker cleanly
+        wmShellHandler = { throw DeadObjectException("system_server died") }
+        val deadWmShell = controller.tryLaunchSingleAppSplitScreenPrivileged(
+            targetPackageName = "com.primary.app",
+            targetUserId = 0,
+        )!!
+        assertFalse(deadWmShell.splitConfirmed)
+        assertTrue(controller.capabilityState is PrivilegedCapabilityState.Degraded)
+    }
 }

@@ -66,6 +66,8 @@ interface SplitScreenLaunchStrategy {
         performToggleSplit: () -> SystemActionResult,
         privilegedController: PrivilegedController,
         onNotFound: (String, Int) -> Unit,
+        originPackageName: String? = null,
+        originUserId: Int = AppProfileKey.PERSONAL_USER_ID,
     ): SplitScreenLaunchOutcome
 
     fun launchAppPairSplitScreen(
@@ -90,6 +92,8 @@ class DefaultSplitScreenLaunchStrategy : SplitScreenLaunchStrategy {
         performToggleSplit: () -> SystemActionResult,
         privilegedController: PrivilegedController,
         onNotFound: (String, Int) -> Unit,
+        originPackageName: String?,
+        originUserId: Int,
     ): SplitScreenLaunchOutcome {
         val trimmedPkg = packageName.trim()
         if (!isSessionActive()) {
@@ -101,15 +105,56 @@ class DefaultSplitScreenLaunchStrategy : SplitScreenLaunchStrategy {
                 degradationReason = SplitScreenDegradationReason.SERVICE_DISCONNECTED,
             )
         }
-        val toggleResult = if (!isAlreadyMultiWindow && trimmedPkg.isNotEmpty()) {
-            performToggleSplit()
-        } else {
-            null
+        if (!isAlreadyMultiWindow &&
+            trimmedPkg.isNotEmpty() &&
+            privilegedController.capabilityState is PrivilegedCapabilityState.ShizukuReady
+        ) {
+            val privResult = privilegedController.tryLaunchSingleAppSplitScreenPrivileged(
+                targetPackageName = trimmedPkg,
+                targetActivityName = activityName,
+                targetUserId = userId,
+                originPackageName = originPackageName,
+                originUserId = originUserId,
+                transitionMode = transitionMode,
+            )
+            if (privResult != null) {
+                if (privResult.targetResult is LaunchAppResult.NotFound) {
+                    onNotFound(privResult.targetResult.packageName, userId)
+                }
+                val degradation = when {
+                    privResult.targetResult !is LaunchAppResult.Launched ->
+                        SplitScreenDegradationReason.ADJACENT_LAUNCH_FAILED
+                    !privResult.splitConfirmed ->
+                        SplitScreenDegradationReason.TOGGLE_SPLIT_REJECTED_FROM_FULLSCREEN
+                    else -> SplitScreenDegradationReason.NONE
+                }
+                return SplitScreenLaunchOutcome(
+                    primaryResult = privResult.targetResult,
+                    secondaryResult = null,
+                    splitEntryConfirmed = privResult.splitConfirmed && privResult.targetResult is LaunchAppResult.Launched,
+                    usedPrivilegedSplit = true,
+                    degradationReason = degradation,
+                )
+            }
         }
-        val splitConfirmed = if (isAlreadyMultiWindow) {
-            true
-        } else {
-            toggleResult is SystemActionResult.Performed
+        if (!isAlreadyMultiWindow) {
+            val toggleResult = if (trimmedPkg.isNotEmpty()) {
+                performToggleSplit()
+            } else {
+                SystemActionResult.UnsupportedOrRejected(SystemGlobalAction.TOGGLE_SPLIT_SCREEN)
+            }
+            if (toggleResult !is SystemActionResult.Performed) {
+                return SplitScreenLaunchOutcome(
+                    primaryResult = LaunchAppResult.FailedSafe(
+                        trimmedPkg.ifEmpty { packageName },
+                        "split_requires_shizuku_or_multiwindow",
+                    ),
+                    secondaryResult = null,
+                    splitEntryConfirmed = false,
+                    usedPrivilegedSplit = false,
+                    degradationReason = SplitScreenDegradationReason.TOGGLE_SPLIT_REJECTED_FROM_FULLSCREEN,
+                )
+            }
         }
         val adjacentResult = privilegedController.launchAppAdjacent(
             packageName = packageName,
@@ -120,15 +165,15 @@ class DefaultSplitScreenLaunchStrategy : SplitScreenLaunchStrategy {
         if (adjacentResult is LaunchAppResult.NotFound) {
             onNotFound(adjacentResult.packageName, userId)
         }
-        val degradation = when {
-            adjacentResult !is LaunchAppResult.Launched -> SplitScreenDegradationReason.ADJACENT_LAUNCH_FAILED
-            !splitConfirmed -> SplitScreenDegradationReason.TOGGLE_SPLIT_REJECTED_FROM_FULLSCREEN
-            else -> SplitScreenDegradationReason.NONE
+        val degradation = if (adjacentResult is LaunchAppResult.Launched) {
+            SplitScreenDegradationReason.NONE
+        } else {
+            SplitScreenDegradationReason.ADJACENT_LAUNCH_FAILED
         }
         return SplitScreenLaunchOutcome(
             primaryResult = adjacentResult,
             secondaryResult = null,
-            splitEntryConfirmed = splitConfirmed && adjacentResult is LaunchAppResult.Launched,
+            splitEntryConfirmed = adjacentResult is LaunchAppResult.Launched,
             usedPrivilegedSplit = false,
             degradationReason = degradation,
         )
@@ -222,10 +267,17 @@ class DefaultSplitScreenLaunchStrategy : SplitScreenLaunchStrategy {
             )
         }
 
-        val splitConfirmed = if (isAlreadyMultiWindow) {
-            true
-        } else {
-            performToggleSplit() is SystemActionResult.Performed
+        if (!isAlreadyMultiWindow) {
+            val toggleResult = performToggleSplit()
+            if (toggleResult !is SystemActionResult.Performed) {
+                return SplitScreenLaunchOutcome(
+                    primaryResult = primaryResult,
+                    secondaryResult = null,
+                    splitEntryConfirmed = false,
+                    usedPrivilegedSplit = false,
+                    degradationReason = SplitScreenDegradationReason.TOGGLE_SPLIT_REJECTED_FROM_FULLSCREEN,
+                )
+            }
         }
         val secondaryResult = privilegedController.launchAppAdjacent(
             packageName = secondaryPkg,
@@ -236,17 +288,15 @@ class DefaultSplitScreenLaunchStrategy : SplitScreenLaunchStrategy {
         if (secondaryResult is LaunchAppResult.NotFound) {
             onNotFound(secondaryResult.packageName, item.secondaryUserId)
         }
-        val degradation = when {
-            secondaryResult !is LaunchAppResult.Launched ->
-                SplitScreenDegradationReason.ADJACENT_LAUNCH_FAILED
-            !splitConfirmed ->
-                SplitScreenDegradationReason.TOGGLE_SPLIT_REJECTED_FROM_FULLSCREEN
-            else -> SplitScreenDegradationReason.NONE
+        val degradation = if (secondaryResult is LaunchAppResult.Launched) {
+            SplitScreenDegradationReason.NONE
+        } else {
+            SplitScreenDegradationReason.ADJACENT_LAUNCH_FAILED
         }
         return SplitScreenLaunchOutcome(
             primaryResult = primaryResult,
             secondaryResult = secondaryResult,
-            splitEntryConfirmed = splitConfirmed && secondaryResult is LaunchAppResult.Launched,
+            splitEntryConfirmed = secondaryResult is LaunchAppResult.Launched,
             usedPrivilegedSplit = false,
             degradationReason = degradation,
         )
@@ -380,6 +430,8 @@ class AppSwitcherActionCoordinator(
         transitionMode: AppLaunchTransitionMode = AppLaunchTransitionMode.SYSTEM_DEFAULT,
         userId: Int = AppProfileKey.PERSONAL_USER_ID,
         activityName: String? = null,
+        originPackageName: String? = null,
+        originUserId: Int = AppProfileKey.PERSONAL_USER_ID,
     ): SplitScreenLaunchOutcome = splitScreenLaunchStrategy.launchSingleAppSplitScreen(
         packageName = packageName,
         isAlreadyMultiWindow = isAlreadyMultiWindow,
@@ -390,6 +442,8 @@ class AppSwitcherActionCoordinator(
         performToggleSplit = { performSystemAction(SystemGlobalAction.TOGGLE_SPLIT_SCREEN) },
         privilegedController = privilegedController,
         onNotFound = ::notifyAppNotFound,
+        originPackageName = originPackageName,
+        originUserId = originUserId,
     )
 
     fun launchAppPairInSplitScreen(

@@ -2,6 +2,8 @@
 
 package com.switchr.app.iconpack
 
+import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.mutablePreferencesOf
 import com.switchr.app.model.AppProfileKey
 import com.switchr.app.mru.CatalogSnapshot
 import com.switchr.app.mru.ImePackageResolver
@@ -1557,5 +1559,65 @@ class IconPackRepositoryTest {
         } finally {
             pool.shutdownNow()
         }
+    }
+
+    @Test
+    fun customShapePreferencesCodecPreservesV1CompatibilityAndV2PerCornerRoundtrip() = runTest {
+        val v1OnlyPrefs = mutablePreferencesOf(
+            IconPackPreferencesCodec.KEY_ICON_SHAPE_PRESET to IconShapePreset.CUSTOM.name,
+            IconPackPreferencesCodec.KEY_CUSTOM_CORNER_FAMILY to CustomCornerFamily.CUT.name,
+            IconPackPreferencesCodec.KEY_CUSTOM_CORNERS_LINKED to false,
+            IconPackPreferencesCodec.KEY_CUSTOM_CORNER_GLOBAL to 0.30f,
+            IconPackPreferencesCodec.KEY_CUSTOM_CORNER_TL to 0.75f,
+            IconPackPreferencesCodec.KEY_CUSTOM_CORNER_TR to 0.25f,
+            IconPackPreferencesCodec.KEY_CUSTOM_CORNER_BR to 0.60f,
+            IconPackPreferencesCodec.KEY_CUSTOM_CORNER_BL to 0.10f,
+        )
+        val decodedV1 = IconPackPreferencesCodec.decodeConfig(v1OnlyPrefs)
+        assertEquals(IconShapePreset.CUSTOM, decodedV1.iconShape.preset)
+        assertEquals(CustomCornerFamily.CUT, decodedV1.iconShape.custom.effectiveTopLeftFamily)
+        assertNull(decodedV1.iconShape.custom.topLeftFamily)
+        assertEquals(0.75f, decodedV1.iconShape.custom.effectiveTopLeft, 0.0001f)
+        assertEquals(CustomIconShapeSpec.DEFAULT_CURVE_TENSION, decodedV1.iconShape.custom.curveTension, 0.0001f)
+
+        val v2Config = IconPackPersistedConfig(
+            iconShape = IconShapeSpec(
+                preset = IconShapePreset.CUSTOM,
+                custom = CustomIconShapeSpec(
+                    cornerFamily = CustomCornerFamily.ROUNDED,
+                    cornersLinked = false,
+                    globalCornerSize = 0.40f,
+                    topLeft = 0.90f,
+                    topRight = 0.20f,
+                    bottomRight = 0.85f,
+                    bottomLeft = 0.15f,
+                    topLeftFamily = CustomCornerFamily.ROUNDED,
+                    topRightFamily = CustomCornerFamily.SQUARE,
+                    bottomRightFamily = CustomCornerFamily.CUT,
+                    bottomLeftFamily = CustomCornerFamily.ROUNDED,
+                    curveTension = 0.88f,
+                ),
+            ),
+            legacyReshapeMode = LegacyIconReshapeMode.ALWAYS,
+        )
+        val dsFile = File(tempFolder.root, "icon_pack_v2.preferences_pb")
+        val dataStore = createFileBackedIconPackDataStore(dsFile, backgroundScope)
+        val persistence = DataStoreIconPackPersistence(dataStore)
+        persistence.writeConfig(v2Config)
+        val reloaded = persistence.readConfig()
+        assertEquals(v2Config, reloaded)
+
+        // Writing config with null per-corner family must remove v2 keys cleanly
+        val linkedConfig = IconPackPersistedConfig(
+            iconShape = IconShapeSpec(
+                preset = IconShapePreset.CUSTOM,
+                custom = CustomIconShapeSpec.fromShape(IconShapeSpec(preset = IconShapePreset.SQUIRCLE)),
+            ),
+        )
+        persistence.writeConfig(linkedConfig)
+        val reloadedLinked = persistence.readConfig()
+        assertEquals(linkedConfig, reloadedLinked)
+        assertNull(reloadedLinked.iconShape.custom.topLeftFamily)
+        assertEquals(CustomCornerFamily.ROUNDED, IconPackPreferencesCodec.decodeConfig(emptyPreferences()).iconShape.custom.cornerFamily)
     }
 }

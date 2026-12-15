@@ -221,6 +221,10 @@ class SwitchrAccessibilityService : AccessibilityService() {
             (activeWindowRenderer ?: fallbackRenderer).triggerCloseUnsupportedFeedback(edge, targetItem)
         }
 
+        override fun triggerSplitScreenUnsupportedFeedback(targetItem: SwitcherItemModel) {
+            (activeWindowRenderer ?: fallbackRenderer).triggerSplitScreenUnsupportedFeedback(targetItem)
+        }
+
         override fun setOverlayInteractive(interactive: Boolean) {
             (activeWindowRenderer ?: fallbackRenderer).setOverlayInteractive(interactive)
         }

@@ -10,6 +10,7 @@ import com.switchr.app.mru.AppSwitcherActionCoordinator
 import com.switchr.app.mru.LaunchableAppInfo
 import com.switchr.app.mru.MruListCombiner
 import com.switchr.app.mru.MruRuntimeSnapshot
+import com.switchr.app.mru.SplitScreenDegradationReason
 import com.switchr.app.mru.SplitScreenLaunchOutcome
 import com.switchr.app.mru.SystemActionResult
 import com.switchr.app.mru.SystemGlobalAction
@@ -1853,6 +1854,7 @@ class SwitcherStateMachine(
         private set
     private var popoverDownAction: SlidebarPopoverAction? = null
     private var popoverDownInside: Boolean = false
+    private var popoverOpenedDuringCurrentTouch: Boolean = false
     var isQuickSearchOpen: Boolean = false
         private set
 
@@ -2448,6 +2450,21 @@ class SwitcherStateMachine(
         }
         val activePopover = popoverState
         if (activePopover != null) {
+            if (popoverOpenedDuringCurrentTouch) {
+                when (action) {
+                    OverlayTouchListener.ACTION_MOVE -> return true
+                    OverlayTouchListener.ACTION_UP,
+                    OverlayTouchListener.ACTION_CANCEL -> {
+                        popoverOpenedDuringCurrentTouch = false
+                        popoverDownAction = null
+                        popoverDownInside = false
+                        return true
+                    }
+                    OverlayTouchListener.ACTION_DOWN -> {
+                        popoverOpenedDuringCurrentTouch = false
+                    }
+                }
+            }
             when (action) {
                 OverlayTouchListener.ACTION_DOWN -> {
                     popoverDownAction = SlidebarPopoverGeometryMath.hitTestAction(
@@ -2791,6 +2808,7 @@ class SwitcherStateMachine(
         popoverState = null
         popoverDownAction = null
         popoverDownInside = false
+        popoverOpenedDuringCurrentTouch = false
         searchHeaderHighlighted = false
         isQuickSearchOpen = true
         selectedIndex = -1
@@ -2806,6 +2824,7 @@ class SwitcherStateMachine(
                 popoverState = null
                 popoverDownAction = null
                 popoverDownInside = false
+                popoverOpenedDuringCurrentTouch = false
                 if (latchedPointerMode == LatchedPointerMode.POPOVER_ACTIVE) {
                     latchedPointerMode = LatchedPointerMode.NONE
                 }
@@ -2815,13 +2834,20 @@ class SwitcherStateMachine(
             }
 
             SlidebarPopoverAction.OPEN_SPLIT_SCREEN -> {
+                val originFg = originForegroundApp?.takeIf { !originIsHome }
                 timerScheduler.cancelAll()
                 stopFrameClock()
                 popoverState = null
+                popoverOpenedDuringCurrentTouch = false
                 phase = SwitcherGesturePhase.COMMIT
                 hapticPerformer.performHaptic(SwitcherHapticCue.COMMIT_CLICK)
                 onRenderStateChanged(SwitcherRenderState(), SlidebarViewportSnapshot())
-                onCommitAction(SwitcherCommitAction.OpenItemInSplitScreen(target))
+                onCommitAction(
+                    SwitcherCommitAction.OpenItemInSplitScreen(
+                        targetItem = target,
+                        originForegroundApp = originFg,
+                    ),
+                )
                 onTelemetryChanged(phase, SwitcherMode.HIDDEN, false, TelemetryCounterKind.SLIDEBAR)
                 emitGestureEnd(GestureEndTraceOutcome.Commit(target.traceTargetToken()))
                 resetToIdle()
@@ -2831,6 +2857,7 @@ class SwitcherStateMachine(
                 timerScheduler.cancelAll()
                 stopFrameClock()
                 popoverState = null
+                popoverOpenedDuringCurrentTouch = false
                 phase = SwitcherGesturePhase.COMMIT
                 hapticPerformer.performHaptic(SwitcherHapticCue.COMMIT_CLICK)
                 onRenderStateChanged(SwitcherRenderState(), SlidebarViewportSnapshot())
@@ -2847,6 +2874,7 @@ class SwitcherStateMachine(
         popoverState = null
         popoverDownAction = null
         popoverDownInside = false
+        popoverOpenedDuringCurrentTouch = false
         if (latchedPointerMode == LatchedPointerMode.POPOVER_ACTIVE) {
             latchedPointerMode = LatchedPointerMode.NONE
         }
@@ -2860,6 +2888,7 @@ class SwitcherStateMachine(
         stopFrameClock()
         isQuickSearchOpen = false
         popoverState = null
+        popoverOpenedDuringCurrentTouch = false
         phase = SwitcherGesturePhase.COMMIT
         hapticPerformer.performHaptic(SwitcherHapticCue.COMMIT_CLICK)
         onRenderStateChanged(SwitcherRenderState(), SlidebarViewportSnapshot())
@@ -2981,6 +3010,7 @@ class SwitcherStateMachine(
                             capsuleRightPx = slidebarScrollEngine.metrics.capsuleRightPx,
                         )
                         latchedPointerMode = LatchedPointerMode.POPOVER_ACTIVE
+                        popoverOpenedDuringCurrentTouch = true
                         downHitIdentity = null
                         downHitIndex = -1
                         slidebarScrollEngine.cancelTouchOnly()
@@ -3085,6 +3115,7 @@ class SwitcherStateMachine(
                 popoverState = null
                 popoverDownAction = null
                 popoverDownInside = false
+                popoverOpenedDuringCurrentTouch = false
                 if (latchedPointerMode == LatchedPointerMode.POPOVER_ACTIVE) {
                     latchedPointerMode = LatchedPointerMode.NONE
                 }
@@ -3401,6 +3432,7 @@ class SwitcherStateMachine(
         popoverState = null
         popoverDownAction = null
         popoverDownInside = false
+        popoverOpenedDuringCurrentTouch = false
         isQuickSearchOpen = false
         morphSpring.snapTo(0f)
         closeSpring.snapTo(0f)
@@ -4455,28 +4487,27 @@ internal class SwitcherSessionCoordinator(
                 actionExecutor.enqueue {
                     if (isTornDown || !isSessionStillValid()) return@enqueue
                     val attemptUptimeMs = clock.nowUptimeMs()
-                    val launchedOk = try {
+                    try {
                         if (action.targetItem.isAppPair) {
                             val splitOutcome = actionCoordinator.launchAppPairInSplitScreen(
                                 item = action.targetItem,
                                 isAlreadyMultiWindow = isSplitScreenActiveProvider(),
                                 transitionMode = transitionMode,
                             )
-                            onSplitScreenLaunchResult(splitOutcome)
-                            splitOutcome.primaryResult is LaunchAppResult.Launched
-                        } else {
-                            actionCoordinator.switchToItem(action.targetItem, transitionMode) is LaunchAppResult.Launched
+                            handleSplitScreenLaunchOutcome(
+                                targetItem = action.targetItem,
+                                splitOutcome = splitOutcome,
+                                attemptUptimeMs = attemptUptimeMs,
+                            )
+                        } else if (actionCoordinator.switchToItem(action.targetItem, transitionMode) is LaunchAppResult.Launched) {
+                            notifyLaunchAttemptConfirmed(
+                                primary = action.targetItem.primaryProfileKey,
+                                secondary = null,
+                                attemptUptimeMs = attemptUptimeMs,
+                            )
                         }
                     } catch (e: Exception) {
                         onErrorLogger("QuickFlip launch failed for ${action.targetItem.primaryProfileKey.toDiagnosticToken()}", e)
-                        false
-                    }
-                    if (launchedOk) {
-                        notifyLaunchAttemptConfirmed(
-                            primary = action.targetItem.primaryProfileKey,
-                            secondary = action.targetItem.secondaryProfileKey,
-                            attemptUptimeMs = attemptUptimeMs,
-                        )
                     }
                     recordSummary("QUICK_FLIP -> ${action.targetItem.primaryProfileKey.toDiagnosticToken()}")
                 }
@@ -4491,28 +4522,27 @@ internal class SwitcherSessionCoordinator(
                         confirmedLiveSwitchedGenApp == (gen to action.item.primaryProfileKey)
                     if (!alreadyConfirmed) {
                         val attemptUptimeMs = clock.nowUptimeMs()
-                        val launchedOk = try {
+                        try {
                             if (action.item.isAppPair) {
                                 val splitOutcome = actionCoordinator.launchAppPairInSplitScreen(
                                     item = action.item,
                                     isAlreadyMultiWindow = isSplitScreenActiveProvider(),
                                     transitionMode = transitionMode,
                                 )
-                                onSplitScreenLaunchResult(splitOutcome)
-                                splitOutcome.primaryResult is LaunchAppResult.Launched
-                            } else {
-                                actionCoordinator.switchToItem(action.item, transitionMode) is LaunchAppResult.Launched
+                                handleSplitScreenLaunchOutcome(
+                                    targetItem = action.item,
+                                    splitOutcome = splitOutcome,
+                                    attemptUptimeMs = attemptUptimeMs,
+                                )
+                            } else if (actionCoordinator.switchToItem(action.item, transitionMode) is LaunchAppResult.Launched) {
+                                notifyLaunchAttemptConfirmed(
+                                    primary = action.item.primaryProfileKey,
+                                    secondary = null,
+                                    attemptUptimeMs = attemptUptimeMs,
+                                )
                             }
                         } catch (e: Exception) {
                             onErrorLogger("LaunchItem failed for ${action.item.primaryProfileKey.toDiagnosticToken()}", e)
-                            false
-                        }
-                        if (launchedOk) {
-                            notifyLaunchAttemptConfirmed(
-                                primary = action.item.primaryProfileKey,
-                                secondary = action.item.secondaryProfileKey,
-                                attemptUptimeMs = attemptUptimeMs,
-                            )
                         }
                     } else {
                         notifyLaunchAttemptConfirmed(
@@ -4603,6 +4633,8 @@ internal class SwitcherSessionCoordinator(
                                 transitionMode = transitionMode,
                                 userId = action.targetItem.userId,
                                 activityName = action.targetItem.activityName,
+                                originPackageName = action.originForegroundApp?.packageName,
+                                originUserId = action.originForegroundApp?.userId ?: AppProfileKey.PERSONAL_USER_ID,
                             )
                         }
                     } catch (e: Exception) {
@@ -4610,14 +4642,11 @@ internal class SwitcherSessionCoordinator(
                         null
                     }
                     if (splitOutcome != null) {
-                        onSplitScreenLaunchResult(splitOutcome)
-                        if (splitOutcome.primaryResult is LaunchAppResult.Launched) {
-                            notifyLaunchAttemptConfirmed(
-                                primary = action.targetItem.primaryProfileKey,
-                                secondary = action.targetItem.secondaryProfileKey,
-                                attemptUptimeMs = attemptUptimeMs,
-                            )
-                        }
+                        handleSplitScreenLaunchOutcome(
+                            targetItem = action.targetItem,
+                            splitOutcome = splitOutcome,
+                            attemptUptimeMs = attemptUptimeMs,
+                        )
                     }
                     recordSummary("SPLIT_SCREEN(${action.targetItem.primaryProfileKey.toDiagnosticToken()}) -> ${splitOutcome?.degradationReason?.name}")
                 }
@@ -4704,6 +4733,31 @@ internal class SwitcherSessionCoordinator(
             ),
             role = activeSwitcherRole,
         )
+    }
+
+    private fun handleSplitScreenLaunchOutcome(
+        targetItem: SwitcherItemModel,
+        splitOutcome: SplitScreenLaunchOutcome,
+        attemptUptimeMs: Long,
+    ) {
+        onSplitScreenLaunchResult(splitOutcome)
+        if (splitOutcome.degradationReason == SplitScreenDegradationReason.TOGGLE_SPLIT_REJECTED_FROM_FULLSCREEN) {
+            uiThreadPoster {
+                if (!isTornDown && isSessionStillValid()) {
+                    renderer.triggerSplitScreenUnsupportedFeedback(targetItem)
+                }
+            }
+        }
+        if (splitOutcome.primaryResult is LaunchAppResult.Launched) {
+            val confirmedSecondary = targetItem.secondaryProfileKey?.takeIf {
+                splitOutcome.secondaryResult is LaunchAppResult.Launched && splitOutcome.splitEntryConfirmed
+            }
+            notifyLaunchAttemptConfirmed(
+                primary = targetItem.primaryProfileKey,
+                secondary = confirmedSecondary,
+                attemptUptimeMs = attemptUptimeMs,
+            )
+        }
     }
 
     private fun recordSummary(summary: String) {
