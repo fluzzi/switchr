@@ -7,6 +7,7 @@ import android.app.Activity
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.drawable.Drawable
+import android.service.notification.NotificationListenerService
 import android.view.View
 import android.view.WindowManager
 import com.switchr.app.iconpack.AppFilterXmlOrigin
@@ -2506,6 +2507,144 @@ class SwitchrAccessibilityServiceTest {
                 tier1UpdatedAtUptimeMs = 2_000L,
                 shizukuCapturedAtUptimeMs = 2_300L,
                 shizukuTopTaskIsVisible = true,
+            ),
+        )
+    }
+
+    @Test
+    fun notificationListenerCompanionRetainsZeroUiOrAccessibilityRefsAndQuickSearchWindowImmunityHolds() {
+        // 1. Both SwitchrAccessibilityService.Companion and SwitchrNotificationListenerService.Companion retain zero leaks
+        val forbiddenTypes = listOf(
+            Context::class.java,
+            Activity::class.java,
+            AccessibilityService::class.java,
+            SwitchrAccessibilityService::class.java,
+            NotificationListenerService::class.java,
+            SwitchrNotificationListenerService::class.java,
+            View::class.java,
+            WindowManager::class.java,
+            Bitmap::class.java,
+            Drawable::class.java,
+        )
+        val notifFields = SwitchrNotificationListenerService::class.java.declaredFields
+            .filter { Modifier.isStatic(it.modifiers) }
+        val visited = IdentityHashMap<Any, Boolean>()
+        val queue = ArrayDeque<Pair<String, Any>>()
+
+        for (field in notifFields) {
+            for (forbidden in forbiddenTypes) {
+                assertFalse(
+                    "Static field ${field.name} must not retain ${forbidden.simpleName}",
+                    forbidden.isAssignableFrom(field.type),
+                )
+            }
+            if (runCatching { field.isAccessible = true }.isSuccess) {
+                val value = field.get(null)
+                if (value != null && visited.put(value, true) == null) {
+                    queue.addLast(field.name to value)
+                }
+            }
+        }
+        while (queue.isNotEmpty()) {
+            val (path, instance) = queue.removeFirst()
+            val runtimeClass = instance.javaClass
+            for (forbidden in forbiddenTypes) {
+                assertFalse(
+                    "NotificationListener static graph '$path' (${runtimeClass.name}) must not retain ${forbidden.simpleName}",
+                    forbidden.isAssignableFrom(runtimeClass),
+                )
+            }
+            if (instance is String || instance is Number || instance is Boolean || instance is Enum<*> || instance is Class<*>) {
+                continue
+            }
+            if (instance is StateFlow<*>) {
+                instance.value?.let { v ->
+                    if (visited.put(v, true) == null) queue.addLast("$path.value" to v)
+                }
+            }
+            if (runtimeClass.name.startsWith("com.switchr.app.")) {
+                var cls: Class<*>? = runtimeClass
+                while (cls != null && cls.name.startsWith("com.switchr.app.")) {
+                    for (nestedField in cls.declaredFields) {
+                        if (Modifier.isStatic(nestedField.modifiers)) continue
+                        for (forbidden in forbiddenTypes) {
+                            assertFalse(
+                                "Nested field $path.${nestedField.name} must not declare ${forbidden.simpleName}",
+                                forbidden.isAssignableFrom(nestedField.type),
+                            )
+                        }
+                        if (runCatching { nestedField.isAccessible = true }.isSuccess) {
+                            nestedField.get(instance)?.let { v ->
+                                if (visited.put(v, true) == null) queue.addLast("$path.${nestedField.name}" to v)
+                            }
+                        }
+                    }
+                    cls = cls.superclass
+                }
+            }
+        }
+
+        // Zero coupling from SwitchrNotificationListenerService -> SwitchrAccessibilityService
+        val allNotifTypes = buildList {
+            for (f in SwitchrNotificationListenerService::class.java.declaredFields) add(f.type)
+            for (f in SwitchrNotificationListenerService.Companion::class.java.declaredFields) add(f.type)
+            for (m in SwitchrNotificationListenerService::class.java.declaredMethods) {
+                add(m.returnType)
+                addAll(m.parameterTypes)
+            }
+        }
+        assertFalse(
+            "SwitchrNotificationListenerService must never depend on SwitchrAccessibilityService",
+            allNotifTypes.any { SwitchrAccessibilityService::class.java.isAssignableFrom(it) },
+        )
+
+        // 2. Quick Search window/IME immunity counterexamples
+        val imeSet = setOf("com.google.android.inputmethod.latin")
+        assertTrue(
+            shouldIgnoreAccessibilityEventDuringQuickSearch(
+                isQuickSearchOpen = true,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                eventPackageName = "com.switchr.app",
+                ownPackageName = "com.switchr.app",
+                knownImePackages = imeSet,
+            ),
+        )
+        assertTrue(
+            shouldIgnoreAccessibilityEventDuringQuickSearch(
+                isQuickSearchOpen = true,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                eventPackageName = "com.google.android.inputmethod.latin",
+                ownPackageName = "com.switchr.app",
+                knownImePackages = imeSet,
+            ),
+        )
+        assertTrue(
+            shouldIgnoreAccessibilityEventDuringQuickSearch(
+                isQuickSearchOpen = true,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                eventPackageName = WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE,
+                ownPackageName = "com.switchr.app",
+                knownImePackages = imeSet,
+            ),
+        )
+        // External app change MUST pass through even while Quick Search is open!
+        assertFalse(
+            shouldIgnoreAccessibilityEventDuringQuickSearch(
+                isQuickSearchOpen = true,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                eventPackageName = "org.telegram.messenger",
+                ownPackageName = "com.switchr.app",
+                knownImePackages = imeSet,
+            ),
+        )
+        // Closed Quick Search MUST NOT ignore own/IME window events!
+        assertFalse(
+            shouldIgnoreAccessibilityEventDuringQuickSearch(
+                isQuickSearchOpen = false,
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                eventPackageName = "com.switchr.app",
+                ownPackageName = "com.switchr.app",
+                knownImePackages = imeSet,
             ),
         )
     }

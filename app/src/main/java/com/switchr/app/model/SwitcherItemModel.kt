@@ -140,4 +140,20 @@ data class SwitcherItemModel(
 
     val isAppPair: Boolean
         get() = secondaryPackageName != null
+
+    fun identityKey(): SwitcherItemIdentityKey = SwitcherItemIdentityKey(
+        primary = primaryProfileKey,
+        secondary = secondaryProfileKey,
+        isPinned = isPinned,
+    )
 }
+
+/**
+ * Full identity key differentiating pinned vs unpinned entries and single apps vs cross-profile [AppPair]s
+ * sharing the same primary package.
+ */
+data class SwitcherItemIdentityKey(
+    val primary: AppProfileKey,
+    val secondary: AppProfileKey? = null,
+    val isPinned: Boolean,
+)

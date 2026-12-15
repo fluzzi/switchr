@@ -34,6 +34,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -93,6 +94,7 @@ fun AppsManagementScreen(
     onSetPinnedSetBinding: (PinnedSetBinding) -> Unit,
     onSetBlacklisted: (String, Int, Boolean) -> Unit,
     onSetEdgeExclusion: (String, Int, EdgeExclusionMode) -> Unit,
+    onCreateAppPair: (PinnedSetSlot, LaunchableAppInfo, LaunchableAppInfo) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier,
 ) {
     var activeSubTab by remember { mutableStateOf(AppsSubTab.PINNED) }
@@ -106,6 +108,7 @@ fun AppsManagementScreen(
         )
     }
     var showPinPicker by remember { mutableStateOf(false) }
+    var showAppPairDialog by remember { mutableStateOf(false) }
     var exclusionsQuery by remember { mutableStateOf("") }
     var exclusionsFilter by remember { mutableStateOf(ExclusionFilterChip.ALL) }
 
@@ -291,6 +294,24 @@ fun AppsManagementScreen(
                                 Text(stringResource(R.string.apps_btn_pin_app))
                             }
 
+                            OutlinedButton(
+                                onClick = { showAppPairDialog = true },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Icon(
+                                    imageVector = SwitchrIcons.Add,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(stringResource(R.string.apps_pairs_create_btn))
+                            }
+                            Text(
+                                text = stringResource(R.string.apps_pairs_hint),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+
                             if (displayedPinned.isNotEmpty()) {
                                 Text(
                                     text = stringResource(R.string.apps_pinned_drag_hint),
@@ -462,7 +483,13 @@ fun AppsManagementScreen(
                                                 }
                                             }
                                             Text(
-                                                text = spec.primaryProfileKey.toDiagnosticToken(),
+                                                text = if (spec.isAppPair) {
+                                                    "${spec.primaryProfileKey.toDiagnosticToken()} + ${
+                                                        spec.secondaryProfileKey?.toDiagnosticToken().orEmpty()
+                                                    }"
+                                                } else {
+                                                    spec.primaryProfileKey.toDiagnosticToken()
+                                                },
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 maxLines = 1,
@@ -705,6 +732,21 @@ fun AppsManagementScreen(
             onDismiss = { showPinPicker = false },
         )
     }
+
+    if (showAppPairDialog) {
+        CreateAppPairDialog(
+            slot = effectiveSlot,
+            launchableApps = mruSnapshot.launchableApps,
+            existingPinned = authoritativePinned,
+            iconPackRepository = iconPackRepository,
+            iconPackGeneration = iconPackGeneration,
+            onDismiss = { showAppPairDialog = false },
+            onSavePair = { primary, secondary ->
+                onCreateAppPair(effectiveSlot, primary, secondary)
+                showAppPairDialog = false
+            },
+        )
+    }
 }
 
 @Composable
@@ -832,6 +874,209 @@ private fun PinAppPickerDialog(
             }
         },
     )
+}
+
+@Composable
+private fun CreateAppPairDialog(
+    slot: PinnedSetSlot,
+    launchableApps: List<LaunchableAppInfo>,
+    existingPinned: List<PinnedItemSpec>,
+    iconPackRepository: IconPackRepository<Bitmap>,
+    iconPackGeneration: Long,
+    onDismiss: () -> Unit,
+    onSavePair: (LaunchableAppInfo, LaunchableAppInfo) -> Unit,
+) {
+    var primaryApp by remember { mutableStateOf<LaunchableAppInfo?>(null) }
+    var secondaryApp by remember { mutableStateOf<LaunchableAppInfo?>(null) }
+    var pickingForPrimary by remember { mutableStateOf<Boolean?>(null) }
+
+    val slotLabel = when (slot) {
+        PinnedSetSlot.SHARED -> stringResource(R.string.apps_pinned_binding_shared)
+        PinnedSetSlot.LEFT -> stringResource(R.string.apps_slot_left)
+        PinnedSetSlot.RIGHT -> stringResource(R.string.apps_slot_right)
+    }
+    val sameSelection = primaryApp != null &&
+        secondaryApp != null &&
+        primaryApp!!.profileKey == secondaryApp!!.profileKey
+    val isDuplicate = primaryApp != null &&
+        secondaryApp != null &&
+        !sameSelection &&
+        existingPinned.any { spec ->
+            spec.primaryProfileKey == primaryApp!!.profileKey &&
+                spec.secondaryProfileKey == secondaryApp!!.profileKey
+        }
+    val canSave = primaryApp != null && secondaryApp != null && !sameSelection && !isDuplicate
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.apps_pairs_dialog_title, slotLabel)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                AppPairMemberSelectorCard(
+                    roleLabel = stringResource(R.string.apps_pairs_primary_label),
+                    selected = primaryApp,
+                    iconPackRepository = iconPackRepository,
+                    iconPackGeneration = iconPackGeneration,
+                    onClick = { pickingForPrimary = true },
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            val prevFirst = primaryApp
+                            primaryApp = secondaryApp
+                            secondaryApp = prevFirst
+                        },
+                        enabled = primaryApp != null || secondaryApp != null,
+                    ) {
+                        Text("⇄  ${stringResource(R.string.apps_pairs_swap_desc)}")
+                    }
+                }
+
+                AppPairMemberSelectorCard(
+                    roleLabel = stringResource(R.string.apps_pairs_secondary_label),
+                    selected = secondaryApp,
+                    iconPackRepository = iconPackRepository,
+                    iconPackGeneration = iconPackGeneration,
+                    onClick = { pickingForPrimary = false },
+                )
+
+                if (sameSelection) {
+                    Text(
+                        text = stringResource(R.string.apps_pairs_same_warning),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                } else if (isDuplicate) {
+                    Text(
+                        text = stringResource(R.string.apps_pairs_duplicate_warning),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.apps_pairs_cancel))
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val first = primaryApp
+                    val second = secondaryApp
+                    if (first != null && second != null && canSave) {
+                        onSavePair(first, second)
+                    }
+                },
+                enabled = canSave,
+            ) {
+                Text(stringResource(R.string.apps_pairs_save))
+            }
+        },
+    )
+
+    val pickingTarget = pickingForPrimary
+    if (pickingTarget != null) {
+        PinAppPickerDialog(
+            slot = slot,
+            launchableApps = launchableApps,
+            alreadyPinned = emptyList(),
+            iconPackRepository = iconPackRepository,
+            iconPackGeneration = iconPackGeneration,
+            onSelect = { app ->
+                if (pickingTarget) {
+                    primaryApp = app
+                } else {
+                    secondaryApp = app
+                }
+                pickingForPrimary = null
+            },
+            onDismiss = { pickingForPrimary = null },
+        )
+    }
+}
+
+@Composable
+private fun AppPairMemberSelectorCard(
+    roleLabel: String,
+    selected: LaunchableAppInfo?,
+    iconPackRepository: IconPackRepository<Bitmap>,
+    iconPackGeneration: Long,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = roleLabel,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (selected != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    AppAsyncIcon(
+                        packageName = selected.packageName,
+                        activityName = selected.activityName,
+                        label = selected.label,
+                        iconPackRepository = iconPackRepository,
+                        iconPackGeneration = iconPackGeneration,
+                        size = 32.dp,
+                        userId = selected.userId,
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = selected.label,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = selected.profileKey.toDiagnosticToken(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (selected.isWorkProfile) {
+                        Badge(
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.apps_work_profile_badge),
+                                modifier = Modifier.padding(horizontal = 4.dp),
+                            )
+                        }
+                    }
+                }
+            } else {
+                Text(
+                    text = stringResource(R.string.apps_pairs_select_placeholder),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+    }
 }
 
 @Composable

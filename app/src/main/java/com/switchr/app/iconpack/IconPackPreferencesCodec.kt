@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import java.io.File
 import java.nio.charset.StandardCharsets
@@ -19,6 +20,15 @@ object IconPackPreferencesCodec {
     val KEY_ACTIVE_ICON_PACK: Preferences.Key<String> = stringPreferencesKey("active_icon_pack_v1")
     val KEY_THEMED_MONOCHROME: Preferences.Key<Boolean> = booleanPreferencesKey("themed_monochrome_fallback_v1")
     val KEY_APP_OVERRIDES: Preferences.Key<String> = stringPreferencesKey("app_icon_overrides_v1")
+    val KEY_ICON_SHAPE_PRESET: Preferences.Key<String> = stringPreferencesKey("icon_shape_preset_v1")
+    val KEY_CUSTOM_CORNER_FAMILY: Preferences.Key<String> = stringPreferencesKey("icon_shape_custom_family_v1")
+    val KEY_CUSTOM_CORNERS_LINKED: Preferences.Key<Boolean> = booleanPreferencesKey("icon_shape_custom_linked_v1")
+    val KEY_CUSTOM_CORNER_GLOBAL: Preferences.Key<Float> = floatPreferencesKey("icon_shape_custom_global_v1")
+    val KEY_CUSTOM_CORNER_TL: Preferences.Key<Float> = floatPreferencesKey("icon_shape_custom_tl_v1")
+    val KEY_CUSTOM_CORNER_TR: Preferences.Key<Float> = floatPreferencesKey("icon_shape_custom_tr_v1")
+    val KEY_CUSTOM_CORNER_BR: Preferences.Key<Float> = floatPreferencesKey("icon_shape_custom_br_v1")
+    val KEY_CUSTOM_CORNER_BL: Preferences.Key<Float> = floatPreferencesKey("icon_shape_custom_bl_v1")
+    val KEY_LEGACY_RESHAPE_MODE: Preferences.Key<String> = stringPreferencesKey("legacy_icon_reshape_mode_v1")
 
     private const val KIND_PACK = "PACK"
     private const val KIND_SYS = "SYS"
@@ -77,16 +87,45 @@ object IconPackPreferencesCodec {
         return java.util.Map.copyOf(decoded)
     }
 
+    private fun decodeCornerFraction(raw: Float?): Float =
+        if (raw != null && raw.isFinite() && raw in 0f..1f) raw else CustomIconShapeSpec.DEFAULT.globalCornerSize
+
     fun decodeConfig(prefs: Preferences): IconPackPersistedConfig {
         val activePack = prefs[KEY_ACTIVE_ICON_PACK]
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
         val monochrome = prefs[KEY_THEMED_MONOCHROME] ?: false
         val overrides = decodeOverrides(prefs[KEY_APP_OVERRIDES])
+        val preset = prefs[KEY_ICON_SHAPE_PRESET]
+            ?.trim()
+            ?.uppercase()
+            ?.let { name -> runCatching { IconShapePreset.valueOf(name) }.getOrNull() }
+            ?: IconShapePreset.ROUND
+        val cornerFamily = prefs[KEY_CUSTOM_CORNER_FAMILY]
+            ?.trim()
+            ?.uppercase()
+            ?.let { name -> runCatching { CustomCornerFamily.valueOf(name) }.getOrNull() }
+            ?: CustomCornerFamily.ROUNDED
+        val customSpec = CustomIconShapeSpec(
+            cornerFamily = cornerFamily,
+            cornersLinked = prefs[KEY_CUSTOM_CORNERS_LINKED] ?: true,
+            globalCornerSize = decodeCornerFraction(prefs[KEY_CUSTOM_CORNER_GLOBAL]),
+            topLeft = decodeCornerFraction(prefs[KEY_CUSTOM_CORNER_TL]),
+            topRight = decodeCornerFraction(prefs[KEY_CUSTOM_CORNER_TR]),
+            bottomRight = decodeCornerFraction(prefs[KEY_CUSTOM_CORNER_BR]),
+            bottomLeft = decodeCornerFraction(prefs[KEY_CUSTOM_CORNER_BL]),
+        )
+        val legacyMode = prefs[KEY_LEGACY_RESHAPE_MODE]
+            ?.trim()
+            ?.uppercase()
+            ?.let { name -> runCatching { LegacyIconReshapeMode.valueOf(name) }.getOrNull() }
+            ?: LegacyIconReshapeMode.OFF
         return IconPackPersistedConfig(
             activePackPackageName = activePack,
             themedMonochromeFallback = monochrome,
             overrides = overrides,
+            iconShape = IconShapeSpec(preset = preset, custom = customSpec),
+            legacyReshapeMode = legacyMode,
         )
     }
 
@@ -99,6 +138,15 @@ object IconPackPreferencesCodec {
         }
         prefs[KEY_THEMED_MONOCHROME] = config.themedMonochromeFallback
         prefs[KEY_APP_OVERRIDES] = encodeOverrides(config.overrides)
+        prefs[KEY_ICON_SHAPE_PRESET] = config.iconShape.preset.name
+        prefs[KEY_CUSTOM_CORNER_FAMILY] = config.iconShape.custom.cornerFamily.name
+        prefs[KEY_CUSTOM_CORNERS_LINKED] = config.iconShape.custom.cornersLinked
+        prefs[KEY_CUSTOM_CORNER_GLOBAL] = config.iconShape.custom.globalCornerSize
+        prefs[KEY_CUSTOM_CORNER_TL] = config.iconShape.custom.topLeft
+        prefs[KEY_CUSTOM_CORNER_TR] = config.iconShape.custom.topRight
+        prefs[KEY_CUSTOM_CORNER_BR] = config.iconShape.custom.bottomRight
+        prefs[KEY_CUSTOM_CORNER_BL] = config.iconShape.custom.bottomLeft
+        prefs[KEY_LEGACY_RESHAPE_MODE] = config.legacyReshapeMode.name
     }
 }
 

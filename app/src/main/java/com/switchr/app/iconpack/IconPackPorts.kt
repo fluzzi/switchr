@@ -91,6 +91,18 @@ interface ExternalIconPackGateway<TBitmap> {
         drawableName: String,
         targetSizePx: Int,
     ): RawBitmapData<TBitmap>?
+
+    fun loadPackDrawable(
+        packPackageName: String,
+        drawableName: String,
+        targetSizePx: Int,
+        iconShape: IconShapeSpec,
+        legacyReshapeMode: LegacyIconReshapeMode,
+    ): RawBitmapData<TBitmap>? = loadPackDrawable(
+        packPackageName = packPackageName,
+        drawableName = drawableName,
+        targetSizePx = targetSizePx,
+    )
 }
 
 interface SystemAppIconGateway<TBitmap> {
@@ -119,9 +131,35 @@ interface SystemAppIconGateway<TBitmap> {
         null
     }
 
+    fun loadSystemAppIcon(
+        packageName: String,
+        activityName: String?,
+        targetSizePx: Int,
+        preferMonochrome: Boolean,
+        monochromePalette: MonochromePalette?,
+        userId: Int,
+        iconShape: IconShapeSpec,
+        legacyReshapeMode: LegacyIconReshapeMode,
+        applyIconShape: Boolean,
+        applyUserBadge: Boolean,
+    ): RawBitmapData<TBitmap>? = loadSystemAppIcon(
+        packageName = packageName,
+        activityName = activityName,
+        targetSizePx = targetSizePx,
+        preferMonochrome = preferMonochrome,
+        monochromePalette = monochromePalette,
+        userId = userId,
+    )
+
     fun applyUserBadgeIfNeeded(
         raw: RawBitmapData<TBitmap>,
         userId: Int,
+    ): RawBitmapData<TBitmap> = raw
+
+    fun reshapePackComposedIcon(
+        raw: RawBitmapData<TBitmap>,
+        iconShape: IconShapeSpec,
+        legacyReshapeMode: LegacyIconReshapeMode,
     ): RawBitmapData<TBitmap> = raw
 }
 

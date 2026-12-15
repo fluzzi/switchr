@@ -1,6 +1,7 @@
 package com.switchr.app.render
 
 import com.switchr.app.model.EdgeSide
+import com.switchr.app.model.SwitcherItemIdentityKey
 import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.model.SwitcherMode
 import com.switchr.app.model.SwitcherRenderState
@@ -64,6 +65,8 @@ class SwitcherConfig private constructor(
     val appLaunchTransitionMode: AppLaunchTransitionMode,
     val debugTracingEnabled: Boolean,
     val swipeDownThresholdDp: Float,
+    val notificationBadgesEnabled: Boolean,
+    val slidebarQuickSearchEnabled: Boolean,
 ) {
     init {
         require(overlayOpacity.isFinite() && overlayOpacity in MIN_OVERLAY_OPACITY..MAX_OVERLAY_OPACITY) {
@@ -131,6 +134,8 @@ class SwitcherConfig private constructor(
         appLaunchTransitionMode: AppLaunchTransitionMode = this.appLaunchTransitionMode,
         debugTracingEnabled: Boolean = this.debugTracingEnabled,
         swipeDownThresholdDp: Float = this.swipeDownThresholdDp,
+        notificationBadgesEnabled: Boolean = this.notificationBadgesEnabled,
+        slidebarQuickSearchEnabled: Boolean = this.slidebarQuickSearchEnabled,
     ): SwitcherConfig = invoke(
         slidePreset = slidePreset,
         swipeDownAction = swipeDownAction,
@@ -155,6 +160,8 @@ class SwitcherConfig private constructor(
         appLaunchTransitionMode = appLaunchTransitionMode,
         debugTracingEnabled = debugTracingEnabled,
         swipeDownThresholdDp = swipeDownThresholdDp,
+        notificationBadgesEnabled = notificationBadgesEnabled,
+        slidebarQuickSearchEnabled = slidebarQuickSearchEnabled,
     )
 
     override fun equals(other: Any?): Boolean {
@@ -182,7 +189,9 @@ class SwitcherConfig private constructor(
             swipeUpThresholdDp == other.swipeUpThresholdDp &&
             appLaunchTransitionMode == other.appLaunchTransitionMode &&
             debugTracingEnabled == other.debugTracingEnabled &&
-            swipeDownThresholdDp == other.swipeDownThresholdDp
+            swipeDownThresholdDp == other.swipeDownThresholdDp &&
+            notificationBadgesEnabled == other.notificationBadgesEnabled &&
+            slidebarQuickSearchEnabled == other.slidebarQuickSearchEnabled
     }
 
     override fun hashCode(): Int {
@@ -209,6 +218,8 @@ class SwitcherConfig private constructor(
         result = 31 * result + appLaunchTransitionMode.hashCode()
         result = 31 * result + debugTracingEnabled.hashCode()
         result = 31 * result + swipeDownThresholdDp.hashCode()
+        result = 31 * result + notificationBadgesEnabled.hashCode()
+        result = 31 * result + slidebarQuickSearchEnabled.hashCode()
         return result
     }
 
@@ -228,7 +239,9 @@ class SwitcherConfig private constructor(
             "swipeUpThresholdDp=$swipeUpThresholdDp, " +
             "appLaunchTransitionMode=$appLaunchTransitionMode, " +
             "debugTracingEnabled=$debugTracingEnabled, " +
-            "swipeDownThresholdDp=$swipeDownThresholdDp)"
+            "swipeDownThresholdDp=$swipeDownThresholdDp, " +
+            "notificationBadgesEnabled=$notificationBadgesEnabled, " +
+            "slidebarQuickSearchEnabled=$slidebarQuickSearchEnabled)"
 
     companion object {
         const val MIN_OVERLAY_OPACITY: Float = 0.40f
@@ -298,6 +311,8 @@ class SwitcherConfig private constructor(
             appLaunchTransitionMode: AppLaunchTransitionMode = AppLaunchTransitionMode.SYSTEM_DEFAULT,
             debugTracingEnabled: Boolean = false,
             swipeDownThresholdDp: Float = DEFAULT_SWIPE_DOWN_THRESHOLD_DP,
+            notificationBadgesEnabled: Boolean = false,
+            slidebarQuickSearchEnabled: Boolean = false,
         ): SwitcherConfig = SwitcherConfig(
             slidePreset = slidePreset,
             swipeDownAction = swipeDownAction,
@@ -322,6 +337,8 @@ class SwitcherConfig private constructor(
             appLaunchTransitionMode = appLaunchTransitionMode,
             debugTracingEnabled = debugTracingEnabled,
             swipeDownThresholdDp = swipeDownThresholdDp,
+            notificationBadgesEnabled = notificationBadgesEnabled,
+            slidebarQuickSearchEnabled = slidebarQuickSearchEnabled,
         )
     }
 }
@@ -353,6 +370,8 @@ enum class SwitcherHapticCue {
     COMMIT_CLICK,
     CLOSE_THRESHOLD_THUD,
     DELEGATED_BACK_TICK,
+    SLIDEBAR_LONG_PRESS_TICK,
+    SLIDEBAR_SWIPE_CLOSE_ARM,
 }
 
 sealed interface SwitcherCommitAction {
@@ -360,7 +379,61 @@ sealed interface SwitcherCommitAction {
     data class LaunchItem(val item: SwitcherItemModel, val alreadyLiveSwitched: Boolean) : SwitcherCommitAction
     data class QuickFlip(val edge: EdgeSide, val targetItem: SwitcherItemModel) : SwitcherCommitAction
     data class CloseItem(val edge: EdgeSide, val targetItem: SwitcherItemModel) : SwitcherCommitAction
+    data class CloseSlidebarItem(val edge: EdgeSide, val targetItem: SwitcherItemModel) : SwitcherCommitAction
+    data class RemoveSlidebarMruItem(val targetItem: SwitcherItemModel) : SwitcherCommitAction
+    data class TogglePinItem(val edge: EdgeSide, val targetItem: SwitcherItemModel) : SwitcherCommitAction
+    data class OpenItemInSplitScreen(val targetItem: SwitcherItemModel) : SwitcherCommitAction
+    data class OpenAppInfo(val targetItem: SwitcherItemModel) : SwitcherCommitAction
+    data class LaunchQuickSearchApp(val targetItem: SwitcherItemModel) : SwitcherCommitAction
     data class GlobalAction(val action: SystemGlobalAction) : SwitcherCommitAction
+}
+
+enum class SlidebarPopoverAction {
+    TOGGLE_PIN,
+    OPEN_SPLIT_SCREEN,
+    APP_INFO,
+}
+
+data class SlidebarPopoverState(
+    val edge: EdgeSide,
+    val itemIndex: Int,
+    val targetItem: SwitcherItemModel,
+    val targetIdentity: SwitcherItemIdentityKey,
+    val anchorCenterYPx: Float,
+    val capsuleLeftPx: Float,
+    val capsuleRightPx: Float,
+) {
+    init {
+        require(itemIndex >= 0) { "itemIndex ($itemIndex) must be >= 0" }
+        require(anchorCenterYPx.isFinite()) { "anchorCenterYPx must be finite" }
+        require(capsuleLeftPx.isFinite()) { "capsuleLeftPx must be finite" }
+        require(capsuleRightPx.isFinite() && capsuleRightPx >= capsuleLeftPx) {
+            "capsuleRightPx ($capsuleRightPx) must be >= capsuleLeftPx ($capsuleLeftPx)"
+        }
+    }
+}
+
+enum class OverlayWindowFocusMode {
+    PASSIVE,
+    TOUCH_INTERACTIVE,
+    POPOVER_BACK_FOCUSABLE,
+    IME_SEARCH_FOCUSABLE,
+}
+
+fun deriveOverlayWindowFocusMode(
+    state: SwitcherRenderState,
+    viewport: SlidebarViewportSnapshot,
+): OverlayWindowFocusMode {
+    if (state.mode != SwitcherMode.SLIDEBAR || !viewport.isLatchedInteractive) {
+        return OverlayWindowFocusMode.PASSIVE
+    }
+    if (viewport.isQuickSearchOpen) {
+        return OverlayWindowFocusMode.IME_SEARCH_FOCUSABLE
+    }
+    if (viewport.popoverState != null) {
+        return OverlayWindowFocusMode.POPOVER_BACK_FOCUSABLE
+    }
+    return OverlayWindowFocusMode.TOUCH_INTERACTIVE
 }
 
 data class QuickFlipEvent(
@@ -405,6 +478,12 @@ data class SlidebarViewportSnapshot(
     val cycleHeightPx: Float = 0f,
     val isCircularCarousel: Boolean = false,
     val mruAnchorItemIndex: Int = -1,
+    val swipingItemIndex: Int = -1,
+    val swipingItemOffsetXPx: Float = 0f,
+    val swipingItemArmed: Boolean = false,
+    val popoverState: SlidebarPopoverState? = null,
+    val showQuickSearchButton: Boolean = false,
+    val isQuickSearchOpen: Boolean = false,
 ) {
     init {
         require(capsuleLeftPx.isFinite()) { "capsuleLeftPx must be finite" }
@@ -447,6 +526,12 @@ data class SlidebarViewportSnapshot(
         require(mruAnchorItemIndex >= -1) {
             "mruAnchorItemIndex ($mruAnchorItemIndex) must be >= -1"
         }
+        require(swipingItemIndex >= -1) {
+            "swipingItemIndex ($swipingItemIndex) must be >= -1"
+        }
+        require(swipingItemOffsetXPx.isFinite()) {
+            "swipingItemOffsetXPx ($swipingItemOffsetXPx) must be finite"
+        }
     }
 }
 
@@ -483,6 +568,7 @@ enum class TimerToken {
     EDGE_DWELL_START,
     EDGE_DWELL_COMPLETE,
     LIVE_SWITCH_DEBOUNCE,
+    SLIDEBAR_LONG_PRESS,
 }
 
 fun interface SwitcherClock {
@@ -566,6 +652,13 @@ interface SwitcherRenderer {
     fun setOverlayInteractive(interactive: Boolean) {}
 
     fun setOverlayTouchListener(listener: OverlayTouchListener?) {}
+
+    fun updateLaunchableAppsCatalog(apps: List<com.switchr.app.mru.LaunchableAppInfo>) {}
+
+    fun setQuickSearchCallbacks(
+        onAppSelected: (SwitcherItemModel) -> Unit,
+        onDismissRequested: () -> Unit,
+    ) {}
 }
 
 class NoOpSwitcherRenderer : SwitcherRenderer {

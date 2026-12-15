@@ -490,6 +490,90 @@ object AppsCatalogFilter {
         }
         return java.util.List.copyOf(filtered)
     }
+
+    fun rankQuickSearchResults(
+        catalog: List<LaunchableAppInfo>,
+        mruKeys: List<AppProfileKey>,
+        query: String,
+        limit: Int = 24,
+    ): List<LaunchableAppInfo> {
+        val safeLimit = limit.coerceIn(1, 50)
+        if (catalog.isEmpty()) return emptyList()
+        val mruRankByKey = HashMap<AppProfileKey, Int>(mruKeys.size)
+        for (i in mruKeys.indices) {
+            mruRankByKey.putIfAbsent(mruKeys[i], i)
+        }
+        val trimmed = query.trim().lowercase(Locale.ROOT)
+        if (trimmed.isEmpty()) {
+            return catalog
+                .sortedWith(
+                    compareBy<LaunchableAppInfo> { mruRankByKey[it.profileKey] ?: Int.MAX_VALUE }
+                        .thenBy { it.label.lowercase(Locale.ROOT) }
+                        .thenBy { it.packageName }
+                        .thenBy { it.userId },
+                )
+                .take(safeLimit)
+        }
+        data class RankedEntry(
+            val app: LaunchableAppInfo,
+            val tier: Int,
+            val mruRank: Int,
+            val labelLower: String,
+        )
+        val scored = ArrayList<RankedEntry>(catalog.size)
+        for (app in catalog) {
+            val labelLower = app.label.lowercase(Locale.ROOT)
+            val pkgLower = app.packageName.lowercase(Locale.ROOT)
+            val tier = when {
+                labelLower.startsWith(trimmed) -> 0
+                labelLower.contains(" $trimmed") || labelLower.contains("-$trimmed") || labelLower.contains("_$trimmed") -> 1
+                labelLower.contains(trimmed) -> 2
+                pkgLower.contains(trimmed) -> 3
+                else -> -1
+            }
+            if (tier >= 0) {
+                scored += RankedEntry(
+                    app = app,
+                    tier = tier,
+                    mruRank = mruRankByKey[app.profileKey] ?: Int.MAX_VALUE,
+                    labelLower = labelLower,
+                )
+            }
+        }
+        return scored
+            .sortedWith(
+                compareBy<RankedEntry> { it.tier }
+                    .thenBy { it.mruRank }
+                    .thenBy { it.labelLower }
+                    .thenBy { it.app.packageName }
+                    .thenBy { it.app.userId },
+            )
+            .take(safeLimit)
+            .map { it.app }
+    }
+}
+
+object NotificationListenerPermissionChecker {
+    fun isServiceEnabled(
+        enabledListenersFlat: String?,
+        ownPackageName: String,
+        serviceClassName: String,
+    ): Boolean {
+        val raw = enabledListenersFlat?.trim().orEmpty()
+        val pkg = ownPackageName.trim()
+        val svc = serviceClassName.trim()
+        if (raw.isEmpty() || pkg.isEmpty() || svc.isEmpty()) return false
+        val expectedFull = "$pkg/$svc"
+        val expectedShort = if (svc.startsWith("$pkg.")) {
+            "$pkg/.${svc.removePrefix("$pkg.")}"
+        } else {
+            expectedFull
+        }
+        return raw.split(':')
+            .asSequence()
+            .map { it.trim() }
+            .any { token -> token == expectedFull || token == expectedShort }
+    }
 }
 
 enum class SlidePreviewZone {

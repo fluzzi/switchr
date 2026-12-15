@@ -1,6 +1,7 @@
 package com.switchr.app.mru
 
 import com.switchr.app.model.AppProfileKey
+import com.switchr.app.model.EdgeSide
 import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.model.WebApkIdentityResolver
 import com.switchr.app.privileged.PrivilegedCapabilityState
@@ -56,6 +57,7 @@ object MruListCombiner {
         taskIdsByApp: Map<AppProfileKey, Int> = emptyMap(),
         unreadBadgesByApp: Map<AppProfileKey, Int> = emptyMap(),
         unreadBadgesByPackage: Map<String, Int> = emptyMap(),
+        hasAuthoritativeAppBadges: Boolean = false,
     ): List<SwitcherItemModel> {
         val resolvedCatalog = catalogSnapshot ?: CatalogSnapshot(catalog)
         val slotItems = pinnedApps.itemsForSlot(pinnedSlot)
@@ -75,9 +77,18 @@ object MruListCombiner {
             taskIdsByApp[info.profileKey]
                 ?: if (info.userId == AppProfileKey.PERSONAL_USER_ID) taskIdsByPackage[info.packageName] else null
 
-        fun resolveUnreadCount(info: LaunchableAppInfo): Int =
-            unreadBadgesByApp[info.profileKey]
-                ?: if (info.userId == AppProfileKey.PERSONAL_USER_ID) unreadBadgesByPackage[info.packageName] ?: 0 else 0
+        fun resolveUnreadCount(info: LaunchableAppInfo): Int {
+            val exact = unreadBadgesByApp[info.profileKey]
+            if (exact != null) return exact.coerceIn(0, 999)
+            return if (!hasAuthoritativeAppBadges &&
+                unreadBadgesByApp.isEmpty() &&
+                info.userId == AppProfileKey.PERSONAL_USER_ID
+            ) {
+                (unreadBadgesByPackage[info.packageName] ?: 0).coerceIn(0, 999)
+            } else {
+                0
+            }
+        }
 
         for (pin in slotItems) {
             val primaryKey = pin.primaryProfileKey
@@ -108,7 +119,7 @@ object MruListCombiner {
                     isPinned = true,
                     secondaryPackageName = secondaryInfo.packageName,
                     accentColorArgb = resolveAccent(primaryInfo),
-                    unreadBadgeCount = resolveUnreadCount(primaryInfo) + resolveUnreadCount(secondaryInfo),
+                    unreadBadgeCount = (resolveUnreadCount(primaryInfo) + resolveUnreadCount(secondaryInfo)).coerceAtMost(999),
                     isRunningInMemory = isRunning(primaryInfo) || isRunning(secondaryInfo),
                     taskId = resolveTaskId(primaryInfo) ?: resolveTaskId(secondaryInfo),
                     userId = primaryInfo.userId,
@@ -294,6 +305,7 @@ object MruListCombiner {
         taskIdsByApp: Map<AppProfileKey, Int> = emptyMap(),
         unreadBadgesByApp: Map<AppProfileKey, Int> = emptyMap(),
         unreadBadgesByPackage: Map<String, Int> = emptyMap(),
+        hasAuthoritativeAppBadges: Boolean = false,
     ): SwitcherItemModel? {
         val resolvedCatalog = catalogSnapshot ?: CatalogSnapshot(catalog)
         val eligible = ArrayList<SwitcherItemModel>(mruEntries.size)
@@ -312,8 +324,15 @@ object MruListCombiner {
                 (appInfo.userId == AppProfileKey.PERSONAL_USER_ID && appInfo.packageName in runningPackages)
             val taskId = taskIdsByApp[key]
                 ?: if (appInfo.userId == AppProfileKey.PERSONAL_USER_ID) taskIdsByPackage[appInfo.packageName] else null
-            val badgeCount = unreadBadgesByApp[key]
-                ?: if (appInfo.userId == AppProfileKey.PERSONAL_USER_ID) unreadBadgesByPackage[appInfo.packageName] ?: 0 else 0
+            val badgeCount = unreadBadgesByApp[key]?.coerceIn(0, 999)
+                ?: if (!hasAuthoritativeAppBadges &&
+                    unreadBadgesByApp.isEmpty() &&
+                    appInfo.userId == AppProfileKey.PERSONAL_USER_ID
+                ) {
+                    (unreadBadgesByPackage[appInfo.packageName] ?: 0).coerceIn(0, 999)
+                } else {
+                    0
+                }
             eligible += SwitcherItemModel(
                 packageName = appInfo.packageName,
                 activityName = entry.activityName ?: appInfo.activityName,
@@ -390,6 +409,7 @@ class MruEngine(
     private var cachedHomePackages: Set<String> = emptySet()
     private var cachedAccentColorsByPackage: Map<String, Int> = emptyMap()
     private var cachedAccentColorsByApp: Map<AppProfileKey, Int> = emptyMap()
+    private var cachedUnreadBadgesByApp: Map<AppProfileKey, Int> = emptyMap()
     private var cachedRunningPackages: Set<String> = emptySet()
     private var cachedTaskIdsByPackage: Map<String, Int> = emptyMap()
     private var cachedRunningApps: Set<AppProfileKey> = emptySet()
@@ -644,6 +664,114 @@ class MruEngine(
         }
     }
 
+    suspend fun pinAppPair(
+        slot: PinnedSetSlot,
+        primary: AppProfileKey,
+        secondary: AppProfileKey,
+        activityName: String? = null,
+    ): MruMutationResult = pinApp(
+        slot = slot,
+        packageName = primary.packageName,
+        secondaryPackageName = secondary.packageName,
+        activityName = activityName,
+        userId = primary.userId,
+        secondaryUserId = secondary.userId,
+    )
+
+    suspend fun unpinItem(
+        slot: PinnedSetSlot,
+        primaryProfileKey: AppProfileKey,
+        secondaryProfileKey: AppProfileKey? = null,
+    ): MruMutationResult = unpinApp(
+        slot = slot,
+        packageName = primaryProfileKey.packageName,
+        secondaryPackageName = secondaryProfileKey?.packageName,
+        userId = primaryProfileKey.userId,
+        secondaryUserId = secondaryProfileKey?.userId ?: AppProfileKey.PERSONAL_USER_ID,
+    )
+
+    suspend fun togglePinFromEdge(
+        edge: EdgeSide,
+        packageName: String,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
+        activityName: String? = null,
+        secondaryPackageName: String? = null,
+        secondaryUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+    ): MruMutationResult {
+        if (userId < 0 || secondaryUserId < 0) {
+            return MruMutationResult.ValidationRejected("invalid_user_id")
+        }
+        val trimmedPkg = packageName.trim()
+        if (trimmedPkg.isEmpty() || trimmedPkg.contains('@')) {
+            return MruMutationResult.ValidationRejected("blank_package_name")
+        }
+        val trimmedSecondary = if (secondaryPackageName != null) {
+            val t = secondaryPackageName.trim()
+            if (t.isEmpty() || t.contains('@')) {
+                return MruMutationResult.ValidationRejected("blank_secondary_package_name")
+            }
+            if (t == trimmedPkg && secondaryUserId == userId) {
+                return MruMutationResult.ValidationRejected("degenerate_app_pair")
+            }
+            t
+        } else {
+            if (secondaryUserId != AppProfileKey.PERSONAL_USER_ID) {
+                return MruMutationResult.ValidationRejected("secondary_user_without_package")
+            }
+            null
+        }
+        val trimmedActivity = activityName?.trim()?.takeIf { it.isNotEmpty() }
+        val spec = PinnedItemSpec(
+            packageName = trimmedPkg,
+            secondaryPackageName = trimmedSecondary,
+            activityName = trimmedActivity,
+            userId = userId,
+            secondaryUserId = secondaryUserId,
+        )
+        return commitConfigMutationLocked(
+            validateCandidate = {
+                val activeSlot = activePinnedSlotFor(committedState.pinnedSetBinding, edge)
+                val currentlyPinned = committedState.pinnedApps.itemsForSlot(activeSlot).any {
+                    it.primaryProfileKey == spec.primaryProfileKey &&
+                        it.secondaryProfileKey == spec.secondaryProfileKey
+                }
+                if (!currentlyPinned && isExcludedFromPinning(spec)) {
+                    "home_or_own_package_not_pinnable"
+                } else {
+                    null
+                }
+            },
+            transform = { current ->
+                val activeSlot = activePinnedSlotFor(current.pinnedSetBinding, edge)
+                val existing = current.pinnedApps.itemsForSlot(activeSlot)
+                val alreadyPinned = existing.any {
+                    it.primaryProfileKey == spec.primaryProfileKey &&
+                        it.secondaryProfileKey == spec.secondaryProfileKey
+                }
+                val updated = if (alreadyPinned) {
+                    existing.filterNot {
+                        it.primaryProfileKey == spec.primaryProfileKey &&
+                            it.secondaryProfileKey == spec.secondaryProfileKey
+                    }
+                } else {
+                    existing + spec
+                }
+                current.copy(pinnedApps = current.pinnedApps.withSlot(activeSlot, updated))
+            },
+        )
+    }
+
+    private fun activePinnedSlotFor(
+        binding: PinnedSetBinding,
+        edge: EdgeSide,
+    ): PinnedSetSlot = when (binding) {
+        PinnedSetBinding.SHARED -> PinnedSetSlot.SHARED
+        PinnedSetBinding.PER_EDGE -> when (edge) {
+            EdgeSide.LEFT -> PinnedSetSlot.LEFT
+            EdgeSide.RIGHT -> PinnedSetSlot.RIGHT
+        }
+    }
+
     suspend fun setPinnedApps(pinnedApps: PinnedAppsConfig): MruMutationResult =
         commitConfigMutationLocked(
             validateCandidate = {
@@ -841,6 +969,27 @@ class MruEngine(
             val nextMap = java.util.Map.copyOf(filtered)
             if (nextMap != cachedAccentColorsByApp) {
                 cachedAccentColorsByApp = nextMap
+                publishSnapshotLocked()
+            }
+        }
+    }
+
+    suspend fun updateUnreadBadges(badgesByApp: Map<AppProfileKey, Int>) {
+        mutex.withLock {
+            val filtered = buildMap<AppProfileKey, Int>(badgesByApp.size) {
+                for ((key, rawCount) in badgesByApp) {
+                    val count = rawCount.coerceIn(0, 999)
+                    if (count > 0 &&
+                        key.packageName != ownPackageName &&
+                        key.packageName !in cachedHomePackages
+                    ) {
+                        put(key, count)
+                    }
+                }
+            }
+            val nextMap = java.util.Map.copyOf(filtered)
+            if (nextMap != cachedUnreadBadgesByApp) {
+                cachedUnreadBadgesByApp = nextMap
                 publishSnapshotLocked()
             }
         }
@@ -1072,6 +1221,18 @@ class MruEngine(
                 }
                 if (removedAccent) {
                     cachedAccentColorsByPackage = java.util.Map.copyOf(remainingAccents)
+                }
+            }
+            if (cachedUnreadBadgesByApp.isNotEmpty()) {
+                val remainingBadges = LinkedHashMap(cachedUnreadBadgesByApp)
+                var removedBadge = false
+                for (key in removedKeys) {
+                    if (remainingBadges.remove(key) != null) {
+                        removedBadge = true
+                    }
+                }
+                if (removedBadge) {
+                    cachedUnreadBadgesByApp = java.util.Map.copyOf(remainingBadges)
                 }
             }
             if (cachedRunningApps.isNotEmpty()) {
@@ -1645,6 +1806,8 @@ class MruEngine(
             accentColorsByApp = cachedAccentColorsByApp,
             runningApps = cachedRunningApps,
             taskIdsByApp = cachedTaskIdsByApp,
+            unreadBadgesByApp = cachedUnreadBadgesByApp,
+            hasAuthoritativeAppBadges = true,
         )
         val rightItems = MruListCombiner.buildItems(
             pinnedSlot = rightSlot,
@@ -1663,6 +1826,8 @@ class MruEngine(
             accentColorsByApp = cachedAccentColorsByApp,
             runningApps = cachedRunningApps,
             taskIdsByApp = cachedTaskIdsByApp,
+            unreadBadgesByApp = cachedUnreadBadgesByApp,
+            hasAuthoritativeAppBadges = true,
         )
         val quickTarget = MruListCombiner.resolveQuickSwitchTarget(
             mruEntries = committedState.mruEntries,
@@ -1679,6 +1844,8 @@ class MruEngine(
             accentColorsByApp = cachedAccentColorsByApp,
             runningApps = cachedRunningApps,
             taskIdsByApp = cachedTaskIdsByApp,
+            unreadBadgesByApp = cachedUnreadBadgesByApp,
+            hasAuthoritativeAppBadges = true,
         )
 
         val sortedLaunchableApps = catalogSnapshot.appsByKey.values.sortedWith(

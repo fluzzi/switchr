@@ -251,4 +251,86 @@ class SwitcherContractsTest {
             // Expected
         }
     }
+
+    @Test
+    fun powerFeatureConfigDefaultsPopoverValidationAndDeclarativeFocusModeHoldAcrossExits() {
+        val defaultCfg = SwitcherConfig()
+        assertFalse(defaultCfg.notificationBadgesEnabled)
+        assertFalse(defaultCfg.slidebarQuickSearchEnabled)
+        val enabledCfg = defaultCfg.copy(
+            notificationBadgesEnabled = true,
+            slidebarQuickSearchEnabled = true,
+        )
+        assertTrue(enabledCfg.notificationBadgesEnabled)
+        assertTrue(enabledCfg.slidebarQuickSearchEnabled)
+
+        val item = sampleItem("com.slack")
+        val popover = SlidebarPopoverState(
+            edge = EdgeSide.LEFT,
+            itemIndex = 0,
+            targetItem = item,
+            targetIdentity = item.identityKey(),
+            anchorCenterYPx = 640f,
+            capsuleLeftPx = 0f,
+            capsuleRightPx = 560f,
+        )
+        assertThrowsIllegalArgument("negative popover itemIndex") {
+            popover.copy(itemIndex = -1)
+        }
+        assertThrowsIllegalArgument("NaN popover anchorCenterYPx") {
+            popover.copy(anchorCenterYPx = Float.NaN)
+        }
+        assertThrowsIllegalArgument("inverted popover capsule bounds") {
+            popover.copy(capsuleLeftPx = 300f, capsuleRightPx = 200f)
+        }
+
+        val slidebarRender = SwitcherRenderState(
+            mode = SwitcherMode.SLIDEBAR,
+            activeEdge = EdgeSide.LEFT,
+            items = listOf(item),
+            selectedIndex = 0,
+        )
+        val baseLatched = SlidebarViewportSnapshot(isLatchedInteractive = true)
+
+        // All active interactive modes
+        assertEquals(
+            OverlayWindowFocusMode.TOUCH_INTERACTIVE,
+            deriveOverlayWindowFocusMode(slidebarRender, baseLatched),
+        )
+        assertEquals(
+            OverlayWindowFocusMode.POPOVER_BACK_FOCUSABLE,
+            deriveOverlayWindowFocusMode(slidebarRender, baseLatched.copy(popoverState = popover)),
+        )
+        assertEquals(
+            OverlayWindowFocusMode.IME_SEARCH_FOCUSABLE,
+            deriveOverlayWindowFocusMode(slidebarRender, baseLatched.copy(isQuickSearchOpen = true)),
+        )
+        assertEquals(
+            OverlayWindowFocusMode.IME_SEARCH_FOCUSABLE,
+            deriveOverlayWindowFocusMode(slidebarRender, baseLatched.copy(popoverState = popover, isQuickSearchOpen = true)),
+        )
+
+        // Counterexamples: ALL exits restore TOUCH_INTERACTIVE or PASSIVE declaratively (never orphaned focusable)
+        // 1) TOGGLE_PIN / DismissPopoverOnly / onMruSnapshotUpdated removal / Back from popover -> popoverState = null
+        assertEquals(
+            OverlayWindowFocusMode.TOUCH_INTERACTIVE,
+            deriveOverlayWindowFocusMode(slidebarRender, baseLatched.copy(popoverState = null)),
+        )
+        // 2) OPEN_SPLIT_SCREEN / APP_INFO / tap outside / cancelAllActive / dismiss / Back from search -> HIDDEN or !isLatchedInteractive
+        assertEquals(
+            OverlayWindowFocusMode.PASSIVE,
+            deriveOverlayWindowFocusMode(SwitcherRenderState(), baseLatched.copy(popoverState = popover, isQuickSearchOpen = true)),
+        )
+        assertEquals(
+            OverlayWindowFocusMode.PASSIVE,
+            deriveOverlayWindowFocusMode(slidebarRender, baseLatched.copy(isLatchedInteractive = false, isQuickSearchOpen = true)),
+        )
+        assertEquals(
+            OverlayWindowFocusMode.PASSIVE,
+            deriveOverlayWindowFocusMode(
+                slidebarRender.copy(mode = SwitcherMode.SLIDE),
+                baseLatched.copy(popoverState = popover, isQuickSearchOpen = true),
+            ),
+        )
+    }
 }

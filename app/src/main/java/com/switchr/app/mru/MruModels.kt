@@ -726,5 +726,13 @@ sealed interface MruRuntimeCommand {
         val userId: Int = AppProfileKey.PERSONAL_USER_ID,
         val activityName: String? = null,
     ) : MruRuntimeCommand
+    data class TogglePinFromSlidebar(
+        val edge: EdgeSide,
+        val packageName: String,
+        val userId: Int = AppProfileKey.PERSONAL_USER_ID,
+        val activityName: String? = null,
+        val secondaryPackageName: String? = null,
+        val secondaryUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+    ) : MruRuntimeCommand
     data object RefreshBootstrap : MruRuntimeCommand
 }

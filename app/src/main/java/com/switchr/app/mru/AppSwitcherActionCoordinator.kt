@@ -3,8 +3,10 @@ package com.switchr.app.mru
 import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.privileged.AppLaunchTransitionMode
+import com.switchr.app.privileged.AppPairPrivilegedLaunchResult
 import com.switchr.app.privileged.CloseAppResult
 import com.switchr.app.privileged.LaunchAppResult
+import com.switchr.app.privileged.PrivilegedCapabilityState
 import com.switchr.app.privileged.PrivilegedController
 
 enum class SystemGlobalAction(val frameworkActionId: Int) {
@@ -37,6 +39,220 @@ sealed interface QuickSwitchOutcome {
     data object NoRecentTarget : QuickSwitchOutcome
 }
 
+enum class SplitScreenDegradationReason {
+    NONE,
+    SERVICE_DISCONNECTED,
+    PRIMARY_LAUNCH_FAILED,
+    TOGGLE_SPLIT_REJECTED_FROM_FULLSCREEN,
+    ADJACENT_LAUNCH_FAILED,
+}
+
+data class SplitScreenLaunchOutcome(
+    val primaryResult: LaunchAppResult,
+    val secondaryResult: LaunchAppResult?,
+    val splitEntryConfirmed: Boolean,
+    val usedPrivilegedSplit: Boolean,
+    val degradationReason: SplitScreenDegradationReason,
+)
+
+interface SplitScreenLaunchStrategy {
+    fun launchSingleAppSplitScreen(
+        packageName: String,
+        isAlreadyMultiWindow: Boolean,
+        transitionMode: AppLaunchTransitionMode,
+        userId: Int,
+        activityName: String?,
+        isSessionActive: () -> Boolean,
+        performToggleSplit: () -> SystemActionResult,
+        privilegedController: PrivilegedController,
+        onNotFound: (String, Int) -> Unit,
+    ): SplitScreenLaunchOutcome
+
+    fun launchAppPairSplitScreen(
+        item: SwitcherItemModel,
+        isAlreadyMultiWindow: Boolean,
+        transitionMode: AppLaunchTransitionMode,
+        isSessionActive: () -> Boolean,
+        performToggleSplit: () -> SystemActionResult,
+        privilegedController: PrivilegedController,
+        onNotFound: (String, Int) -> Unit,
+    ): SplitScreenLaunchOutcome
+}
+
+class DefaultSplitScreenLaunchStrategy : SplitScreenLaunchStrategy {
+    override fun launchSingleAppSplitScreen(
+        packageName: String,
+        isAlreadyMultiWindow: Boolean,
+        transitionMode: AppLaunchTransitionMode,
+        userId: Int,
+        activityName: String?,
+        isSessionActive: () -> Boolean,
+        performToggleSplit: () -> SystemActionResult,
+        privilegedController: PrivilegedController,
+        onNotFound: (String, Int) -> Unit,
+    ): SplitScreenLaunchOutcome {
+        val trimmedPkg = packageName.trim()
+        if (!isSessionActive()) {
+            return SplitScreenLaunchOutcome(
+                primaryResult = LaunchAppResult.FailedSafe(trimmedPkg.ifEmpty { packageName }, "service_disconnected"),
+                secondaryResult = null,
+                splitEntryConfirmed = false,
+                usedPrivilegedSplit = false,
+                degradationReason = SplitScreenDegradationReason.SERVICE_DISCONNECTED,
+            )
+        }
+        val toggleResult = if (!isAlreadyMultiWindow && trimmedPkg.isNotEmpty()) {
+            performToggleSplit()
+        } else {
+            null
+        }
+        val splitConfirmed = if (isAlreadyMultiWindow) {
+            true
+        } else {
+            toggleResult is SystemActionResult.Performed
+        }
+        val adjacentResult = privilegedController.launchAppAdjacent(
+            packageName = packageName,
+            transitionMode = transitionMode,
+            userId = userId,
+            activityName = activityName,
+        )
+        if (adjacentResult is LaunchAppResult.NotFound) {
+            onNotFound(adjacentResult.packageName, userId)
+        }
+        val degradation = when {
+            adjacentResult !is LaunchAppResult.Launched -> SplitScreenDegradationReason.ADJACENT_LAUNCH_FAILED
+            !splitConfirmed -> SplitScreenDegradationReason.TOGGLE_SPLIT_REJECTED_FROM_FULLSCREEN
+            else -> SplitScreenDegradationReason.NONE
+        }
+        return SplitScreenLaunchOutcome(
+            primaryResult = adjacentResult,
+            secondaryResult = null,
+            splitEntryConfirmed = splitConfirmed && adjacentResult is LaunchAppResult.Launched,
+            usedPrivilegedSplit = false,
+            degradationReason = degradation,
+        )
+    }
+
+    override fun launchAppPairSplitScreen(
+        item: SwitcherItemModel,
+        isAlreadyMultiWindow: Boolean,
+        transitionMode: AppLaunchTransitionMode,
+        isSessionActive: () -> Boolean,
+        performToggleSplit: () -> SystemActionResult,
+        privilegedController: PrivilegedController,
+        onNotFound: (String, Int) -> Unit,
+    ): SplitScreenLaunchOutcome {
+        if (!isSessionActive()) {
+            return SplitScreenLaunchOutcome(
+                primaryResult = LaunchAppResult.FailedSafe(item.packageName, "service_disconnected"),
+                secondaryResult = null,
+                splitEntryConfirmed = false,
+                usedPrivilegedSplit = false,
+                degradationReason = SplitScreenDegradationReason.SERVICE_DISCONNECTED,
+            )
+        }
+        val secondaryPkg = item.secondaryPackageName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return launchSingleAppSplitScreen(
+                packageName = item.packageName,
+                isAlreadyMultiWindow = isAlreadyMultiWindow,
+                transitionMode = transitionMode,
+                userId = item.userId,
+                activityName = item.activityName,
+                isSessionActive = isSessionActive,
+                performToggleSplit = performToggleSplit,
+                privilegedController = privilegedController,
+                onNotFound = onNotFound,
+            )
+
+        if (!isAlreadyMultiWindow && privilegedController.capabilityState is PrivilegedCapabilityState.ShizukuReady) {
+            val privResult: AppPairPrivilegedLaunchResult? = privilegedController.tryLaunchAppPairPrivileged(
+                primaryPackageName = item.packageName,
+                primaryActivityName = item.activityName,
+                primaryUserId = item.userId,
+                secondaryPackageName = secondaryPkg,
+                secondaryActivityName = null,
+                secondaryUserId = item.secondaryUserId,
+                transitionMode = transitionMode,
+            )
+            if (privResult != null) {
+                if (privResult.primaryResult is LaunchAppResult.NotFound) {
+                    onNotFound(privResult.primaryResult.packageName, item.userId)
+                }
+                if (privResult.secondaryResult is LaunchAppResult.NotFound) {
+                    onNotFound(privResult.secondaryResult.packageName, item.secondaryUserId)
+                }
+                val degradation = when {
+                    privResult.primaryResult !is LaunchAppResult.Launched ->
+                        SplitScreenDegradationReason.PRIMARY_LAUNCH_FAILED
+                    privResult.secondaryResult !is LaunchAppResult.Launched ->
+                        SplitScreenDegradationReason.ADJACENT_LAUNCH_FAILED
+                    !privResult.splitConfirmed ->
+                        SplitScreenDegradationReason.TOGGLE_SPLIT_REJECTED_FROM_FULLSCREEN
+                    else -> SplitScreenDegradationReason.NONE
+                }
+                return SplitScreenLaunchOutcome(
+                    primaryResult = privResult.primaryResult,
+                    secondaryResult = privResult.secondaryResult,
+                    splitEntryConfirmed = privResult.splitConfirmed &&
+                        privResult.primaryResult is LaunchAppResult.Launched &&
+                        privResult.secondaryResult is LaunchAppResult.Launched,
+                    usedPrivilegedSplit = true,
+                    degradationReason = degradation,
+                )
+            }
+        }
+
+        val primaryResult = privilegedController.launchApp(
+            packageName = item.packageName,
+            transitionMode = transitionMode,
+            userId = item.userId,
+            activityName = item.activityName,
+        )
+        if (primaryResult is LaunchAppResult.NotFound) {
+            onNotFound(primaryResult.packageName, item.userId)
+        }
+        if (primaryResult !is LaunchAppResult.Launched) {
+            return SplitScreenLaunchOutcome(
+                primaryResult = primaryResult,
+                secondaryResult = null,
+                splitEntryConfirmed = false,
+                usedPrivilegedSplit = false,
+                degradationReason = SplitScreenDegradationReason.PRIMARY_LAUNCH_FAILED,
+            )
+        }
+
+        val splitConfirmed = if (isAlreadyMultiWindow) {
+            true
+        } else {
+            performToggleSplit() is SystemActionResult.Performed
+        }
+        val secondaryResult = privilegedController.launchAppAdjacent(
+            packageName = secondaryPkg,
+            transitionMode = transitionMode,
+            userId = item.secondaryUserId,
+            activityName = null,
+        )
+        if (secondaryResult is LaunchAppResult.NotFound) {
+            onNotFound(secondaryResult.packageName, item.secondaryUserId)
+        }
+        val degradation = when {
+            secondaryResult !is LaunchAppResult.Launched ->
+                SplitScreenDegradationReason.ADJACENT_LAUNCH_FAILED
+            !splitConfirmed ->
+                SplitScreenDegradationReason.TOGGLE_SPLIT_REJECTED_FROM_FULLSCREEN
+            else -> SplitScreenDegradationReason.NONE
+        }
+        return SplitScreenLaunchOutcome(
+            primaryResult = primaryResult,
+            secondaryResult = secondaryResult,
+            splitEntryConfirmed = splitConfirmed && secondaryResult is LaunchAppResult.Launched,
+            usedPrivilegedSplit = false,
+            degradationReason = degradation,
+        )
+    }
+}
+
 class AppSwitcherActionCoordinator(
     private val sessionId: Long,
     private val isSessionActive: (Long) -> Boolean,
@@ -45,6 +261,7 @@ class AppSwitcherActionCoordinator(
     private val onPackageNotFound: (String) -> Unit = {},
     private val onErrorLogger: (String, Exception) -> Unit = { _, _ -> },
     private val onAppNotFound: (AppProfileKey) -> Unit = {},
+    private val splitScreenLaunchStrategy: SplitScreenLaunchStrategy = DefaultSplitScreenLaunchStrategy(),
 ) {
     val isForceCloseSupported: Boolean
         get() = privilegedController.isForceCloseSupported
@@ -156,6 +373,38 @@ class AppSwitcherActionCoordinator(
         }
         return secondaryResult
     }
+
+    fun launchSingleAppInSplitScreen(
+        packageName: String,
+        isAlreadyMultiWindow: Boolean = false,
+        transitionMode: AppLaunchTransitionMode = AppLaunchTransitionMode.SYSTEM_DEFAULT,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
+        activityName: String? = null,
+    ): SplitScreenLaunchOutcome = splitScreenLaunchStrategy.launchSingleAppSplitScreen(
+        packageName = packageName,
+        isAlreadyMultiWindow = isAlreadyMultiWindow,
+        transitionMode = transitionMode,
+        userId = userId,
+        activityName = activityName,
+        isSessionActive = { sessionId > 0L && isSessionActive(sessionId) },
+        performToggleSplit = { performSystemAction(SystemGlobalAction.TOGGLE_SPLIT_SCREEN) },
+        privilegedController = privilegedController,
+        onNotFound = ::notifyAppNotFound,
+    )
+
+    fun launchAppPairInSplitScreen(
+        item: SwitcherItemModel,
+        isAlreadyMultiWindow: Boolean = false,
+        transitionMode: AppLaunchTransitionMode = AppLaunchTransitionMode.SYSTEM_DEFAULT,
+    ): SplitScreenLaunchOutcome = splitScreenLaunchStrategy.launchAppPairSplitScreen(
+        item = item,
+        isAlreadyMultiWindow = isAlreadyMultiWindow,
+        transitionMode = transitionMode,
+        isSessionActive = { sessionId > 0L && isSessionActive(sessionId) },
+        performToggleSplit = { performSystemAction(SystemGlobalAction.TOGGLE_SPLIT_SCREEN) },
+        privilegedController = privilegedController,
+        onNotFound = ::notifyAppNotFound,
+    )
 
     fun quickSwitchToPrevious(
         snapshot: MruRuntimeSnapshot,

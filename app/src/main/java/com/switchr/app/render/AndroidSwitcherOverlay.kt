@@ -20,21 +20,36 @@ import android.graphics.RectF
 import android.graphics.RenderEffect
 import android.graphics.RenderNode
 import android.graphics.Shader
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.text.Editable
 import android.text.TextPaint
 import android.text.TextUtils
+import android.text.TextWatcher
+import android.util.TypedValue
 import android.view.Choreographer
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.EdgeEffect
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.OverScroller
+import android.widget.TextView
+import androidx.annotation.RequiresApi
 import androidx.datastore.core.DataStore
 import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.MutablePreferences
@@ -46,16 +61,22 @@ import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import com.switchr.app.R
 import com.switchr.app.iconpack.IconPackRepository
 import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.EdgeSide
 import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.model.SwitcherMode
 import com.switchr.app.model.SwitcherRenderState
+import com.switchr.app.mru.LaunchableAppInfo
 import com.switchr.app.privileged.AppLaunchTransitionMode
 import com.switchr.app.service.SwitchrAccessibilityService
+import com.switchr.app.trigger.ScreenRect
+import com.switchr.app.ui.AppsCatalogFilter
 import java.io.File
+import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -234,6 +255,10 @@ internal class AndroidLraHapticsPerformer(
                 Triple(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.85f, VibrationEffect.EFFECT_CLICK)
             SwitcherHapticCue.CLOSE_THRESHOLD_THUD ->
                 Triple(VibrationEffect.Composition.PRIMITIVE_THUD, 0.95f, VibrationEffect.EFFECT_HEAVY_CLICK)
+            SwitcherHapticCue.SLIDEBAR_LONG_PRESS_TICK ->
+                Triple(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.72f, VibrationEffect.EFFECT_CLICK)
+            SwitcherHapticCue.SLIDEBAR_SWIPE_CLOSE_ARM ->
+                Triple(VibrationEffect.Composition.PRIMITIVE_THUD, 0.85f, VibrationEffect.EFFECT_HEAVY_CLICK)
         }
 
         val supported = runCatching { vib.areAllPrimitivesSupported(primitiveId) }.getOrDefault(false)
@@ -289,6 +314,10 @@ object SwitcherPreferencesCodec {
         stringPreferencesKey("app_launch_transition_mode_v1")
     val KEY_DEBUG_TRACING_ENABLED: Preferences.Key<Boolean> =
         booleanPreferencesKey("debug_tracing_enabled_v1")
+    val KEY_NOTIFICATION_BADGES_ENABLED: Preferences.Key<Boolean> =
+        booleanPreferencesKey("notification_badges_enabled_v1")
+    val KEY_SLIDEBAR_QUICK_SEARCH_ENABLED: Preferences.Key<Boolean> =
+        booleanPreferencesKey("slidebar_quick_search_enabled_v1")
 
     private fun decodeBoundedFloat(
         prefs: Preferences,
@@ -406,6 +435,8 @@ object SwitcherPreferencesCodec {
                 SwitcherConfig.MAX_SWIPE_DOWN_THRESHOLD_DP,
                 SwitcherConfig.DEFAULT_SWIPE_DOWN_THRESHOLD_DP,
             ),
+            notificationBadgesEnabled = prefs[KEY_NOTIFICATION_BADGES_ENABLED] ?: false,
+            slidebarQuickSearchEnabled = prefs[KEY_SLIDEBAR_QUICK_SEARCH_ENABLED] ?: false,
         )
     }
 
@@ -433,6 +464,8 @@ object SwitcherPreferencesCodec {
         prefs[KEY_SWIPE_DOWN_THRESHOLD_DP] = config.swipeDownThresholdDp
         prefs[KEY_APP_LAUNCH_TRANSITION_MODE] = config.appLaunchTransitionMode.name
         prefs[KEY_DEBUG_TRACING_ENABLED] = config.debugTracingEnabled
+        prefs[KEY_NOTIFICATION_BADGES_ENABLED] = config.notificationBadgesEnabled
+        prefs[KEY_SLIDEBAR_QUICK_SEARCH_ENABLED] = config.slidebarQuickSearchEnabled
     }
 }
 
@@ -591,12 +624,30 @@ internal class SwitcherOverlayView(
     private var lastMetricsWidthScale: Float = SwitcherConfig.DEFAULT_SLIDEBAR_WIDTH_SCALE
     private var lastMetricsMaxHeightFraction: Float = SwitcherConfig.DEFAULT_SLIDEBAR_MAX_HEIGHT_FRACTION
     private var lastMetricsItemScale: Float = SwitcherConfig.DEFAULT_SLIDEBAR_ITEM_SCALE
+    private var lastMetricsShowQuickSearch: Boolean = false
     private var frostedHaloIconScale: Float = -1f
     private val backWavePath = Path()
     private val chevronPath = Path()
     private val closeGlyphPath = Path()
     private val homeGlyphPath = Path()
     private val cardClipPath = Path()
+    private val searchGlyphPath = Path()
+    private val popoverGlyphPath = Path()
+    private val surfaceHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val badgeRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val popoverRowPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.LEFT
+        isFakeBoldText = false
+    }
+
+    // Localized 3A/3C static labels (loaded outside onDraw)
+    private val labelPin = runCatching { context.getString(R.string.slidebar_action_pin) }.getOrDefault("Pin")
+    private val labelUnpin = runCatching { context.getString(R.string.slidebar_action_unpin) }.getOrDefault("Unpin")
+    private val labelSplitScreen = runCatching {
+        context.getString(R.string.slidebar_action_split_screen)
+    }.getOrDefault("Split screen")
+    private val labelAppInfo = runCatching { context.getString(R.string.slidebar_action_app_info) }.getOrDefault("App info")
+    private val labelQuickSearch = runCatching { context.getString(R.string.quick_search_label) }.getOrDefault("Search")
 
     // Pre-allocated paints
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
@@ -674,6 +725,7 @@ internal class SwitcherOverlayView(
     private var sysOnSurface: Int = 0xFF1A1C1E.toInt()
     private var sysOnSurfaceVariant: Int = 0xFF44474E.toInt()
     private var sysPrimary: Int = 0xFF0061A4.toInt()
+    private var sysOnPrimary: Int = Color.WHITE
     private var sysPrimaryContainer: Int = 0xFFD1E4FF.toInt()
     private var sysOnPrimaryContainer: Int = 0xFF001D36.toInt()
     private var sysErrorContainer: Int = 0xFFFFDAD6.toInt()
@@ -778,7 +830,8 @@ internal class SwitcherOverlayView(
                 prev.thumbAnchorEnabled != config.thumbAnchorEnabled ||
                 prev.slidebarWidthScale != config.slidebarWidthScale ||
                 prev.slidebarMaxHeightFraction != config.slidebarMaxHeightFraction ||
-                prev.slidebarItemScale != config.slidebarItemScale
+                prev.slidebarItemScale != config.slidebarItemScale ||
+                prev.slidebarQuickSearchEnabled != config.slidebarQuickSearchEnabled
             ) {
                 recomputeCachedSlidebarMetricsIfNeeded(renderState)
             }
@@ -806,6 +859,7 @@ internal class SwitcherOverlayView(
             sysOnSurface = resolveSysColor(android.R.color.system_neutral1_100, 0xFFE2E2E6.toInt())
             sysOnSurfaceVariant = resolveSysColor(android.R.color.system_neutral2_200, 0xFFC4C6D0.toInt())
             sysPrimary = resolveSysColor(android.R.color.system_accent1_200, 0xFF9ECAFF.toInt())
+            sysOnPrimary = resolveSysColor(android.R.color.system_accent1_900, 0xFF003258.toInt())
             sysPrimaryContainer = resolveSysColor(android.R.color.system_accent1_700, 0xFF00497D.toInt())
             sysOnPrimaryContainer = resolveSysColor(android.R.color.system_accent1_100, 0xFFD1E4FF.toInt())
             sysErrorContainer = 0xFF93000A.toInt()
@@ -817,6 +871,7 @@ internal class SwitcherOverlayView(
             sysOnSurface = resolveSysColor(android.R.color.system_neutral1_900, 0xFF1A1C1E.toInt())
             sysOnSurfaceVariant = resolveSysColor(android.R.color.system_neutral2_700, 0xFF44474E.toInt())
             sysPrimary = resolveSysColor(android.R.color.system_accent1_600, 0xFF0061A4.toInt())
+            sysOnPrimary = resolveSysColor(android.R.color.system_accent1_0, Color.WHITE)
             sysPrimaryContainer = resolveSysColor(android.R.color.system_accent1_100, 0xFFD1E4FF.toInt())
             sysOnPrimaryContainer = resolveSysColor(android.R.color.system_accent1_900, 0xFF001D36.toInt())
             sysErrorContainer = 0xFFFFDAD6.toInt()
@@ -1028,6 +1083,7 @@ internal class SwitcherOverlayView(
         val widthScale = visualConfig.slidebarWidthScale
         val maxHeightFraction = visualConfig.slidebarMaxHeightFraction
         val itemScale = visualConfig.slidebarItemScale
+        val showQuickSearchHeader = visualConfig.slidebarQuickSearchEnabled || viewportState.showQuickSearchButton
         val sameInputs = lastMetricsEdge == state.activeEdge &&
             lastMetricsItems === state.items &&
             lastMetricsAnchorY == state.anchorY &&
@@ -1041,7 +1097,8 @@ internal class SwitcherOverlayView(
             lastMetricsThumbAnchorEnabled == thumbAnchorEnabled &&
             lastMetricsWidthScale == widthScale &&
             lastMetricsMaxHeightFraction == maxHeightFraction &&
-            lastMetricsItemScale == itemScale
+            lastMetricsItemScale == itemScale &&
+            lastMetricsShowQuickSearch == showQuickSearchHeader
         if (sameInputs) return
 
         lastMetricsEdge = state.activeEdge
@@ -1058,13 +1115,14 @@ internal class SwitcherOverlayView(
         lastMetricsWidthScale = widthScale
         lastMetricsMaxHeightFraction = maxHeightFraction
         lastMetricsItemScale = itemScale
+        lastMetricsShowQuickSearch = showQuickSearchHeader
 
         cachedSlidebarMetrics = SlidebarGeometryMath.computeMetrics(
             edge = state.activeEdge,
             items = state.items,
             anchorY = state.anchorY,
             bottomUpOrder = state.bottomUpOrder,
-            screenBounds = com.switchr.app.trigger.ScreenRect(0, 0, w, h),
+            screenBounds = ScreenRect(0, 0, w, h),
             density = d,
             mruAnchorItemIndex = mruAnchor,
             isLatched = isLatched,
@@ -1073,6 +1131,7 @@ internal class SwitcherOverlayView(
             widthScale = widthScale,
             maxHeightFraction = maxHeightFraction,
             itemScale = itemScale,
+            showQuickSearchHeader = showQuickSearchHeader,
         )
     }
 
@@ -1159,6 +1218,7 @@ internal class SwitcherOverlayView(
         lastMetricsWidthScale = SwitcherConfig.DEFAULT_SLIDEBAR_WIDTH_SCALE
         lastMetricsMaxHeightFraction = SwitcherConfig.DEFAULT_SLIDEBAR_MAX_HEIGHT_FRACTION
         lastMetricsItemScale = SwitcherConfig.DEFAULT_SLIDEBAR_ITEM_SCALE
+        lastMetricsShowQuickSearch = false
         lastEdgeEffectWidth = -1
         topEdgeEffect.finish()
         bottomEdgeEffect.finish()
@@ -1219,6 +1279,13 @@ internal class SwitcherOverlayView(
             SwitcherMode.SLIDE -> drawSlideCard(canvas, w, h, d, state, morph = 0f)
             SwitcherMode.MORPHING_TO_SLIDEBAR -> drawMorphingTransition(canvas, w, h, d, state)
             SwitcherMode.SLIDEBAR -> {
+                if (viewportState.isQuickSearchOpen) {
+                    fillPaint.color = 0x66000000
+                    fillPaint.alpha = 110
+                    canvas.drawRect(0f, 0f, w, h, fillPaint)
+                    fillPaint.alpha = 255
+                    return
+                }
                 val entrance = if (visualConfig.slidebarTransitionAnimationEnabled) {
                     slidebarEntranceSpring.value.coerceIn(0f, 1f)
                 } else {
@@ -1230,6 +1297,11 @@ internal class SwitcherOverlayView(
                 canvas.translate(slideOffsetPx, 0f)
                 drawSlidebarCapsule(canvas, w, h, d, state, alphaFraction = entrance * configOpacity)
                 canvas.restoreToCount(slideSave)
+
+                val activePopover = viewportState.popoverState
+                if (activePopover != null) {
+                    drawSlidebarPopover(canvas, w, h, d, activePopover, alphaFraction = entrance * configOpacity)
+                }
             }
         }
 
@@ -1648,6 +1720,59 @@ internal class SwitcherOverlayView(
         val count = minOf(items.size, MAX_RENDER_ITEMS)
         var selectedCenterY = Float.NaN
 
+        // Optional 3C Quick Search Header
+        if (metrics.searchHeaderHeightPx > 0f) {
+            val searchTop = metrics.searchHeaderTopPx
+            val searchBottom = metrics.searchHeaderBottomPx
+            val searchCy = (searchTop + searchBottom) * 0.5f
+            val searchR = minOf(19f * itemScale * d, metrics.searchHeaderHeightPx * 0.40f, narrowW * 0.36f)
+            if (showRowLabels) {
+                pillRectF.set(
+                    visualLeft + 8f * d,
+                    searchCy - searchR,
+                    visualRight - 8f * d,
+                    searchCy + searchR,
+                )
+                fillPaint.color = sysSurfaceContainerHigh
+                fillPaint.alpha = (220f * labelAlpha).roundToInt().coerceIn(0, 255)
+                canvas.drawRoundRect(pillRectF, 14f * d, 14f * d, fillPaint)
+                fillPaint.alpha = 255
+            }
+            fillPaint.color = sysPrimaryContainer
+            fillPaint.alpha = (210f * alphaFraction).roundToInt().coerceIn(0, 255)
+            canvas.drawCircle(iconCx, searchCy, searchR, fillPaint)
+            fillPaint.alpha = 255
+
+            val lensR = minOf(6.2f * itemScale * d, searchR * 0.42f)
+            val lensCx = iconCx - lensR * 0.22f
+            val lensCy = searchCy - lensR * 0.22f
+            glyphPaint.color = sysOnPrimaryContainer
+            glyphPaint.strokeWidth = 2.0f * d
+            glyphPaint.alpha = (255f * alphaFraction).roundToInt().coerceIn(0, 255)
+            canvas.drawCircle(lensCx, lensCy, lensR, glyphPaint)
+            val handleStart = lensR * 0.72f
+            searchGlyphPath.rewind()
+            searchGlyphPath.moveTo(lensCx + handleStart, lensCy + handleStart)
+            searchGlyphPath.lineTo(lensCx + lensR * 1.48f, lensCy + lensR * 1.48f)
+            canvas.drawPath(searchGlyphPath, glyphPaint)
+            glyphPaint.alpha = 255
+            if (showRowLabels) {
+                drawSlidebarRowLabel(
+                    canvas = canvas,
+                    text = labelQuickSearch,
+                    textX = rowTextX,
+                    baselineY = searchCy + rowTextBaselineOffset,
+                    isSelected = vp.isQuickSearchOpen,
+                    labelAlpha = labelAlpha,
+                )
+            }
+            dividerPaint.color = sysOutlineVariant
+            dividerPaint.strokeWidth = 1f * d
+            dividerPaint.alpha = (150f * alphaFraction).roundToInt()
+            canvas.drawLine(visualLeft + 12f * d, searchBottom, visualRight - 12f * d, searchBottom, dividerPaint)
+            dividerPaint.alpha = 255
+        }
+
         // Section A: Fixed Top Pinned Header (never scrolls or fades)
         if (metrics.pinnedCount > 0 && metrics.pinnedHeaderHeightPx > 0f) {
             val pinnedSlotH = metrics.pinnedSlotHeightPx
@@ -1667,6 +1792,28 @@ internal class SwitcherOverlayView(
                 if (itemIdx !in 0 until count) continue
                 val cy = metrics.pinnedHeaderTopPx + (p + 0.5f) * pinnedSlotH
                 val isSel = !vp.isHomeAnchorSelected && itemIdx == state.selectedIndex
+                val isSwiping = itemIdx == vp.swipingItemIndex && abs(vp.swipingItemOffsetXPx) > 0.5f
+                if (isSwiping) {
+                    drawSwipeDismissBackdrop(
+                        canvas = canvas,
+                        left = visualLeft + 6f * d,
+                        top = cy - pinnedSlotH * 0.44f,
+                        right = visualRight - 6f * d,
+                        bottom = cy + pinnedSlotH * 0.44f,
+                        iconAnchorX = iconCx,
+                        iconCy = cy,
+                        armed = vp.swipingItemArmed,
+                        d = d,
+                        alphaFraction = alphaFraction,
+                    )
+                }
+                val rowSave = if (isSwiping) {
+                    val s = canvas.save()
+                    canvas.translate(vp.swipingItemOffsetXPx, 0f)
+                    s
+                } else {
+                    -1
+                }
                 if (showRowLabels && isSel) {
                     val rowHalfH = minOf(24f * itemScale * d, pinnedSlotH * 0.44f)
                     pillRectF.set(visualLeft + 8f * d, cy - rowHalfH, visualRight - 8f * d, cy + rowHalfH)
@@ -1696,6 +1843,9 @@ internal class SwitcherOverlayView(
                         isSelected = isSel,
                         labelAlpha = labelAlpha,
                     )
+                }
+                if (rowSave >= 0) {
+                    canvas.restoreToCount(rowSave)
                 }
                 if (isSel) {
                     selectedCenterY = cy
@@ -1742,6 +1892,28 @@ internal class SwitcherOverlayView(
                 }
                 val cy = (slotTop + slotBottom) * 0.5f
                 val isSel = !vp.isHomeAnchorSelected && itemIdx == state.selectedIndex
+                val isSwiping = itemIdx == vp.swipingItemIndex && abs(vp.swipingItemOffsetXPx) > 0.5f
+                if (isSwiping) {
+                    drawSwipeDismissBackdrop(
+                        canvas = canvas,
+                        left = visualLeft + 6f * d,
+                        top = cy - mruSlotH * 0.44f,
+                        right = visualRight - 6f * d,
+                        bottom = cy + mruSlotH * 0.44f,
+                        iconAnchorX = iconCx,
+                        iconCy = cy,
+                        armed = vp.swipingItemArmed,
+                        d = d,
+                        alphaFraction = alphaFraction,
+                    )
+                }
+                val rowSave = if (isSwiping) {
+                    val s = canvas.save()
+                    canvas.translate(vp.swipingItemOffsetXPx, 0f)
+                    s
+                } else {
+                    -1
+                }
                 if (showRowLabels && isSel) {
                     val rowHalfH = minOf(24f * itemScale * d, mruSlotH * 0.44f)
                     pillRectF.set(visualLeft + 8f * d, cy - rowHalfH, visualRight - 8f * d, cy + rowHalfH)
@@ -1771,6 +1943,9 @@ internal class SwitcherOverlayView(
                         isSelected = isSel,
                         labelAlpha = labelAlpha,
                     )
+                }
+                if (rowSave >= 0) {
+                    canvas.restoreToCount(rowSave)
                 }
                 if (isSel) {
                     selectedCenterY = cy
@@ -1922,6 +2097,144 @@ internal class SwitcherOverlayView(
         latchedRowTextPaint.alpha = 255
     }
 
+    private fun drawSwipeDismissBackdrop(
+        canvas: Canvas,
+        left: Float,
+        top: Float,
+        right: Float,
+        bottom: Float,
+        iconAnchorX: Float,
+        iconCy: Float,
+        armed: Boolean,
+        d: Float,
+        alphaFraction: Float,
+    ) {
+        pillRectF.set(left, top, right, bottom)
+        fillPaint.color = if (armed) sysErrorContainer else sysSurfaceContainerHigh
+        fillPaint.alpha = ((if (armed) 220f else 140f) * alphaFraction).roundToInt().coerceIn(0, 255)
+        canvas.drawRoundRect(pillRectF, 14f * d, 14f * d, fillPaint)
+        fillPaint.alpha = 255
+
+        val xArm = 6.5f * d
+        closeGlyphPath.rewind()
+        closeGlyphPath.moveTo(iconAnchorX - xArm, iconCy - xArm)
+        closeGlyphPath.lineTo(iconAnchorX + xArm, iconCy + xArm)
+        closeGlyphPath.moveTo(iconAnchorX + xArm, iconCy - xArm)
+        closeGlyphPath.lineTo(iconAnchorX - xArm, iconCy + xArm)
+        glyphPaint.color = if (armed) sysOnErrorContainer else sysOnSurfaceVariant
+        glyphPaint.strokeWidth = 2.2f * d
+        glyphPaint.alpha = (220f * alphaFraction).roundToInt().coerceIn(0, 255)
+        canvas.drawPath(closeGlyphPath, glyphPaint)
+        glyphPaint.alpha = 255
+    }
+
+    private fun drawSlidebarPopover(
+        canvas: Canvas,
+        screenW: Float,
+        screenH: Float,
+        d: Float,
+        popover: SlidebarPopoverState,
+        alphaFraction: Float,
+    ) {
+        val rect = SlidebarPopoverGeometryMath.computeRect(
+            popover = popover,
+            screenBounds = ScreenRect(0, 0, screenW.roundToInt(), screenH.roundToInt()),
+            density = d,
+        )
+        val radius = 20f * d
+        cardRectF.set(rect.left, rect.top, rect.right, rect.bottom)
+
+        fillPaint.color = sysSurfaceContainerHigh
+        fillPaint.alpha = (250f * alphaFraction).roundToInt().coerceIn(0, 255)
+        canvas.drawRoundRect(cardRectF, radius, radius, fillPaint)
+        fillPaint.alpha = 255
+
+        strokePaint.color = sysOutlineVariant
+        strokePaint.strokeWidth = 1f * d
+        strokePaint.alpha = (180f * alphaFraction).roundToInt().coerceIn(0, 255)
+        canvas.drawRoundRect(cardRectF, radius, radius, strokePaint)
+        strokePaint.alpha = 255
+
+        popoverRowPaint.textSize = 13.5f * d
+        popoverRowPaint.color = sysOnSurface
+        popoverRowPaint.alpha = (245f * alphaFraction).roundToInt().coerceIn(0, 255)
+        val baselineOffset = -(popoverRowPaint.ascent() + popoverRowPaint.descent()) * 0.5f
+        val iconCenterX = rect.left + 24f * d
+        val textStartX = rect.left + 44f * d
+        val rowCount = SlidebarPopoverAction.entries.size
+
+        for (i in 0 until rowCount) {
+            val rowTop = rect.top + rect.verticalPaddingPx + i * rect.rowHeightPx
+            val cy = rowTop + rect.rowHeightPx * 0.5f
+            if (i > 0) {
+                dividerPaint.color = sysOutlineVariant
+                dividerPaint.strokeWidth = 0.8f * d
+                dividerPaint.alpha = (120f * alphaFraction).roundToInt().coerceIn(0, 255)
+                canvas.drawLine(rect.left + 12f * d, rowTop, rect.right - 12f * d, rowTop, dividerPaint)
+                dividerPaint.alpha = 255
+            }
+            val action = SlidebarPopoverAction.entries[i]
+            drawPopoverActionGlyph(canvas, action, iconCenterX, cy, d, alphaFraction)
+            val label = when (action) {
+                SlidebarPopoverAction.TOGGLE_PIN -> if (popover.targetItem.isPinned) labelUnpin else labelPin
+                SlidebarPopoverAction.OPEN_SPLIT_SCREEN -> labelSplitScreen
+                SlidebarPopoverAction.APP_INFO -> labelAppInfo
+            }
+            canvas.drawText(label, textStartX, cy + baselineOffset, popoverRowPaint)
+        }
+        popoverRowPaint.alpha = 255
+    }
+
+    private fun drawPopoverActionGlyph(
+        canvas: Canvas,
+        action: SlidebarPopoverAction,
+        cx: Float,
+        cy: Float,
+        d: Float,
+        alphaFraction: Float,
+    ) {
+        glyphPaint.color = sysPrimary
+        glyphPaint.strokeWidth = 1.9f * d
+        glyphPaint.alpha = (255f * alphaFraction).roundToInt().coerceIn(0, 255)
+        popoverGlyphPath.rewind()
+        when (action) {
+            SlidebarPopoverAction.TOGGLE_PIN -> {
+                val r = 5.5f * d
+                popoverGlyphPath.moveTo(cx - r, cy - r * 0.6f)
+                popoverGlyphPath.lineTo(cx + r, cy - r * 0.6f)
+                popoverGlyphPath.moveTo(cx - r * 0.55f, cy - r * 0.6f)
+                popoverGlyphPath.lineTo(cx - r * 0.55f, cy + r * 0.25f)
+                popoverGlyphPath.moveTo(cx + r * 0.55f, cy - r * 0.6f)
+                popoverGlyphPath.lineTo(cx + r * 0.55f, cy + r * 0.25f)
+                popoverGlyphPath.moveTo(cx - r * 0.9f, cy + r * 0.25f)
+                popoverGlyphPath.lineTo(cx + r * 0.9f, cy + r * 0.25f)
+                popoverGlyphPath.moveTo(cx, cy + r * 0.25f)
+                popoverGlyphPath.lineTo(cx, cy + r * 1.15f)
+            }
+            SlidebarPopoverAction.OPEN_SPLIT_SCREEN -> {
+                val h = 7f * d
+                val w = 7.5f * d
+                popoverGlyphPath.moveTo(cx - w, cy - h)
+                popoverGlyphPath.lineTo(cx + w, cy - h)
+                popoverGlyphPath.lineTo(cx + w, cy + h)
+                popoverGlyphPath.lineTo(cx - w, cy + h)
+                popoverGlyphPath.close()
+                popoverGlyphPath.moveTo(cx - w, cy)
+                popoverGlyphPath.lineTo(cx + w, cy)
+            }
+            SlidebarPopoverAction.APP_INFO -> {
+                val r = 7.5f * d
+                canvas.drawCircle(cx, cy, r, glyphPaint)
+                popoverGlyphPath.moveTo(cx, cy - 3.2f * d)
+                popoverGlyphPath.lineTo(cx, cy - 3.1f * d)
+                popoverGlyphPath.moveTo(cx, cy - 0.5f * d)
+                popoverGlyphPath.lineTo(cx, cy + 4.2f * d)
+            }
+        }
+        canvas.drawPath(popoverGlyphPath, glyphPaint)
+        glyphPaint.alpha = 255
+    }
+
     private fun drawSlidebarSlot(
         canvas: Canvas,
         index: Int,
@@ -1959,27 +2272,31 @@ internal class SwitcherOverlayView(
         val secondaryBmp = secondaryBitmaps[index]
 
         if (item.isAppPair) {
-            val miniSize = sizePx * 0.62f
+            val miniSize = sizePx * 0.64f
             val miniHalf = miniSize * 0.5f
-            val shift = sizePx * 0.22f
+            val shift = sizePx * 0.20f
             drawSingleBitmapOrMonogram(
                 canvas = canvas,
                 bmp = primaryBmp,
                 fallbackChar = monogramChars[index],
                 accentColor = itemAccentColors[index],
                 cx = cx - shift,
-                cy = cy - shift * 0.6f,
+                cy = cy - shift,
                 halfSize = miniHalf,
                 d = d,
                 alphaFraction = alphaFraction,
             )
+            surfaceHaloPaint.color = sysSurfaceColor
+            surfaceHaloPaint.alpha = (255f * alphaFraction).roundToInt().coerceIn(0, 255)
+            canvas.drawCircle(cx + shift, cy + shift, miniHalf + 2.0f * d, surfaceHaloPaint)
+            surfaceHaloPaint.alpha = 255
             drawSingleBitmapOrMonogram(
                 canvas = canvas,
                 bmp = secondaryBmp,
                 fallbackChar = secondaryMonogramChars[index],
                 accentColor = itemAccentColors[index],
                 cx = cx + shift,
-                cy = cy + shift * 0.6f,
+                cy = cy + shift,
                 halfSize = miniHalf,
                 d = d,
                 alphaFraction = alphaFraction,
@@ -1999,19 +2316,35 @@ internal class SwitcherOverlayView(
         }
 
         // 2E Unread badge (zero-allocation static table lookup)
-        if (item.unreadBadgeCount > 0) {
+        if (visualConfig.notificationBadgesEnabled && item.unreadBadgeCount > 0) {
             val badgeIdx = item.unreadBadgeCount.coerceAtMost(BADGE_LABELS.lastIndex)
             val badgeText = BADGE_LABELS[badgeIdx]
             val bx = cx + half * 0.72f
             val by = cy - half * 0.72f
-            val badgeR = 7.5f * d
-            badgeRectF.set(bx - badgeR, by - badgeR, bx + badgeR, by + badgeR)
-            badgeBgPaint.color = 0xFFD93025.toInt()
-            badgeBgPaint.alpha = (255f * alphaFraction).roundToInt()
-            canvas.drawRoundRect(badgeRectF, badgeR, badgeR, badgeBgPaint)
-            badgeTextPaint.textSize = 9f * d
-            badgeTextPaint.alpha = (255f * alphaFraction).roundToInt()
-            canvas.drawText(badgeText, bx, by + 3.2f * d, badgeTextPaint)
+            val isSingleDot = badgeIdx == 1
+            val badgeHalfH = if (isSingleDot) 5.5f * d else 7.5f * d
+            val badgeHalfW = when {
+                isSingleDot -> badgeHalfH
+                badgeText.length >= 3 -> 11.5f * d
+                badgeText.length == 2 -> 9.2f * d
+                else -> badgeHalfH
+            }
+            badgeRectF.set(bx - badgeHalfW, by - badgeHalfH, bx + badgeHalfW, by + badgeHalfH)
+            badgeBgPaint.color = sysPrimary
+            badgeBgPaint.alpha = (255f * alphaFraction).roundToInt().coerceIn(0, 255)
+            canvas.drawRoundRect(badgeRectF, badgeHalfH, badgeHalfH, badgeBgPaint)
+
+            badgeRingPaint.color = sysSurfaceContainerHigh
+            badgeRingPaint.strokeWidth = 1.5f * d
+            badgeRingPaint.alpha = (255f * alphaFraction).roundToInt().coerceIn(0, 255)
+            canvas.drawRoundRect(badgeRectF, badgeHalfH, badgeHalfH, badgeRingPaint)
+
+            if (!isSingleDot) {
+                badgeTextPaint.color = sysOnPrimary
+                badgeTextPaint.textSize = 9.0f * d
+                badgeTextPaint.alpha = (255f * alphaFraction).roundToInt().coerceIn(0, 255)
+                canvas.drawText(badgeText, bx, by + 3.2f * d, badgeTextPaint)
+            }
         }
 
         // 4B Live-in-memory indicator dot
@@ -2436,9 +2769,14 @@ internal class SwitcherOverlayView(
         const val LABEL_CLOSE_REQUIRES_SHIZUKU = "Needs Shizuku"
         const val LABEL_NO_RECENT_APPS = "No Recent Apps"
 
-        val BADGE_LABELS: Array<String> = arrayOf(
-            "", "1", "2", "3", "4", "5", "6", "7", "8", "9", "9+",
-        )
+        val BADGE_LABELS: Array<String> = Array(101) { count ->
+            when {
+                count <= 0 -> ""
+                count == 1 -> "•"
+                count <= 99 -> count.toString()
+                else -> "99+"
+            }
+        }
 
         fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t
 
@@ -2457,40 +2795,670 @@ internal class SwitcherOverlayView(
     }
 }
 
+private interface BackInvokedBridge {
+    fun setActive(active: Boolean)
+}
+
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+private class Api33BackInvokedBridge(
+    private val hostView: View,
+    private val onBackInvokedAction: () -> Unit,
+) : BackInvokedBridge {
+    private val callback = android.window.OnBackInvokedCallback {
+        onBackInvokedAction()
+    }
+    private var isRegistered: Boolean = false
+
+    override fun setActive(active: Boolean) {
+        if (active == isRegistered) return
+        val dispatcher = hostView.findOnBackInvokedDispatcher() ?: return
+        if (active) {
+            runCatching {
+                dispatcher.registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    callback,
+                )
+                isRegistered = true
+            }
+        } else {
+            runCatching { dispatcher.unregisterOnBackInvokedCallback(callback) }
+            isRegistered = false
+        }
+    }
+}
+
+@SuppressLint("ViewConstructor")
+private class SearchEditText(
+    context: Context,
+    private val onPreImeBack: () -> Unit,
+) : EditText(context) {
+    override fun onKeyPreIme(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK && event != null) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                return true
+            }
+            if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) {
+                onPreImeBack()
+                return true
+            }
+        }
+        return super.onKeyPreIme(keyCode, event)
+    }
+}
+
+@SuppressLint("ViewConstructor")
+private class OverlayFrameContainer(
+    context: Context,
+    private val onOverlayBackPressed: () -> Boolean,
+    private val onImeBottomInsetChanged: (topInsetPx: Int, bottomInsetPx: Int) -> Unit,
+) : FrameLayout(context) {
+    private val api33Bridge: BackInvokedBridge? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Api33BackInvokedBridge(this) { onOverlayBackPressed() }
+        } else {
+            null
+        }
+    private var desiredBackIntercept: Boolean = false
+
+    init {
+        setOnApplyWindowInsetsListener { _, insets ->
+            val imeBottom = insets.getInsets(WindowInsets.Type.ime()).bottom
+            val sysBars = insets.getInsets(WindowInsets.Type.systemBars())
+            onImeBottomInsetChanged(sysBars.top, max(imeBottom, sysBars.bottom))
+            insets
+        }
+    }
+
+    fun setBackCallbackDesired(desired: Boolean) {
+        desiredBackIntercept = desired
+        if (isAttachedToWindow) {
+            api33Bridge?.setActive(desired)
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        requestApplyInsets()
+        if (desiredBackIntercept) {
+            api33Bridge?.setActive(true)
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        api33Bridge?.setActive(false)
+        super.onDetachedFromWindow()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (desiredBackIntercept && event.keyCode == KeyEvent.KEYCODE_BACK) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                return true
+            }
+            if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) {
+                if (onOverlayBackPressed()) {
+                    return true
+                }
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+}
+
+@SuppressLint("ViewConstructor", "ClickableViewAccessibility")
+private class QuickSearchResultsView(
+    context: Context,
+    private val iconPackRepoProvider: () -> IconPackRepository<Bitmap>?,
+    private val coroutineScope: CoroutineScope,
+    private val onAppClicked: (SwitcherItemModel) -> Unit,
+) : View(context) {
+    private val density: Float
+        get() = resources.displayMetrics.density.let { if (it.isFinite() && it > 0f) it else 1f }
+
+    private var results: List<LaunchableAppInfo> = emptyList()
+    private val resultBitmaps = arrayOfNulls<Bitmap>(MAX_RESULTS)
+    private val requestedKeys = HashSet<AppProfileKey>(MAX_RESULTS)
+    private var scrollOffsetPx: Float = 0f
+    private var downY: Float = 0f
+    private var lastY: Float = 0f
+    private var dragging: Boolean = false
+    private var downRowIdx: Int = -1
+    private var emptyMessage: String =
+        runCatching { context.getString(R.string.quick_search_empty) }.getOrDefault("No matching apps")
+    private var workBadgeLabel: String =
+        runCatching { context.getString(R.string.quick_search_work_badge) }.getOrDefault("Work")
+
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val labelPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.LEFT }
+    private val chipPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
+    private val monoPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        isFakeBoldText = true
+    }
+    private val iconSrcRect = Rect()
+    private val iconDstRect = RectF()
+    private val chipRect = RectF()
+
+    private val textColor: Int
+        get() {
+            val night = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                Configuration.UI_MODE_NIGHT_YES
+            return if (night) 0xFFE2E2E6.toInt() else 0xFF1A1C1E.toInt()
+        }
+
+    private val mutedColor: Int
+        get() {
+            val night = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                Configuration.UI_MODE_NIGHT_YES
+            return if (night) 0xFFC4C6D0.toInt() else 0xFF44474E.toInt()
+        }
+
+    private val chipBgColor: Int
+        get() {
+            val night = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                Configuration.UI_MODE_NIGHT_YES
+            return if (night) 0xFF00497D.toInt() else 0xFFD1E4FF.toInt()
+        }
+
+    fun setResults(newResults: List<LaunchableAppInfo>) {
+        val capped = if (newResults.size > MAX_RESULTS) newResults.subList(0, MAX_RESULTS) else newResults
+        results = capped
+        scrollOffsetPx = 0f
+        downRowIdx = -1
+        requestedKeys.clear()
+        refreshIconsFromCache()
+        requestLayout()
+        invalidate()
+    }
+
+    fun firstItemOrNull(): SwitcherItemModel? = results.firstOrNull()?.toSwitcherItem()
+
+    fun refreshIconsFromCache() {
+        val repo = iconPackRepoProvider()
+        val items = results
+        for (i in 0 until MAX_RESULTS) {
+            if (i < items.size) {
+                val app = items[i]
+                val cached = repo?.peekMemoryIcon(app.packageName, app.activityName, app.userId)
+                resultBitmaps[i] = cached?.bitmap
+                if (cached == null && repo != null && requestedKeys.add(app.profileKey)) {
+                    coroutineScope.launch {
+                        val resolved = runCatching {
+                            repo.resolveAppIcon(app.packageName, app.activityName, app.userId)
+                        }.getOrNull()
+                        if (resolved != null) {
+                            refreshBitmapsOnly()
+                            invalidate()
+                        }
+                    }
+                }
+            } else {
+                resultBitmaps[i] = null
+            }
+        }
+    }
+
+    private fun refreshBitmapsOnly() {
+        val repo = iconPackRepoProvider() ?: return
+        val items = results
+        for (i in items.indices) {
+            if (i >= MAX_RESULTS) break
+            val app = items[i]
+            resultBitmaps[i] = repo.peekMemoryIcon(app.packageName, app.activityName, app.userId)?.bitmap
+        }
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val d = density
+        val desiredRows = if (results.isEmpty()) 1 else results.size.coerceAtMost(8)
+        val desiredH = (desiredRows * ROW_HEIGHT_DP * d).roundToInt()
+        val maxH = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED) {
+            desiredH
+        } else {
+            MeasureSpec.getSize(heightMeasureSpec)
+        }
+        val finalH = minOf(desiredH, maxH).coerceAtLeast((ROW_HEIGHT_DP * d).roundToInt())
+        val finalW = MeasureSpec.getSize(widthMeasureSpec)
+        setMeasuredDimension(finalW, finalH)
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val d = density
+        val rowH = ROW_HEIGHT_DP * d
+        val maxScroll = (results.size * rowH - height).coerceAtLeast(0f)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downY = event.y
+                lastY = event.y
+                dragging = false
+                downRowIdx = ((event.y + scrollOffsetPx) / rowH).toInt().takeIf { it in results.indices } ?: -1
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dy = event.y - lastY
+                lastY = event.y
+                if (!dragging && abs(event.y - downY) > 8f * d) {
+                    dragging = true
+                    downRowIdx = -1
+                }
+                if (dragging && maxScroll > 0f) {
+                    scrollOffsetPx = (scrollOffsetPx - dy).coerceIn(0f, maxScroll)
+                    invalidate()
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                if (!dragging && downRowIdx in results.indices) {
+                    val idx = ((event.y + scrollOffsetPx) / rowH).toInt()
+                    if (idx == downRowIdx) {
+                        performClick()
+                        onAppClicked(results[idx].toSwitcherItem())
+                    }
+                }
+                dragging = false
+                downRowIdx = -1
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                dragging = false
+                downRowIdx = -1
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        return true
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        val d = density
+        val rowH = ROW_HEIGHT_DP * d
+
+        if (results.isEmpty()) {
+            labelPaint.color = mutedColor
+            labelPaint.textSize = 14f * d
+            labelPaint.textAlign = Paint.Align.CENTER
+            val baseOffset = -(labelPaint.ascent() + labelPaint.descent()) * 0.5f
+            canvas.drawText(emptyMessage, w * 0.5f, h * 0.5f + baseOffset, labelPaint)
+            labelPaint.textAlign = Paint.Align.LEFT
+            return
+        }
+
+        val iconSize = 36f * d
+        val iconLeft = 16f * d
+        val textLeft = iconLeft + iconSize + 14f * d
+        labelPaint.color = textColor
+        labelPaint.textSize = 15f * d
+        labelPaint.textAlign = Paint.Align.LEFT
+        val baseOffset = -(labelPaint.ascent() + labelPaint.descent()) * 0.5f
+
+        for (i in results.indices) {
+            if (i >= MAX_RESULTS) break
+            val top = i * rowH - scrollOffsetPx
+            val bottom = top + rowH
+            if (bottom <= 0f || top >= h) continue
+            val cy = (top + bottom) * 0.5f
+            val app = results[i]
+            val bmp = resultBitmaps[i]
+            if (bmp != null && !bmp.isRecycled) {
+                iconSrcRect.set(0, 0, bmp.width, bmp.height)
+                iconDstRect.set(iconLeft, cy - iconSize * 0.5f, iconLeft + iconSize, cy + iconSize * 0.5f)
+                canvas.drawBitmap(bmp, iconSrcRect, iconDstRect, bitmapPaint)
+            } else {
+                fillPaint.color = chipBgColor
+                canvas.drawCircle(iconLeft + iconSize * 0.5f, cy, iconSize * 0.5f, fillPaint)
+                monoPaint.color = textColor
+                monoPaint.textSize = 14f * d
+                val monoBase = -(monoPaint.ascent() + monoPaint.descent()) * 0.5f
+                val ch = app.label.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+                canvas.drawText(ch, iconLeft + iconSize * 0.5f, cy + monoBase, monoPaint)
+            }
+
+            var availTextW = (w - textLeft - 16f * d).coerceAtLeast(48f * d)
+            if (app.isWorkProfile) {
+                chipPaint.textSize = 11f * d
+                val chipW = chipPaint.measureText(workBadgeLabel) + 16f * d
+                val chipRight = w - 16f * d
+                val chipLeft = chipRight - chipW
+                chipRect.set(chipLeft, cy - 11f * d, chipRight, cy + 11f * d)
+                fillPaint.color = chipBgColor
+                canvas.drawRoundRect(chipRect, 11f * d, 11f * d, fillPaint)
+                chipPaint.color = textColor
+                val chipBase = -(chipPaint.ascent() + chipPaint.descent()) * 0.5f
+                canvas.drawText(workBadgeLabel, (chipLeft + chipRight) * 0.5f, cy + chipBase, chipPaint)
+                availTextW = (chipLeft - 10f * d - textLeft).coerceAtLeast(32f * d)
+            }
+            val ellipsized = TextUtils.ellipsize(app.label, labelPaint, availTextW, TextUtils.TruncateAt.END)
+            canvas.drawText(ellipsized, 0, ellipsized.length, textLeft, cy + baseOffset, labelPaint)
+        }
+    }
+
+    private fun LaunchableAppInfo.toSwitcherItem(): SwitcherItemModel = SwitcherItemModel(
+        packageName = packageName,
+        activityName = activityName,
+        label = label,
+        isPinned = false,
+        userId = userId,
+        isWorkProfile = isWorkProfile,
+    )
+
+    private companion object {
+        const val MAX_RESULTS: Int = 24
+        const val ROW_HEIGHT_DP: Float = 56f
+    }
+}
+
+@SuppressLint("ViewConstructor")
+private class QuickSearchOverlayPanel(
+    context: Context,
+    iconPackRepoProvider: () -> IconPackRepository<Bitmap>?,
+    coroutineScope: CoroutineScope,
+    private val onAppSelected: (SwitcherItemModel) -> Unit,
+    private val onDismissRequested: () -> Unit,
+) : LinearLayout(context) {
+    private val density: Float
+        get() = resources.displayMetrics.density.let { if (it.isFinite() && it > 0f) it else 1f }
+
+    private var catalog: List<LaunchableAppInfo> = emptyList()
+    private var mruKeys: List<AppProfileKey> = emptyList()
+    private var suppressWatcher: Boolean = false
+
+    private val searchEditText = SearchEditText(context, onPreImeBack = onDismissRequested)
+    private val clearButton = TextView(context)
+    private val resultsView = QuickSearchResultsView(
+        context = context,
+        iconPackRepoProvider = iconPackRepoProvider,
+        coroutineScope = coroutineScope,
+        onAppClicked = onAppSelected,
+    )
+    private val cardBackground = GradientDrawable()
+
+    init {
+        orientation = VERTICAL
+        isClickable = true
+        isFocusable = true
+        val d = density
+        refreshSurfaceColors()
+        background = cardBackground
+        elevation = 10f * d
+
+        val headerRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((16f * d).roundToInt(), (10f * d).roundToInt(), (10f * d).roundToInt(), (10f * d).roundToInt())
+        }
+
+        val hintText = runCatching { context.getString(R.string.quick_search_input_hint) }.getOrDefault("Search app…")
+        searchEditText.apply {
+            hint = hintText
+            background = null
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_SEARCH or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            addTextChangedListener(
+                object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                    override fun afterTextChanged(s: Editable?) {
+                        if (!suppressWatcher) {
+                            updateFilteredResults(s?.toString().orEmpty())
+                        }
+                    }
+                },
+            )
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEARCH || actionId == EditorInfo.IME_ACTION_DONE) {
+                    resultsView.firstItemOrNull()?.let(onAppSelected)
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        headerRow.addView(
+            searchEditText,
+            LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+
+        clearButton.apply {
+            text = "✕"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setPadding((10f * d).roundToInt(), (6f * d).roundToInt(), (10f * d).roundToInt(), (6f * d).roundToInt())
+            contentDescription = runCatching { context.getString(R.string.quick_search_clear_desc) }.getOrDefault("Clear")
+            setOnClickListener {
+                if (searchEditText.text.isNullOrEmpty()) {
+                    onDismissRequested()
+                } else {
+                    searchEditText.setText("")
+                }
+            }
+        }
+        headerRow.addView(
+            clearButton,
+            LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+        )
+
+        addView(
+            headerRow,
+            LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT),
+        )
+        addView(
+            resultsView,
+            LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f),
+        )
+    }
+
+    fun refreshSurfaceColors() {
+        val d = density
+        val night = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val bg = if (night) 0xFF1F2229.toInt() else 0xFFF5F7FC.toInt()
+        val stroke = if (night) 0xFF44474E.toInt() else 0xFFC4C6D0.toInt()
+        val fg = if (night) 0xFFE2E2E6.toInt() else 0xFF1A1C1E.toInt()
+        val hintFg = if (night) 0xFFC4C6D0.toInt() else 0xFF5F6368.toInt()
+        cardBackground.shape = GradientDrawable.RECTANGLE
+        cardBackground.cornerRadius = 24f * d
+        cardBackground.setColor(bg)
+        cardBackground.setStroke((1f * d).roundToInt().coerceAtLeast(1), stroke)
+        searchEditText.setTextColor(fg)
+        searchEditText.setHintTextColor(hintFg)
+        clearButton.setTextColor(hintFg)
+        resultsView.invalidate()
+    }
+
+    fun updateCatalog(newCatalog: List<LaunchableAppInfo>, newMruKeys: List<AppProfileKey>) {
+        catalog = newCatalog
+        mruKeys = newMruKeys
+        if (visibility == View.VISIBLE) {
+            updateFilteredResults(searchEditText.text?.toString().orEmpty())
+        }
+    }
+
+    fun showAndFocus(newCatalog: List<LaunchableAppInfo>, newMruKeys: List<AppProfileKey>) {
+        catalog = newCatalog
+        mruKeys = newMruKeys
+        refreshSurfaceColors()
+        suppressWatcher = true
+        searchEditText.setText("")
+        suppressWatcher = false
+        updateFilteredResults("")
+        visibility = View.VISIBLE
+        searchEditText.requestFocus()
+        searchEditText.post {
+            if (visibility == View.VISIBLE) {
+                searchEditText.requestFocus()
+                val imm = context.getSystemService(InputMethodManager::class.java)
+                imm?.showSoftInput(searchEditText, InputMethodManager.SHOW_IMPLICIT)
+            }
+        }
+    }
+
+    fun hideAndClearIme() {
+        val imm = context.getSystemService(InputMethodManager::class.java)
+        imm?.hideSoftInputFromWindow(searchEditText.windowToken, 0)
+        searchEditText.clearFocus()
+        suppressWatcher = true
+        searchEditText.setText("")
+        suppressWatcher = false
+        resultsView.setResults(emptyList())
+        visibility = View.GONE
+    }
+
+    private fun updateFilteredResults(query: String) {
+        val ranked = AppsCatalogFilter.rankQuickSearchResults(
+            catalog = catalog,
+            mruKeys = mruKeys,
+            query = query,
+            limit = 24,
+        )
+        resultsView.setResults(ranked)
+    }
+}
+
 /**
  * Hardware-accelerated TYPE_ACCESSIBILITY_OVERLAY implementation of [SwitcherRenderer]
- * enforcing fail-closed FLAG_NOT_TOUCHABLE semantics whenever Slidebar is not latched interactive.
+ * enforcing declarative focus/touch modes across Slidebar, Popover Back, and Quick Search IME.
  */
 internal class AndroidWindowSwitcherRenderer(
     private val service: AccessibilityService,
     private val iconPackRepoProvider: () -> IconPackRepository<Bitmap>?,
     private val coroutineScope: CoroutineScope,
     private val onErrorLogger: (String, Exception) -> Unit = { _, _ -> },
+    private val onOverlayBackPressedCallback: () -> Boolean = { false },
 ) : SwitcherRenderer {
 
     private val windowManager: WindowManager? by lazy {
         service.getSystemService(WindowManager::class.java)
     }
 
+    private val density: Float
+        get() = service.resources.displayMetrics.density.let { if (it.isFinite() && it > 0f) it else 1f }
+
+    @Volatile
+    private var launchableAppsCatalog: List<LaunchableAppInfo> = emptyList()
+
+    @Volatile
+    private var latestMruOrderKeys: List<AppProfileKey> = emptyList()
+
+    @Volatile
+    private var quickSearchOnAppSelected: (SwitcherItemModel) -> Unit = {}
+
+    @Volatile
+    private var quickSearchOnDismissRequested: () -> Unit = {}
+
+    @Volatile
+    var onBackPressedDelegate: () -> Boolean = onOverlayBackPressedCallback
+
     private val overlayView: SwitcherOverlayView = SwitcherOverlayView(
         context = service,
         iconPackRepoProvider = iconPackRepoProvider,
         coroutineScope = coroutineScope,
-        onVisualEffectsIdle = { syncWindowVisibilityAndAttachment() },
+        onVisualEffectsIdle = { syncOverlayWindowState() },
     )
+
+    private val quickSearchPanel: QuickSearchOverlayPanel = QuickSearchOverlayPanel(
+        context = service,
+        iconPackRepoProvider = iconPackRepoProvider,
+        coroutineScope = coroutineScope,
+        onAppSelected = { item -> quickSearchOnAppSelected(item) },
+        onDismissRequested = { quickSearchOnDismissRequested() },
+    ).apply {
+        visibility = View.GONE
+    }
+
+    private var imeTopInsetPx: Int = 0
+    private var imeBottomInsetPx: Int = 0
+
+    private val overlayContainer: OverlayFrameContainer = OverlayFrameContainer(
+        context = service,
+        onOverlayBackPressed = {
+            if (onBackPressedDelegate()) {
+                true
+            } else if (committedFocusMode == OverlayWindowFocusMode.IME_SEARCH_FOCUSABLE) {
+                quickSearchOnDismissRequested()
+                true
+            } else {
+                false
+            }
+        },
+        onImeBottomInsetChanged = { topPx, bottomPx ->
+            if (topPx != imeTopInsetPx || bottomPx != imeBottomInsetPx) {
+                imeTopInsetPx = topPx
+                imeBottomInsetPx = bottomPx
+                updateQuickSearchPanelMargins()
+            }
+        },
+    ).apply {
+        addView(
+            overlayView,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        val d = density
+        val maxW = minOf((380f * d).roundToInt(), (service.resources.displayMetrics.widthPixels - (32f * d).roundToInt()).coerceAtLeast((220f * d).roundToInt()))
+        addView(
+            quickSearchPanel,
+            FrameLayout.LayoutParams(
+                maxW,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM,
+            ).apply {
+                val hMargin = (16f * d).roundToInt()
+                val vMargin = (24f * d).roundToInt()
+                setMargins(hMargin, (48f * d).roundToInt(), hMargin, vMargin)
+            },
+        )
+    }
 
     @Volatile
     override var currentState: SwitcherRenderState = SwitcherRenderState()
         private set
 
+    private var latestViewport: SlidebarViewportSnapshot = SlidebarViewportSnapshot()
     private var committedParams: WindowManager.LayoutParams? = null
     private var isAttached: Boolean = false
-    private var isInteractive: Boolean = false
+    private var committedFocusMode: OverlayWindowFocusMode = OverlayWindowFocusMode.PASSIVE
+
+    private fun updateQuickSearchPanelMargins() {
+        val lp = quickSearchPanel.layoutParams as? FrameLayout.LayoutParams ?: return
+        val d = density
+        val screenH = service.resources.displayMetrics.heightPixels.coerceAtLeast(2)
+        val screenW = service.resources.displayMetrics.widthPixels.coerceAtLeast(2)
+        val hMargin = (16f * d).roundToInt()
+        val topMargin = imeTopInsetPx + (20f * d).roundToInt()
+        val bottomMargin = imeBottomInsetPx + (16f * d).roundToInt()
+        val maxPanelH = (screenH - topMargin - bottomMargin).coerceAtLeast((160f * d).roundToInt())
+        lp.width = minOf((380f * d).roundToInt(), (screenW - 2 * hMargin).coerceAtLeast((220f * d).roundToInt()))
+        lp.height = minOf((460f * d).roundToInt(), maxPanelH)
+        lp.setMargins(hMargin, topMargin, hMargin, bottomMargin)
+        quickSearchPanel.layoutParams = lp
+    }
+
+    override fun updateLaunchableAppsCatalog(apps: List<LaunchableAppInfo>) {
+        launchableAppsCatalog = apps
+        quickSearchPanel.updateCatalog(apps, latestMruOrderKeys)
+    }
+
+    override fun setQuickSearchCallbacks(
+        onAppSelected: (SwitcherItemModel) -> Unit,
+        onDismissRequested: () -> Unit,
+    ) {
+        quickSearchOnAppSelected = onAppSelected
+        quickSearchOnDismissRequested = onDismissRequested
+    }
 
     override fun render(state: SwitcherRenderState) {
         currentState = state
         overlayView.render(state)
-        syncWindowVisibilityAndAttachment()
+        syncOverlayWindowState()
     }
 
     override fun renderFrame(
@@ -2498,13 +3466,15 @@ internal class AndroidWindowSwitcherRenderer(
         viewport: SlidebarViewportSnapshot,
     ) {
         currentState = state
+        latestViewport = viewport
+        latestMruOrderKeys = state.items.asSequence().filter { !it.isPinned }.map { it.primaryProfileKey }.toList()
         overlayView.renderFrame(state, viewport)
-        syncWindowVisibilityAndAttachment()
+        syncOverlayWindowState()
     }
 
     override fun triggerQuickFlipFeedback(edge: EdgeSide, targetItem: SwitcherItemModel) {
         overlayView.triggerQuickFlipFeedback(edge, targetItem)
-        syncWindowVisibilityAndAttachment()
+        syncOverlayWindowState()
     }
 
     override fun applyVisualConfig(config: SwitcherConfig) {
@@ -2512,56 +3482,29 @@ internal class AndroidWindowSwitcherRenderer(
     }
 
     override fun setSlidebarViewportState(viewport: SlidebarViewportSnapshot) {
+        latestViewport = viewport
         overlayView.setSlidebarViewportState(viewport)
+        syncOverlayWindowState()
     }
 
     override fun renderDelegatedBack(state: DelegatedBackVisualState) {
         overlayView.renderDelegatedBack(state)
-        syncWindowVisibilityAndAttachment()
+        syncOverlayWindowState()
     }
 
     override fun triggerCloseUnsupportedFeedback(edge: EdgeSide, targetItem: SwitcherItemModel) {
         overlayView.triggerCloseUnsupportedFeedback(targetItem)
-        syncWindowVisibilityAndAttachment()
+        syncOverlayWindowState()
     }
 
     override fun setOverlayInteractive(interactive: Boolean) {
-        if (isInteractive == interactive && (!interactive || isAttached)) {
-            return
-        }
-        val wm = windowManager ?: run {
-            isInteractive = false
-            return
-        }
-        if (!isAttached) {
-            if (!interactive) {
-                isInteractive = false
-                return
+        if (!interactive) {
+            if (committedFocusMode == OverlayWindowFocusMode.IME_SEARCH_FOCUSABLE) {
+                quickSearchPanel.hideAndClearIme()
             }
-            val candidate = createLayoutParams(interactive = true)
-            overlayView.visibility = View.VISIBLE
-            try {
-                wm.addView(overlayView, candidate)
-                committedParams = candidate
-                isAttached = true
-                isInteractive = true
-            } catch (e: Exception) {
-                onErrorLogger("Failed adding interactive SwitcherOverlayView", e)
-                failClosedDetach(wm)
-            }
-            return
-        }
-
-        val candidate = createLayoutParams(interactive = interactive)
-        try {
-            wm.updateViewLayout(overlayView, candidate)
-            committedParams = candidate
-            isInteractive = interactive
-        } catch (e: Exception) {
-            onErrorLogger("Failed updating SwitcherOverlayView touchability ($interactive)", e)
-            if (!interactive) {
-                failClosedDetach(wm)
-            }
+            applyWindowFocusMode(OverlayWindowFocusMode.PASSIVE, keepVisibleIfActive = overlayView.hasActiveVisuals())
+        } else {
+            syncOverlayWindowState()
         }
     }
 
@@ -2571,23 +3514,36 @@ internal class AndroidWindowSwitcherRenderer(
 
     override fun dismiss() {
         currentState = SwitcherRenderState()
-        setOverlayInteractive(false)
+        latestViewport = SlidebarViewportSnapshot()
+        if (committedFocusMode == OverlayWindowFocusMode.IME_SEARCH_FOCUSABLE) {
+            quickSearchPanel.hideAndClearIme()
+        }
         overlayView.clearTransientState()
-        syncWindowVisibilityAndAttachment()
+        syncOverlayWindowState()
     }
 
     fun onIconPackGenerationChanged(generation: Long) {
         overlayView.onIconPackGenerationChanged(generation)
+        if (committedFocusMode == OverlayWindowFocusMode.IME_SEARCH_FOCUSABLE) {
+            quickSearchPanel.updateCatalog(launchableAppsCatalog, latestMruOrderKeys)
+        }
     }
 
     fun onConfigurationChanged() {
         overlayView.refreshThemePalette()
+        quickSearchPanel.refreshSurfaceColors()
+        updateQuickSearchPanelMargins()
     }
 
     fun teardown() {
         overlayView.setOverlayTouchListener(null)
+        quickSearchOnAppSelected = {}
+        quickSearchOnDismissRequested = {}
         currentState = SwitcherRenderState()
-        isInteractive = false
+        latestViewport = SlidebarViewportSnapshot()
+        quickSearchPanel.hideAndClearIme()
+        overlayContainer.setBackCallbackDesired(false)
+        committedFocusMode = OverlayWindowFocusMode.PASSIVE
         overlayView.clearTransientState()
         val wm = windowManager
         if (wm != null) {
@@ -2598,54 +3554,132 @@ internal class AndroidWindowSwitcherRenderer(
         }
     }
 
-    private fun syncWindowVisibilityAndAttachment() {
-        val wm = windowManager ?: return
-        val needsVisible = overlayView.hasActiveVisuals()
-        if (!needsVisible) {
-            if (isInteractive) {
-                setOverlayInteractive(false)
-            }
-            if (isAttached && overlayView.visibility != View.GONE) {
-                overlayView.visibility = View.GONE
+    private fun syncOverlayWindowState() {
+        val targetMode = deriveOverlayWindowFocusMode(currentState, latestViewport)
+        if (committedFocusMode == OverlayWindowFocusMode.IME_SEARCH_FOCUSABLE &&
+            targetMode != OverlayWindowFocusMode.IME_SEARCH_FOCUSABLE
+        ) {
+            quickSearchPanel.hideAndClearIme()
+        } else if (committedFocusMode != OverlayWindowFocusMode.IME_SEARCH_FOCUSABLE &&
+            targetMode == OverlayWindowFocusMode.IME_SEARCH_FOCUSABLE
+        ) {
+            updateQuickSearchPanelMargins()
+            quickSearchPanel.showAndFocus(launchableAppsCatalog, latestMruOrderKeys)
+        }
+
+        val needsVisible = targetMode != OverlayWindowFocusMode.PASSIVE || overlayView.hasActiveVisuals()
+        applyWindowFocusMode(targetMode, keepVisibleIfActive = needsVisible)
+    }
+
+    private fun applyWindowFocusMode(
+        targetMode: OverlayWindowFocusMode,
+        keepVisibleIfActive: Boolean,
+    ) {
+        val wm = windowManager ?: run {
+            committedFocusMode = OverlayWindowFocusMode.PASSIVE
+            overlayContainer.setBackCallbackDesired(false)
+            return
+        }
+        val wantBackIntercept = targetMode == OverlayWindowFocusMode.POPOVER_BACK_FOCUSABLE ||
+            targetMode == OverlayWindowFocusMode.IME_SEARCH_FOCUSABLE
+
+        if (!keepVisibleIfActive) {
+            overlayContainer.setBackCallbackDesired(false)
+            if (isAttached) {
+                if (committedFocusMode != OverlayWindowFocusMode.PASSIVE) {
+                    val passiveParams = createLayoutParams(OverlayWindowFocusMode.PASSIVE)
+                    runCatching { wm.updateViewLayout(overlayContainer, passiveParams) }
+                        .onFailure {
+                            onErrorLogger("Failed resetting SwitcherOverlayView to PASSIVE", it as? Exception ?: RuntimeException(it))
+                            failClosedDetach(wm)
+                            return
+                        }
+                    committedParams = passiveParams
+                    committedFocusMode = OverlayWindowFocusMode.PASSIVE
+                }
+                if (overlayContainer.visibility != View.GONE) {
+                    overlayContainer.visibility = View.GONE
+                }
             }
             return
         }
 
         if (!isAttached) {
-            val candidate = createLayoutParams(interactive = isInteractive)
-            overlayView.visibility = View.VISIBLE
+            val candidate = createLayoutParams(targetMode)
+            overlayContainer.visibility = View.VISIBLE
             try {
-                wm.addView(overlayView, candidate)
+                wm.addView(overlayContainer, candidate)
                 committedParams = candidate
                 isAttached = true
+                committedFocusMode = targetMode
+                overlayContainer.setBackCallbackDesired(wantBackIntercept)
             } catch (e: Exception) {
                 onErrorLogger("Failed attaching SwitcherOverlayView", e)
                 failClosedDetach(wm)
             }
-        } else if (overlayView.visibility != View.VISIBLE) {
-            overlayView.visibility = View.VISIBLE
+            return
+        }
+
+        if (committedFocusMode != targetMode) {
+            val candidate = createLayoutParams(targetMode)
+            try {
+                wm.updateViewLayout(overlayContainer, candidate)
+                committedParams = candidate
+                committedFocusMode = targetMode
+                overlayContainer.setBackCallbackDesired(wantBackIntercept)
+            } catch (e: Exception) {
+                onErrorLogger("Failed updating SwitcherOverlayView mode=$targetMode", e)
+                failClosedDetach(wm)
+                return
+            }
+        } else {
+            overlayContainer.setBackCallbackDesired(wantBackIntercept)
+        }
+
+        if (overlayContainer.visibility != View.VISIBLE) {
+            overlayContainer.visibility = View.VISIBLE
         }
     }
 
     private fun failClosedDetach(wm: WindowManager) {
-        overlayView.visibility = View.GONE
+        overlayContainer.setBackCallbackDesired(false)
+        overlayContainer.visibility = View.GONE
         if (isAttached) {
-            runCatching { wm.removeViewImmediate(overlayView) }
+            runCatching { wm.removeViewImmediate(overlayContainer) }
         }
         isAttached = false
         committedParams = null
-        isInteractive = false
+        committedFocusMode = OverlayWindowFocusMode.PASSIVE
     }
 
     @SuppressLint("RtlHardcoded")
-    private fun createLayoutParams(interactive: Boolean): WindowManager.LayoutParams {
-        val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-        val flags = if (interactive) {
-            baseFlags
+    private fun createLayoutParams(focusMode: OverlayWindowFocusMode): WindowManager.LayoutParams {
+        val flags = when (focusMode) {
+            OverlayWindowFocusMode.PASSIVE ->
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+
+            OverlayWindowFocusMode.TOUCH_INTERACTIVE ->
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+
+            OverlayWindowFocusMode.POPOVER_BACK_FOCUSABLE ->
+                WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+
+            OverlayWindowFocusMode.IME_SEARCH_FOCUSABLE ->
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+        }
+        val softInput = if (focusMode == OverlayWindowFocusMode.IME_SEARCH_FOCUSABLE) {
+            WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE or
+                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
         } else {
-            baseFlags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED
         }
         return WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -2655,6 +3689,7 @@ internal class AndroidWindowSwitcherRenderer(
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.LEFT
+            softInputMode = softInput
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
             setFitInsetsTypes(0)
         }

@@ -12,10 +12,13 @@ import android.content.res.XmlResourceParser
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.drawable.AdaptiveIconDrawable
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
@@ -33,6 +36,7 @@ import com.switchr.app.service.SwitchrAccessibilityService
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -219,6 +223,217 @@ internal object AndroidDrawableRasterizer {
             heightPx = targetSizePx,
             argbPixels = pixels,
         )
+    }
+}
+
+internal object AdaptiveIconShapeMasker {
+    fun toAndroidPath(
+        spec: IconShapeSpec,
+        targetSizePx: Int,
+    ): Path {
+        val s = targetSizePx.toFloat()
+        val path = Path()
+        for (cmd in IconShapeGeometryGenerator.generateNormalizedCommands(spec)) {
+            when (cmd) {
+                is NormalizedPathCommand.MoveTo -> path.moveTo(cmd.x * s, cmd.y * s)
+                is NormalizedPathCommand.LineTo -> path.lineTo(cmd.x * s, cmd.y * s)
+                is NormalizedPathCommand.CubicTo -> path.cubicTo(
+                    cmd.x1 * s,
+                    cmd.y1 * s,
+                    cmd.x2 * s,
+                    cmd.y2 * s,
+                    cmd.x3 * s,
+                    cmd.y3 * s,
+                )
+                NormalizedPathCommand.Close -> path.close()
+            }
+        }
+        return path
+    }
+
+    fun clipBitmapToShape(
+        srcBitmap: Bitmap,
+        targetSizePx: Int,
+        iconShape: IconShapeSpec,
+    ): RawBitmapData<Bitmap>? {
+        if (targetSizePx <= 0) return null
+        val outBitmap = Bitmap.createBitmap(targetSizePx, targetSizePx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(outBitmap)
+        val dstRect = Rect(0, 0, targetSizePx, targetSizePx)
+        canvas.drawBitmap(
+            srcBitmap,
+            null,
+            dstRect,
+            Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG),
+        )
+        val maskBitmap = Bitmap.createBitmap(targetSizePx, targetSizePx, Bitmap.Config.ARGB_8888)
+        val maskCanvas = Canvas(maskBitmap)
+        val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            style = Paint.Style.FILL
+        }
+        maskCanvas.drawPath(toAndroidPath(iconShape, targetSizePx), maskPaint)
+        val dstInPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+        }
+        canvas.drawBitmap(maskBitmap, 0f, 0f, dstInPaint)
+        maskBitmap.recycle()
+        val pixels = IntArray(targetSizePx * targetSizePx)
+        outBitmap.getPixels(pixels, 0, targetSizePx, 0, 0, targetSizePx, targetSizePx)
+        return RawBitmapData(
+            bitmap = outBitmap,
+            widthPx = targetSizePx,
+            heightPx = targetSizePx,
+            argbPixels = pixels,
+        )
+    }
+
+    fun rasterizeAdaptive(
+        drawable: AdaptiveIconDrawable,
+        targetSizePx: Int,
+        iconShape: IconShapeSpec,
+        applyShapeMask: Boolean,
+    ): RawBitmapData<Bitmap>? {
+        if (targetSizePx <= 0) return null
+        val working = (drawable.constantState?.newDrawable()?.mutate() ?: drawable.mutate()) as? AdaptiveIconDrawable
+            ?: return AndroidDrawableRasterizer.rasterize(drawable, targetSizePx)
+        val bg = working.background
+        val fg = working.foreground
+        if (bg == null && fg == null) {
+            val raw = AndroidDrawableRasterizer.rasterize(working, targetSizePx) ?: return null
+            return if (applyShapeMask) {
+                val clipped = clipBitmapToShape(raw.bitmap, targetSizePx, iconShape)
+                if (clipped != null) {
+                    raw.bitmap.recycle()
+                    clipped
+                } else {
+                    raw
+                }
+            } else {
+                raw
+            }
+        }
+
+        val insetFraction = AdaptiveIconDrawable.getExtraInsetFraction()
+        val marginPx = (targetSizePx * insetFraction).roundToInt().coerceAtLeast(0)
+        val unmaskedBitmap = Bitmap.createBitmap(targetSizePx, targetSizePx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(unmaskedBitmap)
+        val layerLeft = -marginPx
+        val layerTop = -marginPx
+        val layerRight = targetSizePx + marginPx
+        val layerBottom = targetSizePx + marginPx
+        bg?.let {
+            it.setBounds(layerLeft, layerTop, layerRight, layerBottom)
+            it.draw(canvas)
+        }
+        fg?.let {
+            it.setBounds(layerLeft, layerTop, layerRight, layerBottom)
+            it.draw(canvas)
+        }
+        if (!applyShapeMask) {
+            val pixels = IntArray(targetSizePx * targetSizePx)
+            unmaskedBitmap.getPixels(pixels, 0, targetSizePx, 0, 0, targetSizePx, targetSizePx)
+            return RawBitmapData(unmaskedBitmap, targetSizePx, targetSizePx, pixels)
+        }
+        val clipped = clipBitmapToShape(unmaskedBitmap, targetSizePx, iconShape)
+        if (clipped != null) {
+            unmaskedBitmap.recycle()
+            return clipped
+        }
+        val pixels = IntArray(targetSizePx * targetSizePx)
+        unmaskedBitmap.getPixels(pixels, 0, targetSizePx, 0, 0, targetSizePx, targetSizePx)
+        return RawBitmapData(unmaskedBitmap, targetSizePx, targetSizePx, pixels)
+    }
+}
+
+internal object LegacyIconReshaper {
+    private const val FULL_BLEED_PERIMETER_THRESHOLD = 0.92f
+    private const val OPAQUE_ALPHA_THRESHOLD = 240
+    private const val GLYPH_INSET_SCALE = 0.68f
+    private const val DEFAULT_LIGHT_PLATE_ARGB = 0xFFF3F4F9.toInt()
+    private const val DARK_PLATE_ARGB = 0xFF262A33.toInt()
+
+    fun reshape(
+        raw: RawBitmapData<Bitmap>,
+        iconShape: IconShapeSpec,
+        legacyReshapeMode: LegacyIconReshapeMode,
+    ): RawBitmapData<Bitmap> {
+        if (legacyReshapeMode == LegacyIconReshapeMode.OFF) return raw
+        val sizePx = raw.widthPx.coerceAtLeast(raw.heightPx)
+        if (sizePx <= 0) return raw
+
+        if (isPerimeterFullBleed(raw.widthPx, raw.heightPx, raw.argbPixels)) {
+            return AdaptiveIconShapeMasker.clipBitmapToShape(raw.bitmap, sizePx, iconShape) ?: raw
+        }
+
+        val plateColor = pickContrastingPlateColor(raw.argbPixels)
+        val platedBitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(platedBitmap)
+        canvas.drawColor(plateColor)
+        val glyphSize = sizePx * GLYPH_INSET_SCALE
+        val offset = (sizePx - glyphSize) * 0.5f
+        val dstRect = RectF(offset, offset, offset + glyphSize, offset + glyphSize)
+        canvas.drawBitmap(
+            raw.bitmap,
+            null,
+            dstRect,
+            Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG),
+        )
+        val clipped = AdaptiveIconShapeMasker.clipBitmapToShape(platedBitmap, sizePx, iconShape)
+        if (clipped != null) {
+            platedBitmap.recycle()
+            return clipped
+        }
+        val pixels = IntArray(sizePx * sizePx)
+        platedBitmap.getPixels(pixels, 0, sizePx, 0, 0, sizePx, sizePx)
+        return RawBitmapData(platedBitmap, sizePx, sizePx, pixels)
+    }
+
+    private fun isPerimeterFullBleed(
+        width: Int,
+        height: Int,
+        pixels: IntArray,
+    ): Boolean {
+        if (width <= 0 || height <= 0 || pixels.size < width * height) return false
+        val inset = if (width >= 16 && height >= 16) 1 else 0
+        val top = inset
+        val bottom = height - 1 - inset
+        val left = inset
+        val right = width - 1 - inset
+        var total = 0
+        var opaque = 0
+        for (x in left..right) {
+            total += 2
+            if ((pixels[top * width + x] ushr 24) >= OPAQUE_ALPHA_THRESHOLD) opaque++
+            if ((pixels[bottom * width + x] ushr 24) >= OPAQUE_ALPHA_THRESHOLD) opaque++
+        }
+        for (y in (top + 1) until bottom) {
+            total += 2
+            if ((pixels[y * width + left] ushr 24) >= OPAQUE_ALPHA_THRESHOLD) opaque++
+            if ((pixels[y * width + right] ushr 24) >= OPAQUE_ALPHA_THRESHOLD) opaque++
+        }
+        return total > 0 && (opaque.toFloat() / total.toFloat()) >= FULL_BLEED_PERIMETER_THRESHOLD
+    }
+
+    private fun pickContrastingPlateColor(pixels: IntArray): Int {
+        var rSum = 0L
+        var gSum = 0L
+        var bSum = 0L
+        var count = 0L
+        for (argb in pixels) {
+            val alpha = argb ushr 24
+            if (alpha < 200) continue
+            rSum += (argb ushr 16) and 0xFF
+            gSum += (argb ushr 8) and 0xFF
+            bSum += argb and 0xFF
+            count++
+        }
+        if (count == 0L) return DEFAULT_LIGHT_PLATE_ARGB
+        val avgR = (rSum / count).toFloat() / 255f
+        val avgG = (gSum / count).toFloat() / 255f
+        val avgB = (bSum / count).toFloat() / 255f
+        val luminance = 0.2126f * avgR + 0.7152f * avgG + 0.0722f * avgB
+        return if (luminance >= 0.84f) DARK_PLATE_ARGB else DEFAULT_LIGHT_PLATE_ARGB
     }
 }
 
@@ -481,6 +696,20 @@ internal class AndroidExternalIconPackGateway(
         packPackageName: String,
         drawableName: String,
         targetSizePx: Int,
+    ): RawBitmapData<Bitmap>? = loadPackDrawable(
+        packPackageName = packPackageName,
+        drawableName = drawableName,
+        targetSizePx = targetSizePx,
+        iconShape = IconShapeSpec.DEFAULT,
+        legacyReshapeMode = LegacyIconReshapeMode.OFF,
+    )
+
+    override fun loadPackDrawable(
+        packPackageName: String,
+        drawableName: String,
+        targetSizePx: Int,
+        iconShape: IconShapeSpec,
+        legacyReshapeMode: LegacyIconReshapeMode,
     ): RawBitmapData<Bitmap>? {
         val safeName = ComponentInfoParser.normalizeDrawableIdentifier(drawableName) ?: return null
         val res = getPackResources(packPackageName) ?: return null
@@ -492,7 +721,20 @@ internal class AndroidExternalIconPackGateway(
                 ?: res.getDrawable(resId, null)
         }.getOrNull() ?: return null
 
-        return AndroidDrawableRasterizer.rasterize(drawable, targetSizePx)
+        if (drawable is AdaptiveIconDrawable) {
+            return AdaptiveIconShapeMasker.rasterizeAdaptive(
+                drawable = drawable,
+                targetSizePx = targetSizePx,
+                iconShape = iconShape,
+                applyShapeMask = true,
+            )
+        }
+        val raw = AndroidDrawableRasterizer.rasterize(drawable, targetSizePx) ?: return null
+        return if (legacyReshapeMode == LegacyIconReshapeMode.ALWAYS) {
+            LegacyIconReshaper.reshape(raw, iconShape, legacyReshapeMode)
+        } else {
+            raw
+        }
     }
 
     private fun getPackResources(packPackageName: String): Resources? = runCatching {
@@ -564,6 +806,10 @@ internal class AndroidSystemAppIconGateway(
         preferMonochrome = preferMonochrome,
         monochromePalette = monochromePalette,
         userId = AndroidUserHandleBridge.myUserId(),
+        iconShape = IconShapeSpec.DEFAULT,
+        legacyReshapeMode = LegacyIconReshapeMode.OFF,
+        applyIconShape = true,
+        applyUserBadge = true,
     )
 
     override fun loadSystemAppIcon(
@@ -573,12 +819,37 @@ internal class AndroidSystemAppIconGateway(
         preferMonochrome: Boolean,
         monochromePalette: MonochromePalette?,
         userId: Int,
+    ): RawBitmapData<Bitmap>? = loadSystemAppIcon(
+        packageName = packageName,
+        activityName = activityName,
+        targetSizePx = targetSizePx,
+        preferMonochrome = preferMonochrome,
+        monochromePalette = monochromePalette,
+        userId = userId,
+        iconShape = IconShapeSpec.DEFAULT,
+        legacyReshapeMode = LegacyIconReshapeMode.OFF,
+        applyIconShape = true,
+        applyUserBadge = true,
+    )
+
+    override fun loadSystemAppIcon(
+        packageName: String,
+        activityName: String?,
+        targetSizePx: Int,
+        preferMonochrome: Boolean,
+        monochromePalette: MonochromePalette?,
+        userId: Int,
+        iconShape: IconShapeSpec,
+        legacyReshapeMode: LegacyIconReshapeMode,
+        applyIconShape: Boolean,
+        applyUserBadge: Boolean,
     ): RawBitmapData<Bitmap>? {
         val pm = runCatching { appContext.packageManager }.getOrNull() ?: return null
         val normComp = ComponentInfoParser.normalizeComponentOrNull(packageName, activityName)
         val myUserId = AndroidUserHandleBridge.myUserId()
 
-        if (userId != myUserId) {
+        var alreadyBadged = false
+        val baseDrawable: Drawable = if (userId != myUserId) {
             val targetHandle = AndroidUserHandleBridge.findUserHandle(appContext, userId) ?: return null
             val launcherApps = runCatching {
                 appContext.getSystemService(LauncherApps::class.java)
@@ -594,30 +865,57 @@ internal class AndroidSystemAppIconGateway(
             } ?: return null
 
             val unbadged = runCatching { chosen.getIcon(DisplayMetrics.DENSITY_XXXHIGH) }.getOrNull()
-            val drawable = if (unbadged != null) {
-                val styled = maybeApplyMonochrome(unbadged, preferMonochrome, monochromePalette)
-                runCatching { pm.getUserBadgedIcon(styled, targetHandle) }.getOrNull()
-                    ?: runCatching { chosen.getBadgedIcon(DisplayMetrics.DENSITY_XXXHIGH) }.getOrNull()
-                    ?: styled
+            if (unbadged != null) {
+                unbadged
             } else {
+                alreadyBadged = true
                 runCatching { chosen.getBadgedIcon(DisplayMetrics.DENSITY_XXXHIGH) }.getOrNull() ?: return null
             }
-            return AndroidDrawableRasterizer.rasterize(drawable, targetSizePx)
+        } else {
+            runCatching {
+                if (normComp != null) {
+                    pm.getActivityIcon(ComponentName(normComp.packageName, normComp.className))
+                } else {
+                    pm.getApplicationIcon(packageName)
+                }
+            }.getOrElse {
+                runCatching { pm.getApplicationIcon(packageName) }.getOrNull()
+            } ?: return null
         }
 
-        val rawDrawable: Drawable = runCatching {
-            if (normComp != null) {
-                pm.getActivityIcon(ComponentName(normComp.packageName, normComp.className))
+        val styled = maybeApplyMonochrome(baseDrawable, preferMonochrome, monochromePalette)
+        val shapedRaw = if (styled is AdaptiveIconDrawable) {
+            AdaptiveIconShapeMasker.rasterizeAdaptive(
+                drawable = styled,
+                targetSizePx = targetSizePx,
+                iconShape = iconShape,
+                applyShapeMask = applyIconShape,
+            ) ?: return null
+        } else {
+            val raw = AndroidDrawableRasterizer.rasterize(styled, targetSizePx) ?: return null
+            if (applyIconShape && !alreadyBadged) {
+                LegacyIconReshaper.reshape(raw, iconShape, legacyReshapeMode)
             } else {
-                pm.getApplicationIcon(packageName)
+                raw
             }
-        }.getOrElse {
-            runCatching { pm.getApplicationIcon(packageName) }.getOrNull()
-        } ?: return null
+        }
 
-        val themedOrBaseDrawable = maybeApplyMonochrome(rawDrawable, preferMonochrome, monochromePalette)
-        return AndroidDrawableRasterizer.rasterize(themedOrBaseDrawable, targetSizePx)
+        return if (applyUserBadge && !alreadyBadged) {
+            applyUserBadgeIfNeeded(shapedRaw, userId)
+        } else {
+            shapedRaw
+        }
     }
+
+    override fun reshapePackComposedIcon(
+        raw: RawBitmapData<Bitmap>,
+        iconShape: IconShapeSpec,
+        legacyReshapeMode: LegacyIconReshapeMode,
+    ): RawBitmapData<Bitmap> = LegacyIconReshaper.reshape(
+        raw = raw,
+        iconShape = iconShape,
+        legacyReshapeMode = legacyReshapeMode,
+    )
 
     override fun applyUserBadgeIfNeeded(
         raw: RawBitmapData<Bitmap>,

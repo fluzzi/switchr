@@ -31,6 +31,7 @@ data class ObservedWindow(
     val bounds: ScreenRect,
     val layer: Int = 0,
     val isActive: Boolean = false,
+    val isInPictureInPicture: Boolean = false,
 )
 
 data class WindowEnvironmentSnapshot(
@@ -105,6 +106,52 @@ object WindowSnapshotAnalyzer {
         }
         if (bestActive != null) return bestActive
         return if (appCount == 1) soleInactive else null
+    }
+
+    /**
+     * Detects active split-screen multi-window from window metadata while ignoring PiP windows
+     * and small floating overlays (< 15% of screen area) as well as stacked full-overlap dialogs.
+     */
+    fun isSplitScreenMultiWindowActive(
+        screenBounds: ScreenRect,
+        windows: List<ObservedWindow>,
+    ): Boolean {
+        if (screenBounds.width < 2 || screenBounds.height < 2) return false
+        val screenArea = screenBounds.width.toLong() * screenBounds.height.toLong()
+        if (screenArea <= 0L) return false
+
+        val candidateBounds = ArrayList<ScreenRect>(4)
+        val candidateAreas = ArrayList<Long>(4)
+        for (i in 0 until windows.size) {
+            val w = windows[i]
+            if (w.kind != WindowKind.APPLICATION || w.isInPictureInPicture || w.id < 0) continue
+            val clipped = w.bounds.intersect(screenBounds) ?: continue
+            val area = clipped.width.toLong() * clipped.height.toLong()
+            if (area * 100L >= screenArea * 15L) {
+                candidateBounds += clipped
+                candidateAreas += area
+            }
+        }
+        if (candidateBounds.size < 2) return false
+        for (i in 0 until candidateBounds.size) {
+            val a = candidateBounds[i]
+            val areaA = candidateAreas[i]
+            for (j in i + 1 until candidateBounds.size) {
+                val b = candidateBounds[j]
+                val areaB = candidateAreas[j]
+                val overlap = a.intersect(b)
+                val overlapArea = if (overlap != null) {
+                    overlap.width.toLong() * overlap.height.toLong()
+                } else {
+                    0L
+                }
+                val smallerArea = minOf(areaA, areaB)
+                if (overlapArea * 2L < smallerArea) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     fun analyze(

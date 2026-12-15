@@ -228,6 +228,29 @@ class ManifestSecurityTest {
             "missing BIND_ACCESSIBILITY_SERVICE",
         )
         assertManifestRejected(
+            validManifest.replace(
+                """android:name=".service.SwitchrNotificationListenerService"
+            android:exported="true"""",
+                """android:name=".service.SwitchrNotificationListenerService"
+            android:exported="false"""",
+            ),
+            "notification listener exported=false",
+        )
+        assertManifestRejected(
+            validManifest.replace(
+                """android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"""",
+                "",
+            ),
+            "missing BIND_NOTIFICATION_LISTENER_SERVICE",
+        )
+        assertManifestRejected(
+            validManifest.replace(
+                "android.service.notification.NotificationListenerService",
+                "com.evil.FakeNotificationListener",
+            ),
+            "missing NotificationListenerService intent-filter",
+        )
+        assertManifestRejected(
             validManifest.replace("moe.shizuku.privileged.api", "com.evil.shizuku"),
             "missing Shizuku manager package query",
         )
@@ -458,6 +481,30 @@ class ManifestSecurityTest {
                 androidAttr(meta, "resource") == "@xml/switchr_accessibility_service"
         }
         assertTrue("$label SwitchrAccessibilityService missing @xml/switchr_accessibility_service meta-data", hasA11yMeta)
+
+        val notificationListenerService = elementsByTag(doc, "service").firstOrNull { el ->
+            val name = androidAttr(el, "name")
+            name == ".service.SwitchrNotificationListenerService" ||
+                name == "com.switchr.app.service.SwitchrNotificationListenerService"
+        } ?: throw AssertionError("$label missing SwitchrNotificationListenerService declaration")
+
+        assertTrue(
+            "$label SwitchrNotificationListenerService must have exported=\"true\"",
+            androidAttr(notificationListenerService, "exported") == "true",
+        )
+        assertTrue(
+            "$label SwitchrNotificationListenerService must require BIND_NOTIFICATION_LISTENER_SERVICE",
+            androidAttr(notificationListenerService, "permission") == "android.permission.BIND_NOTIFICATION_LISTENER_SERVICE",
+        )
+        val hasNotificationListenerIntent = childElements(notificationListenerService, "intent-filter").any { filter ->
+            childElements(filter, "action").any {
+                androidAttr(it, "name") == "android.service.notification.NotificationListenerService"
+            }
+        }
+        assertTrue(
+            "$label SwitchrNotificationListenerService missing NotificationListenerService intent-filter",
+            hasNotificationListenerIntent,
+        )
 
         val shizukuProvider = elementsByTag(doc, "provider").firstOrNull { el ->
             androidAttr(el, "name") == "rikka.shizuku.ShizukuProvider"

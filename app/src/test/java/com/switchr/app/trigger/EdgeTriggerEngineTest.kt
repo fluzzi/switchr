@@ -2303,4 +2303,51 @@ class EdgeTriggerEngineTest {
         assertEquals(chromePkg, chromeTabRes.packageName)
         assertEquals(WindowSnapshotAnalyzer.REASON_ACCEPTED_APP, chromeTabRes.reason)
     }
+
+    @Test
+    fun splitScreenMultiWindowDetectionIgnoresPipSmallOverlaysAndStackedDialogs() {
+        val portrait = ScreenRect(0, 0, 1080, 2424)
+        // True split-screen top + bottom
+        val splitTop = ObservedWindow(10, WindowKind.APPLICATION, ScreenRect(0, 0, 1080, 1200), isActive = true)
+        val splitBottom = ObservedWindow(11, WindowKind.APPLICATION, ScreenRect(0, 1224, 1080, 2424), isActive = false)
+        assertTrue(WindowSnapshotAnalyzer.isSplitScreenMultiWindowActive(portrait, listOf(splitTop, splitBottom)))
+
+        // Counterexample 1: second APPLICATION window is Picture-in-Picture -> NOT split-screen!
+        val fullApp = ObservedWindow(20, WindowKind.APPLICATION, portrait, isActive = true)
+        val pipWin = ObservedWindow(
+            id = 21,
+            kind = WindowKind.APPLICATION,
+            bounds = ScreenRect(520, 1300, 1060, 2150), // >15% area if counted, but PiP flag must exclude it
+            isActive = false,
+            isInPictureInPicture = true,
+        )
+        assertFalse(WindowSnapshotAnalyzer.isSplitScreenMultiWindowActive(portrait, listOf(fullApp, pipWin)))
+
+        // Counterexample 2: small floating app window < 15% of screen area -> NOT split-screen!
+        val smallOverlay = ObservedWindow(
+            id = 22,
+            kind = WindowKind.APPLICATION,
+            bounds = ScreenRect(800, 300, 1060, 700),
+            isActive = false,
+            isInPictureInPicture = false,
+        )
+        assertFalse(WindowSnapshotAnalyzer.isSplitScreenMultiWindowActive(portrait, listOf(fullApp, smallOverlay)))
+
+        // Counterexample 3: stacked dialog/sheet overlapping >= 50% of base app -> NOT split-screen!
+        val stackedDialog = ObservedWindow(
+            id = 23,
+            kind = WindowKind.APPLICATION,
+            bounds = ScreenRect(40, 200, 1040, 2200),
+            isActive = true,
+        )
+        assertFalse(WindowSnapshotAnalyzer.isSplitScreenMultiWindowActive(portrait, listOf(fullApp, stackedDialog)))
+
+        // Counterexample 4: large IME window alongside 1 APPLICATION window -> NOT split-screen!
+        val imeWindow = ObservedWindow(
+            id = 24,
+            kind = WindowKind.INPUT_METHOD,
+            bounds = ScreenRect(0, 1450, 1080, 2424),
+        )
+        assertFalse(WindowSnapshotAnalyzer.isSplitScreenMultiWindowActive(portrait, listOf(fullApp, imeWindow)))
+    }
 }

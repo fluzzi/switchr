@@ -290,12 +290,28 @@ sealed interface CloseAppResult {
     data class FailedSafe(val packageName: String, val reason: String) : CloseAppResult
 }
 
+data class AppPairPrivilegedLaunchResult(
+    val primaryResult: LaunchAppResult,
+    val secondaryResult: LaunchAppResult,
+    val splitConfirmed: Boolean,
+)
+
 /**
  * Abstraction separating standard Android package launching from optional Shizuku capabilities (4A-4C).
  */
 interface PrivilegedController {
     val capabilityState: PrivilegedCapabilityState
     val isForceCloseSupported: Boolean
+
+    fun tryLaunchAppPairPrivileged(
+        primaryPackageName: String,
+        primaryActivityName: String? = null,
+        primaryUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+        secondaryPackageName: String,
+        secondaryActivityName: String? = null,
+        secondaryUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+        transitionMode: AppLaunchTransitionMode = AppLaunchTransitionMode.SYSTEM_DEFAULT,
+    ): AppPairPrivilegedLaunchResult? = null
 
     fun launchApp(packageName: String): LaunchAppResult
 

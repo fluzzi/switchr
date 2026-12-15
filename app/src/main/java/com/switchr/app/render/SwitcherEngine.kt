@@ -2,12 +2,15 @@ package com.switchr.app.render
 
 import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.EdgeSide
+import com.switchr.app.model.SwitcherItemIdentityKey
 import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.model.SwitcherMode
 import com.switchr.app.model.SwitcherRenderState
 import com.switchr.app.mru.AppSwitcherActionCoordinator
+import com.switchr.app.mru.LaunchableAppInfo
 import com.switchr.app.mru.MruListCombiner
 import com.switchr.app.mru.MruRuntimeSnapshot
+import com.switchr.app.mru.SplitScreenLaunchOutcome
 import com.switchr.app.mru.SystemActionResult
 import com.switchr.app.mru.SystemGlobalAction
 import com.switchr.app.privileged.CloseAppResult
@@ -24,6 +27,7 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -386,6 +390,7 @@ object SlidebarGeometryMath {
     const val CAPSULE_WIDTH_DP: Float = 76f
     const val LATCHED_CAPSULE_WIDTH_DP: Float = 216f
     const val CAPSULE_PADDING_VERTICAL_DP: Float = 10f
+    const val QUICK_SEARCH_HEADER_DP: Float = 48f
     const val ITEM_SLOT_HEIGHT_DP: Float = 64f
     const val SECTION_DIVIDER_HEIGHT_DP: Float = 9f
     const val HOME_FOOTER_HEIGHT_DP: Float = 58f
@@ -460,6 +465,7 @@ object SlidebarGeometryMath {
         widthScale: Float = SwitcherConfig.DEFAULT_SLIDEBAR_WIDTH_SCALE,
         maxHeightFraction: Float = SwitcherConfig.DEFAULT_SLIDEBAR_MAX_HEIGHT_FRACTION,
         itemScale: Float = SwitcherConfig.DEFAULT_SLIDEBAR_ITEM_SCALE,
+        showQuickSearchHeader: Boolean = false,
     ): SlidebarLayoutMetrics {
         val safeDensity = if (density.isFinite() && density > 0f) density else 1f
         val safeWidthScale = if (widthScale.isFinite()) {
@@ -481,6 +487,7 @@ object SlidebarGeometryMath {
             SwitcherConfig.DEFAULT_SLIDEBAR_ITEM_SCALE
         }
         val itemSlotHeightPx = ITEM_SLOT_HEIGHT_DP * safeItemScale * safeDensity
+        val searchHeaderHeightPx = if (showQuickSearchHeader) QUICK_SEARCH_HEADER_DP * safeItemScale * safeDensity else 0f
         val dividerHeightPx = SECTION_DIVIDER_HEIGHT_DP * safeDensity
         val paddingPx = CAPSULE_PADDING_VERTICAL_DP * safeDensity
         val homeFooterHeightPx = if (showHomeFooter) HOME_FOOTER_HEIGHT_DP * safeItemScale * safeDensity else 0f
@@ -580,11 +587,11 @@ object SlidebarGeometryMath {
         val rawAvailableH = (screenBounds.bottom - screenBounds.top - 2f * safeMarginPx)
             .coerceAtLeast(minOf(48f * safeDensity, screenBounds.height.toFloat().coerceAtLeast(1f)))
         val rawMinCapsuleH = if (showHomeFooter) {
-            homeFooterHeightPx + paddingPx * 2f
+            homeFooterHeightPx + searchHeaderHeightPx + paddingPx * 2f
         } else {
             minOf(
-                itemSlotHeightPx + paddingPx * 2f,
-                (screenBounds.height * safeMaxHeightFraction).coerceAtLeast(paddingPx * 2f),
+                itemSlotHeightPx + searchHeaderHeightPx + paddingPx * 2f,
+                (screenBounds.height * safeMaxHeightFraction).coerceAtLeast(searchHeaderHeightPx + paddingPx * 2f),
             )
         }
         val minCapsuleHeightPx = minOf(rawMinCapsuleH, rawAvailableH)
@@ -603,7 +610,7 @@ object SlidebarGeometryMath {
             availableScreenH,
             screenBounds.height * safeMaxHeightFraction,
         ).coerceAtLeast(minCapsuleHeightPx)
-        val maxAppsAreaH = (maxAllowedCapsuleH - paddingPx * 2f - homeFooterHeightPx).coerceAtLeast(0f)
+        val maxAppsAreaH = (maxAllowedCapsuleH - paddingPx * 2f - searchHeaderHeightPx - homeFooterHeightPx).coerceAtLeast(0f)
 
         val minReservedMruH = if (mruCount > 0) {
             minOf(mruCount * itemSlotHeightPx, 3f * itemSlotHeightPx, maxAppsAreaH * 0.45f)
@@ -641,6 +648,7 @@ object SlidebarGeometryMath {
 
         val capsuleHeightPx = (
             paddingPx * 2f +
+                searchHeaderHeightPx +
                 pinnedHeaderHeightPx +
                 dividerH +
                 mruViewportHeightPx +
@@ -650,7 +658,9 @@ object SlidebarGeometryMath {
         val capsuleTopPx = (safeTop + (safeBottom - safeTop - capsuleHeightPx) * 0.5f).coerceIn(safeTop, maxCapsuleTop)
         val capsuleBottomPx = capsuleTopPx + capsuleHeightPx
 
-        val pinnedHeaderTopPx = capsuleTopPx + paddingPx
+        val searchHeaderTopPx = capsuleTopPx + paddingPx
+        val searchHeaderBottomPx = searchHeaderTopPx + searchHeaderHeightPx
+        val pinnedHeaderTopPx = searchHeaderBottomPx
         val pinnedHeaderBottomPx = pinnedHeaderTopPx + pinnedHeaderHeightPx
         val dividerTopPx = pinnedHeaderBottomPx
         val dividerBottomPx = dividerTopPx + dividerH
@@ -663,6 +673,9 @@ object SlidebarGeometryMath {
             capsuleTopPx = capsuleTopPx,
             capsuleRightPx = capsuleRightPx,
             capsuleBottomPx = capsuleBottomPx,
+            searchHeaderTopPx = searchHeaderTopPx,
+            searchHeaderBottomPx = searchHeaderBottomPx,
+            searchHeaderHeightPx = searchHeaderHeightPx,
             pinnedHeaderTopPx = pinnedHeaderTopPx,
             pinnedHeaderBottomPx = pinnedHeaderBottomPx,
             pinnedHeaderHeightPx = pinnedHeaderHeightPx,
@@ -708,6 +721,9 @@ data class SlidebarLayoutMetrics(
     val capsuleTopPx: Float = 0f,
     val capsuleRightPx: Float = 0f,
     val capsuleBottomPx: Float = 0f,
+    val searchHeaderTopPx: Float = 0f,
+    val searchHeaderBottomPx: Float = 0f,
+    val searchHeaderHeightPx: Float = 0f,
     val pinnedHeaderTopPx: Float = 0f,
     val pinnedHeaderBottomPx: Float = 0f,
     val pinnedHeaderHeightPx: Float = 0f,
@@ -754,6 +770,9 @@ data class SlidebarLayoutMetrics(
             capsuleTopPx == other.capsuleTopPx &&
             capsuleRightPx == other.capsuleRightPx &&
             capsuleBottomPx == other.capsuleBottomPx &&
+            searchHeaderTopPx == other.searchHeaderTopPx &&
+            searchHeaderBottomPx == other.searchHeaderBottomPx &&
+            searchHeaderHeightPx == other.searchHeaderHeightPx &&
             pinnedHeaderTopPx == other.pinnedHeaderTopPx &&
             pinnedHeaderBottomPx == other.pinnedHeaderBottomPx &&
             pinnedHeaderHeightPx == other.pinnedHeaderHeightPx &&
@@ -805,6 +824,91 @@ data class SlidebarLayoutMetrics(
     }
 }
 
+data class SlidebarPopoverRect(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+    val verticalPaddingPx: Float,
+    val rowHeightPx: Float,
+)
+
+object SlidebarPopoverGeometryMath {
+    const val POPOVER_WIDTH_DP: Float = 196f
+    const val POPOVER_ROW_HEIGHT_DP: Float = 48f
+    const val POPOVER_VERTICAL_PADDING_DP: Float = 6f
+    const val POPOVER_HORIZONTAL_GAP_DP: Float = 10f
+    const val POPOVER_EDGE_CLEARANCE_DP: Float = 8f
+
+    fun computeRect(
+        popover: SlidebarPopoverState,
+        screenBounds: ScreenRect,
+        density: Float,
+    ): SlidebarPopoverRect {
+        val d = if (density.isFinite() && density > 0f) density else 1f
+        val clearancePx = POPOVER_EDGE_CLEARANCE_DP * d
+        val minWidth = 120f * d
+        val maxAvailableW = (screenBounds.width - 2f * clearancePx).coerceAtLeast(minWidth)
+        val width = minOf(POPOVER_WIDTH_DP * d, maxAvailableW)
+        val vPad = POPOVER_VERTICAL_PADDING_DP * d
+        val rowH = POPOVER_ROW_HEIGHT_DP * d
+        val totalH = vPad * 2f + rowH * SlidebarPopoverAction.entries.size
+        val gap = POPOVER_HORIZONTAL_GAP_DP * d
+
+        val rawLeft = if (popover.edge == EdgeSide.LEFT) {
+            popover.capsuleRightPx + gap
+        } else {
+            popover.capsuleLeftPx - gap - width
+        }
+        val minLeft = screenBounds.left + clearancePx
+        val maxLeft = (screenBounds.right - clearancePx - width).coerceAtLeast(minLeft)
+        val left = rawLeft.coerceIn(minLeft, maxLeft)
+        val right = left + width
+
+        val minTop = screenBounds.top + clearancePx
+        val maxTop = (screenBounds.bottom - clearancePx - totalH).coerceAtLeast(minTop)
+        val top = (popover.anchorCenterYPx - totalH * 0.5f).coerceIn(minTop, maxTop)
+        val bottom = top + totalH
+
+        return SlidebarPopoverRect(
+            left = left,
+            top = top,
+            right = right,
+            bottom = bottom,
+            verticalPaddingPx = vPad,
+            rowHeightPx = rowH,
+        )
+    }
+
+    fun contains(
+        popover: SlidebarPopoverState,
+        screenBounds: ScreenRect,
+        density: Float,
+        x: Float,
+        y: Float,
+    ): Boolean {
+        if (!x.isFinite() || !y.isFinite()) return false
+        val r = computeRect(popover, screenBounds, density)
+        return x in r.left..r.right && y in r.top..r.bottom
+    }
+
+    fun hitTestAction(
+        popover: SlidebarPopoverState,
+        screenBounds: ScreenRect,
+        density: Float,
+        x: Float,
+        y: Float,
+    ): SlidebarPopoverAction? {
+        if (!x.isFinite() || !y.isFinite()) return null
+        val r = computeRect(popover, screenBounds, density)
+        if (x !in r.left..r.right || y !in r.top..r.bottom) return null
+        val relY = y - (r.top + r.verticalPaddingPx)
+        val actions = SlidebarPopoverAction.entries
+        val rowIdx = (relY / r.rowHeightPx.coerceAtLeast(1f)).toInt().coerceIn(0, actions.lastIndex)
+        return actions[rowIdx]
+    }
+}
+
 sealed interface LatchedSlidebarTouchOutcome {
     data object None : LatchedSlidebarTouchOutcome
     data object DismissOutside : LatchedSlidebarTouchOutcome
@@ -852,6 +956,7 @@ internal class SlidebarScrollEngine(
     private var lastWidthScale: Float = SwitcherConfig.DEFAULT_SLIDEBAR_WIDTH_SCALE
     private var lastMaxHeightFraction: Float = SwitcherConfig.DEFAULT_SLIDEBAR_MAX_HEIGHT_FRACTION
     private var lastItemScale: Float = SwitcherConfig.DEFAULT_SLIDEBAR_ITEM_SCALE
+    private var lastShowQuickSearchHeader: Boolean = false
     private var latchedDownX: Float = 0f
     private var latchedDownY: Float = 0f
     private var latchedLastMoveY: Float = 0f
@@ -875,6 +980,7 @@ internal class SlidebarScrollEngine(
         lastWidthScale = SwitcherConfig.DEFAULT_SLIDEBAR_WIDTH_SCALE
         lastMaxHeightFraction = SwitcherConfig.DEFAULT_SLIDEBAR_MAX_HEIGHT_FRACTION
         lastItemScale = SwitcherConfig.DEFAULT_SLIDEBAR_ITEM_SCALE
+        lastShowQuickSearchHeader = false
         scrollOffsetPx = 0f
         overscrollPx = 0f
         topOverscrollPull = 0f
@@ -903,12 +1009,14 @@ internal class SlidebarScrollEngine(
         widthScale: Float = lastWidthScale,
         maxHeightFraction: Float = lastMaxHeightFraction,
         itemScale: Float = lastItemScale,
+        showQuickSearchHeader: Boolean = lastShowQuickSearchHeader,
     ) {
         lastEdge = edge
         lastScreenBounds = screenBounds
         lastWidthScale = widthScale
         lastMaxHeightFraction = maxHeightFraction
         lastItemScale = itemScale
+        lastShowQuickSearchHeader = showQuickSearchHeader
         val next = SlidebarGeometryMath.computeMetrics(
             edge = edge,
             items = items,
@@ -923,6 +1031,7 @@ internal class SlidebarScrollEngine(
             widthScale = widthScale,
             maxHeightFraction = maxHeightFraction,
             itemScale = itemScale,
+            showQuickSearchHeader = showQuickSearchHeader,
         )
         metrics = next
         if (resetScroll) {
@@ -1004,9 +1113,43 @@ internal class SlidebarScrollEngine(
         autoScrollVelocityPxPerSec = 0f
     }
 
+    fun cancelTouchOnly() {
+        latchedTouchActive = false
+        latchedIsDragging = false
+        overscrollPx = 0f
+        topOverscrollPull = 0f
+        bottomOverscrollPull = 0f
+    }
+
+    fun isQuickSearchHeaderHit(rawY: Float): Boolean {
+        val m = metrics
+        return rawY.isFinite() &&
+            m.searchHeaderHeightPx > 0f &&
+            rawY >= m.searchHeaderTopPx &&
+            rawY <= m.searchHeaderBottomPx
+    }
+
+    fun itemCenterYPx(itemIndex: Int, fallback: Float = 0f): Float {
+        val m = metrics
+        if (itemIndex !in 0 until m.itemCount) return fallback
+        val pinnedPos = m.itemIndexToPinnedPos.getOrNull(itemIndex) ?: -1
+        if (pinnedPos >= 0) {
+            return m.pinnedHeaderTopPx + (pinnedPos + 0.5f) * m.pinnedSlotHeightPx
+        }
+        val mruDisplayPos = m.itemIndexToMruDisplayPos.getOrNull(itemIndex) ?: -1
+        if (mruDisplayPos >= 0) {
+            return m.mruViewportTopPx + (mruDisplayPos + 0.5f) * m.itemSlotHeightPx - scrollOffsetPx
+        }
+        return fallback
+    }
+
     fun hitTestContinuous(rawY: Float): ContinuousSlidebarHit {
         val m = metrics
         if (!rawY.isFinite()) {
+            isHomeAnchorSelected = false
+            return ContinuousSlidebarHit(selectedIndex = -1, isHomeAnchorSelected = false)
+        }
+        if (m.searchHeaderHeightPx > 0f && rawY < m.searchHeaderBottomPx) {
             isHomeAnchorSelected = false
             return ContinuousSlidebarHit(selectedIndex = -1, isHomeAnchorSelected = false)
         }
@@ -1262,6 +1405,12 @@ internal class SlidebarScrollEngine(
         activeVerticalActionPreview: SlideVerticalAction,
         isForceCloseSupported: Boolean,
         slideCardBounds: SlideCardBounds = SlideCardBounds(),
+        swipingItemIndex: Int = -1,
+        swipingItemOffsetXPx: Float = 0f,
+        swipingItemArmed: Boolean = false,
+        popoverState: SlidebarPopoverState? = null,
+        showQuickSearchButton: Boolean = false,
+        isQuickSearchOpen: Boolean = false,
     ): SlidebarViewportSnapshot {
         val m = metrics
         val fadeRampPx = (SlidebarGeometryMath.FADE_RAMP_DP * m.density).coerceAtLeast(1f)
@@ -1289,6 +1438,12 @@ internal class SlidebarScrollEngine(
             cycleHeightPx = 0f,
             isCircularCarousel = false,
             mruAnchorItemIndex = m.mruAnchorItemIndex,
+            swipingItemIndex = swipingItemIndex,
+            swipingItemOffsetXPx = swipingItemOffsetXPx,
+            swipingItemArmed = swipingItemArmed,
+            popoverState = popoverState,
+            showQuickSearchButton = showQuickSearchButton,
+            isQuickSearchOpen = isQuickSearchOpen,
         )
     }
 }
@@ -1597,7 +1752,17 @@ class SwitcherStateMachine(
     private val liveOriginIsHomeProvider: () -> Boolean = { false },
     private val liveForegroundAppProvider: (() -> AppProfileKey?)? = null,
     private val onCancelRollbackApp: ((originForegroundApp: AppProfileKey?, originIsHome: Boolean, hadLiveSwitch: Boolean) -> Unit)? = null,
+    private val onCloseUnsupportedFeedback: (EdgeSide, SwitcherItemModel) -> Unit = { _, _ -> },
 ) {
+    private enum class LatchedPointerMode {
+        NONE,
+        UNDECIDED,
+        SCROLL_Y,
+        SWIPE_X,
+        QUICK_SEARCH_HEADER,
+        POPOVER_ACTIVE,
+    }
+
     private val slidebarScrollEngine = SlidebarScrollEngine(scrollerPort)
     private val morphSpring = SpringValue1D(
         initialValue = 0f,
@@ -1605,6 +1770,11 @@ class SwitcherStateMachine(
         dampingRatio = SpringValue1D.DAMPING_CRITICAL,
     )
     private val closeSpring = SpringValue1D(
+        initialValue = 0f,
+        stiffness = SpringValue1D.STIFFNESS_MORPH,
+        dampingRatio = SpringValue1D.DAMPING_CRITICAL,
+    )
+    private val swipeReturnSpring = SpringValue1D(
         initialValue = 0f,
         stiffness = SpringValue1D.STIFFNESS_MORPH,
         dampingRatio = SpringValue1D.DAMPING_CRITICAL,
@@ -1668,6 +1838,23 @@ class SwitcherStateMachine(
     private var hasExecutedLiveSwitch: Boolean = false
     private var lastLiveSwitchedApp: AppProfileKey? = null
     private var hasScrubbedInSlidebar: Boolean = false
+    private var searchHeaderHighlighted: Boolean = false
+    private var latchedPointerMode: LatchedPointerMode = LatchedPointerMode.NONE
+    private var downHitIndex: Int = -1
+    private var downHitIdentity: SwitcherItemIdentityKey? = null
+    private var downHitRawX: Float = 0f
+    private var downHitRawY: Float = 0f
+    private var swipingItemIndex: Int = -1
+    private var swipingItemIdentity: SwitcherItemIdentityKey? = null
+    private var swipingItemOffsetXPx: Float = 0f
+    private var swipingItemArmed: Boolean = false
+    private var swipeReturning: Boolean = false
+    var popoverState: SlidebarPopoverState? = null
+        private set
+    private var popoverDownAction: SlidebarPopoverAction? = null
+    private var popoverDownInside: Boolean = false
+    var isQuickSearchOpen: Boolean = false
+        private set
 
     private var ownFrameClockActive: Boolean = false
     private var lastFrameTimeNanos: Long = 0L
@@ -2010,16 +2197,30 @@ class SwitcherStateMachine(
                 }
                 val prevIndex = selectedIndex
                 val prevHome = slidebarScrollEngine.isHomeAnchorSelected
-                val hit = slidebarScrollEngine.hitTestContinuous(rawY)
-                selectedIndex = hit.selectedIndex
-                if (selectedIndex != prevIndex || hit.isHomeAnchorSelected != prevHome) {
-                    hapticPerformer.performHaptic(SwitcherHapticCue.SLIDEBAR_ITEM_TICK)
-                    scheduleLiveSwitchIfEligible(eventTimeMs)
+                val hitQuickSearch = activeConfig.slidebarQuickSearchEnabled &&
+                    slidebarScrollEngine.isQuickSearchHeaderHit(rawY)
+                if (hitQuickSearch) {
+                    searchHeaderHighlighted = true
+                    selectedIndex = -1
+                    timerScheduler.cancel(TimerToken.LIVE_SWITCH_DEBOUNCE)
+                    slidebarScrollEngine.stopAutoScroll()
+                } else {
+                    searchHeaderHighlighted = false
+                    val hit = slidebarScrollEngine.hitTestContinuous(rawY)
+                    selectedIndex = hit.selectedIndex
+                    if (selectedIndex != prevIndex || hit.isHomeAnchorSelected != prevHome) {
+                        hapticPerformer.performHaptic(SwitcherHapticCue.SLIDEBAR_ITEM_TICK)
+                        scheduleLiveSwitchIfEligible(eventTimeMs)
+                    }
+                    slidebarScrollEngine.updateAutoScrollVelocity(rawY)
                 }
-                slidebarScrollEngine.updateAutoScrollVelocity(rawY)
                 if (slidebarScrollEngine.autoScrollVelocityPxPerSec != 0f) {
                     ensureFrameClockRunning()
-                } else if (!morphSpring.isActive && !closeSpring.isActive && !slidebarScrollEngine.hasActiveAnimation) {
+                } else if (!morphSpring.isActive &&
+                    !closeSpring.isActive &&
+                    !swipeReturning &&
+                    !slidebarScrollEngine.hasActiveAnimation
+                ) {
                     stopFrameClock()
                 }
                 publishRenderAndTelemetry(counter = null)
@@ -2170,6 +2371,14 @@ class SwitcherStateMachine(
                 slidebarScrollEngine.stopAutoScroll()
                 val inwardFromEdge = computeInwardFromEdge(safeRawX)
                 val neutralDetachPx = dpToPx(SLIDEBAR_NEUTRAL_DETACH_DP)
+                if (activeConfig.slidebarQuickSearchEnabled &&
+                    slidebarScrollEngine.isQuickSearchHeaderHit(safeRawY) &&
+                    inwardFromEdge <= neutralDetachPx
+                ) {
+                    openQuickSearchInLatchedSlidebar()
+                    return
+                }
+                searchHeaderHighlighted = false
                 if (!hasScrubbedInSlidebar || inwardFromEdge > neutralDetachPx) {
                     timerScheduler.cancel(TimerToken.LIVE_SWITCH_DEBOUNCE)
                     slidebarScrollEngine.setLatchedInteractive(true)
@@ -2231,7 +2440,272 @@ class SwitcherStateMachine(
         if (phase != SwitcherGesturePhase.SLIDEBAR_OPEN || !slidebarScrollEngine.isLatchedInteractive) {
             return false
         }
-        val outcome = slidebarScrollEngine.onLatchedTouch(action, rawX, rawY, eventTimeMs)
+        if (isQuickSearchOpen) {
+            if (action == OverlayTouchListener.ACTION_DOWN) {
+                onQuickSearchDismissed()
+            }
+            return true
+        }
+        val activePopover = popoverState
+        if (activePopover != null) {
+            when (action) {
+                OverlayTouchListener.ACTION_DOWN -> {
+                    popoverDownAction = SlidebarPopoverGeometryMath.hitTestAction(
+                        activePopover,
+                        screenBounds,
+                        density,
+                        rawX,
+                        rawY,
+                    )
+                    popoverDownInside = SlidebarPopoverGeometryMath.contains(
+                        activePopover,
+                        screenBounds,
+                        density,
+                        rawX,
+                        rawY,
+                    )
+                }
+                OverlayTouchListener.ACTION_UP -> {
+                    val upAction = SlidebarPopoverGeometryMath.hitTestAction(
+                        activePopover,
+                        screenBounds,
+                        density,
+                        rawX,
+                        rawY,
+                    )
+                    val downAct = popoverDownAction
+                    val downInside = popoverDownInside
+                    popoverDownAction = null
+                    popoverDownInside = false
+                    if (downAct != null && upAction == downAct) {
+                        onPopoverActionSelected(upAction)
+                    } else if (!downInside) {
+                        dismissPopoverOnly()
+                    }
+                }
+                OverlayTouchListener.ACTION_CANCEL -> {
+                    popoverDownAction = null
+                    popoverDownInside = false
+                    dismissPopoverOnly()
+                }
+            }
+            return true
+        }
+
+        val m = slidebarScrollEngine.metrics
+        when (action) {
+            OverlayTouchListener.ACTION_DOWN -> {
+                val insideCapsule = rawX.isFinite() &&
+                    rawY.isFinite() &&
+                    rawX in m.capsuleLeftPx..m.capsuleRightPx &&
+                    rawY in m.capsuleTopPx..m.capsuleBottomPx
+                if (!insideCapsule) {
+                    cancelActiveGesture(
+                        counter = if (hasExecutedLiveSwitch) TelemetryCounterKind.LIVE_ROLLBACK else null,
+                        endOutcome = GestureEndTraceOutcome.DismissOutside,
+                    )
+                    return true
+                }
+                swipeReturning = false
+                swipeReturnSpring.snapTo(0f)
+                swipingItemIndex = -1
+                swipingItemIdentity = null
+                swipingItemOffsetXPx = 0f
+                swipingItemArmed = false
+
+                if (activeConfig.slidebarQuickSearchEnabled && slidebarScrollEngine.isQuickSearchHeaderHit(rawY)) {
+                    latchedPointerMode = LatchedPointerMode.QUICK_SEARCH_HEADER
+                    downHitIndex = -1
+                    downHitIdentity = null
+                    downHitRawX = rawX
+                    downHitRawY = rawY
+                    slidebarScrollEngine.onLatchedTouch(action, rawX, rawY, eventTimeMs)
+                    publishRenderAndTelemetry(counter = null)
+                    return true
+                }
+                if (m.homeFooterHeightPx > 0f && rawY >= m.homeFooterTopPx) {
+                    latchedPointerMode = LatchedPointerMode.SCROLL_Y
+                    downHitIndex = -1
+                    downHitIdentity = null
+                    slidebarScrollEngine.onLatchedTouch(action, rawX, rawY, eventTimeMs)
+                    publishRenderAndTelemetry(counter = null)
+                    return true
+                }
+                val hit = slidebarScrollEngine.hitTestContinuous(rawY)
+                downHitIndex = hit.selectedIndex
+                downHitIdentity = gestureItems.getOrNull(downHitIndex)?.identityKey()
+                downHitRawX = rawX
+                downHitRawY = rawY
+                latchedPointerMode = LatchedPointerMode.UNDECIDED
+                slidebarScrollEngine.onLatchedTouch(action, rawX, rawY, eventTimeMs)
+                if (downHitIdentity != null) {
+                    timerScheduler.scheduleAt(
+                        TimerToken.SLIDEBAR_LONG_PRESS,
+                        eventTimeMs + SLIDEBAR_LONG_PRESS_MS,
+                    )
+                }
+                publishRenderAndTelemetry(counter = null)
+            }
+
+            OverlayTouchListener.ACTION_MOVE -> {
+                if (!rawX.isFinite() || !rawY.isFinite()) return true
+                val dx = rawX - downHitRawX
+                val dy = rawY - downHitRawY
+                val slopPx = dpToPx(SLIDEBAR_GESTURE_SLOP_DP)
+                if (hypot(dx, dy) > slopPx) {
+                    timerScheduler.cancel(TimerToken.SLIDEBAR_LONG_PRESS)
+                }
+                when (latchedPointerMode) {
+                    LatchedPointerMode.QUICK_SEARCH_HEADER -> {
+                        if (m.maxScrollPx > 0f && abs(dy) >= slopPx) {
+                            latchedPointerMode = LatchedPointerMode.SCROLL_Y
+                            handleLatchedScrollOutcome(slidebarScrollEngine.onLatchedTouch(action, rawX, rawY, eventTimeMs))
+                        }
+                    }
+
+                    LatchedPointerMode.UNDECIDED -> {
+                        val outwardDx = if (activeEdge == EdgeSide.LEFT) dx else -dx
+                        if (downHitIdentity != null &&
+                            outwardDx > slopPx &&
+                            abs(dx) > abs(dy) * SLIDEBAR_HORIZONTAL_DOMINANCE_RATIO
+                        ) {
+                            latchedPointerMode = LatchedPointerMode.SWIPE_X
+                            timerScheduler.cancel(TimerToken.SLIDEBAR_LONG_PRESS)
+                            slidebarScrollEngine.cancelTouchOnly()
+                            swipingItemIndex = downHitIndex
+                            swipingItemIdentity = downHitIdentity
+                            val clampedOutward = outwardDx.coerceAtLeast(0f)
+                            swipingItemOffsetXPx = if (activeEdge == EdgeSide.LEFT) clampedOutward else -clampedOutward
+                            updateSlidebarSwipeArmState(clampedOutward)
+                            publishRenderAndTelemetry(counter = null)
+                        } else if (abs(dy) >= slopPx && abs(dy) >= abs(dx)) {
+                            latchedPointerMode = LatchedPointerMode.SCROLL_Y
+                            timerScheduler.cancel(TimerToken.SLIDEBAR_LONG_PRESS)
+                            handleLatchedScrollOutcome(slidebarScrollEngine.onLatchedTouch(action, rawX, rawY, eventTimeMs))
+                        }
+                    }
+
+                    LatchedPointerMode.SWIPE_X -> {
+                        val outwardDx = if (activeEdge == EdgeSide.LEFT) dx else -dx
+                        val clampedOutward = outwardDx.coerceAtLeast(0f)
+                        swipingItemOffsetXPx = if (activeEdge == EdgeSide.LEFT) clampedOutward else -clampedOutward
+                        updateSlidebarSwipeArmState(clampedOutward)
+                        publishRenderAndTelemetry(counter = null)
+                    }
+
+                    LatchedPointerMode.SCROLL_Y -> {
+                        handleLatchedScrollOutcome(slidebarScrollEngine.onLatchedTouch(action, rawX, rawY, eventTimeMs))
+                    }
+
+                    LatchedPointerMode.NONE,
+                    LatchedPointerMode.POPOVER_ACTIVE,
+                    -> Unit
+                }
+            }
+
+            OverlayTouchListener.ACTION_UP -> {
+                timerScheduler.cancel(TimerToken.SLIDEBAR_LONG_PRESS)
+                val modeAtUp = latchedPointerMode
+                latchedPointerMode = LatchedPointerMode.NONE
+                when (modeAtUp) {
+                    LatchedPointerMode.QUICK_SEARCH_HEADER -> {
+                        slidebarScrollEngine.cancelTouchOnly()
+                        downHitIndex = -1
+                        downHitIdentity = null
+                        val insideCapsule = rawX.isFinite() &&
+                            rawY.isFinite() &&
+                            rawX in m.capsuleLeftPx..m.capsuleRightPx &&
+                            rawY in m.capsuleTopPx..m.capsuleBottomPx
+                        if (!insideCapsule) {
+                            cancelActiveGesture(
+                                counter = if (hasExecutedLiveSwitch) TelemetryCounterKind.LIVE_ROLLBACK else null,
+                                endOutcome = GestureEndTraceOutcome.DismissOutside,
+                            )
+                        } else if (activeConfig.slidebarQuickSearchEnabled &&
+                            slidebarScrollEngine.isQuickSearchHeaderHit(rawY)
+                        ) {
+                            openQuickSearchInLatchedSlidebar()
+                        } else {
+                            publishRenderAndTelemetry(counter = null)
+                        }
+                    }
+
+                    LatchedPointerMode.SWIPE_X -> {
+                        val target = swipingItemIdentity?.let { id ->
+                            gestureItems.firstOrNull { it.identityKey() == id }
+                        } ?: gestureItems.getOrNull(swipingItemIndex)
+                        val wasArmed = swipingItemArmed
+                        downHitIndex = -1
+                        downHitIdentity = null
+                        if (wasArmed && target != null) {
+                            when {
+                                isForceCloseSupported() -> {
+                                    swipingItemIndex = -1
+                                    swipingItemIdentity = null
+                                    swipingItemOffsetXPx = 0f
+                                    swipingItemArmed = false
+                                    swipeReturning = false
+                                    hapticPerformer.performHaptic(SwitcherHapticCue.COMMIT_CLICK)
+                                    onCommitAction(SwitcherCommitAction.CloseSlidebarItem(activeEdge, target))
+                                    publishRenderAndTelemetry(counter = TelemetryCounterKind.CLOSE_ATTEMPT)
+                                }
+                                !target.isPinned -> {
+                                    swipingItemIndex = -1
+                                    swipingItemIdentity = null
+                                    swipingItemOffsetXPx = 0f
+                                    swipingItemArmed = false
+                                    swipeReturning = false
+                                    hapticPerformer.performHaptic(SwitcherHapticCue.COMMIT_CLICK)
+                                    onCommitAction(SwitcherCommitAction.RemoveSlidebarMruItem(target))
+                                    publishRenderAndTelemetry(counter = null)
+                                }
+                                else -> {
+                                    swipingItemArmed = false
+                                    onCloseUnsupportedFeedback(activeEdge, target)
+                                    startSwipeReturnSpring()
+                                    publishRenderAndTelemetry(counter = null)
+                                }
+                            }
+                        } else {
+                            swipingItemArmed = false
+                            startSwipeReturnSpring()
+                            publishRenderAndTelemetry(counter = null)
+                        }
+                    }
+
+                    LatchedPointerMode.UNDECIDED,
+                    LatchedPointerMode.SCROLL_Y,
+                    -> {
+                        downHitIndex = -1
+                        downHitIdentity = null
+                        handleLatchedScrollOutcome(slidebarScrollEngine.onLatchedTouch(action, rawX, rawY, eventTimeMs))
+                    }
+
+                    LatchedPointerMode.NONE,
+                    LatchedPointerMode.POPOVER_ACTIVE,
+                    -> {
+                        downHitIndex = -1
+                        downHitIdentity = null
+                    }
+                }
+            }
+
+            OverlayTouchListener.ACTION_CANCEL -> {
+                timerScheduler.cancel(TimerToken.SLIDEBAR_LONG_PRESS)
+                downHitIndex = -1
+                downHitIdentity = null
+                latchedPointerMode = LatchedPointerMode.NONE
+                swipingItemArmed = false
+                if (swipingItemIndex >= 0) {
+                    startSwipeReturnSpring()
+                }
+                handleLatchedScrollOutcome(slidebarScrollEngine.onLatchedTouch(action, rawX, rawY, eventTimeMs))
+            }
+        }
+        return true
+    }
+
+    private fun handleLatchedScrollOutcome(outcome: LatchedSlidebarTouchOutcome) {
         when (outcome) {
             LatchedSlidebarTouchOutcome.None -> Unit
 
@@ -2247,6 +2721,7 @@ class SwitcherStateMachine(
                 stopFrameClock()
                 phase = SwitcherGesturePhase.COMMIT
                 hapticPerformer.performHaptic(SwitcherHapticCue.COMMIT_CLICK)
+                onRenderStateChanged(SwitcherRenderState(), SlidebarViewportSnapshot())
                 onCommitAction(SwitcherCommitAction.GlobalAction(SystemGlobalAction.HOME))
                 onTelemetryChanged(phase, SwitcherMode.HIDDEN, false, TelemetryCounterKind.SLIDEBAR)
                 emitGestureEnd(GestureEndTraceOutcome.GlobalAction(SystemGlobalAction.HOME))
@@ -2262,6 +2737,7 @@ class SwitcherStateMachine(
                     phase = SwitcherGesturePhase.COMMIT
                     hapticPerformer.performHaptic(SwitcherHapticCue.COMMIT_CLICK)
                     val alreadyLive = !target.isAppPair && target.primaryProfileKey == lastLiveSwitchedApp
+                    onRenderStateChanged(SwitcherRenderState(), SlidebarViewportSnapshot())
                     onCommitAction(SwitcherCommitAction.LaunchItem(target, alreadyLiveSwitched = alreadyLive))
                     onTelemetryChanged(phase, SwitcherMode.HIDDEN, false, TelemetryCounterKind.SLIDEBAR)
                     emitGestureEnd(GestureEndTraceOutcome.Commit(target.traceTargetToken()))
@@ -2276,7 +2752,141 @@ class SwitcherStateMachine(
                 publishRenderAndTelemetry(counter = null)
             }
         }
+    }
+
+    private fun updateSlidebarSwipeArmState(outwardDxPx: Float) {
+        val armPx = dpToPx(SLIDEBAR_SWIPE_DISMISS_THRESHOLD_DP)
+        val disarmPx = (armPx - dpToPx(SLIDEBAR_SWIPE_DISARM_HYSTERESIS_DP)).coerceAtLeast(dpToPx(8f))
+        if (!swipingItemArmed) {
+            if (outwardDxPx >= armPx) {
+                swipingItemArmed = true
+                hapticPerformer.performHaptic(SwitcherHapticCue.SLIDEBAR_SWIPE_CLOSE_ARM)
+            }
+        } else if (outwardDxPx < disarmPx) {
+            swipingItemArmed = false
+        }
+    }
+
+    private fun startSwipeReturnSpring() {
+        if (abs(swipingItemOffsetXPx) <= 0.5f) {
+            swipingItemIndex = -1
+            swipingItemIdentity = null
+            swipingItemOffsetXPx = 0f
+            swipingItemArmed = false
+            swipeReturning = false
+            swipeReturnSpring.snapTo(0f)
+            return
+        }
+        swipeReturning = true
+        swipeReturnSpring.snapTo(swipingItemOffsetXPx)
+        swipeReturnSpring.animateTo(0f)
+        ensureFrameClockRunning()
+    }
+
+    private fun openQuickSearchInLatchedSlidebar() {
+        timerScheduler.cancel(TimerToken.LIVE_SWITCH_DEBOUNCE)
+        timerScheduler.cancel(TimerToken.SLIDEBAR_LONG_PRESS)
+        slidebarScrollEngine.stopAutoScroll()
+        slidebarScrollEngine.setLatchedInteractive(true)
+        popoverState = null
+        popoverDownAction = null
+        popoverDownInside = false
+        searchHeaderHighlighted = false
+        isQuickSearchOpen = true
+        selectedIndex = -1
+        hapticPerformer.performHaptic(SwitcherHapticCue.COMMIT_CLICK)
+        publishRenderAndTelemetry(counter = null)
+    }
+
+    fun onPopoverActionSelected(action: SlidebarPopoverAction) {
+        val pop = popoverState ?: return
+        val target = gestureItems.firstOrNull { it.identityKey() == pop.targetIdentity } ?: pop.targetItem
+        when (action) {
+            SlidebarPopoverAction.TOGGLE_PIN -> {
+                popoverState = null
+                popoverDownAction = null
+                popoverDownInside = false
+                if (latchedPointerMode == LatchedPointerMode.POPOVER_ACTIVE) {
+                    latchedPointerMode = LatchedPointerMode.NONE
+                }
+                hapticPerformer.performHaptic(SwitcherHapticCue.COMMIT_CLICK)
+                onCommitAction(SwitcherCommitAction.TogglePinItem(pop.edge, target))
+                publishRenderAndTelemetry(counter = null)
+            }
+
+            SlidebarPopoverAction.OPEN_SPLIT_SCREEN -> {
+                timerScheduler.cancelAll()
+                stopFrameClock()
+                popoverState = null
+                phase = SwitcherGesturePhase.COMMIT
+                hapticPerformer.performHaptic(SwitcherHapticCue.COMMIT_CLICK)
+                onRenderStateChanged(SwitcherRenderState(), SlidebarViewportSnapshot())
+                onCommitAction(SwitcherCommitAction.OpenItemInSplitScreen(target))
+                onTelemetryChanged(phase, SwitcherMode.HIDDEN, false, TelemetryCounterKind.SLIDEBAR)
+                emitGestureEnd(GestureEndTraceOutcome.Commit(target.traceTargetToken()))
+                resetToIdle()
+            }
+
+            SlidebarPopoverAction.APP_INFO -> {
+                timerScheduler.cancelAll()
+                stopFrameClock()
+                popoverState = null
+                phase = SwitcherGesturePhase.COMMIT
+                hapticPerformer.performHaptic(SwitcherHapticCue.COMMIT_CLICK)
+                onRenderStateChanged(SwitcherRenderState(), SlidebarViewportSnapshot())
+                onCommitAction(SwitcherCommitAction.OpenAppInfo(target))
+                onTelemetryChanged(phase, SwitcherMode.HIDDEN, false, TelemetryCounterKind.SLIDEBAR)
+                emitGestureEnd(GestureEndTraceOutcome.Commit(target.traceTargetToken()))
+                resetToIdle()
+            }
+        }
+    }
+
+    fun dismissPopoverOnly(): Boolean {
+        if (popoverState == null) return false
+        popoverState = null
+        popoverDownAction = null
+        popoverDownInside = false
+        if (latchedPointerMode == LatchedPointerMode.POPOVER_ACTIVE) {
+            latchedPointerMode = LatchedPointerMode.NONE
+        }
+        publishRenderAndTelemetry(counter = null)
         return true
+    }
+
+    fun onQuickSearchAppCommitted(item: SwitcherItemModel) {
+        if (phase != SwitcherGesturePhase.SLIDEBAR_OPEN || !isQuickSearchOpen) return
+        timerScheduler.cancelAll()
+        stopFrameClock()
+        isQuickSearchOpen = false
+        popoverState = null
+        phase = SwitcherGesturePhase.COMMIT
+        hapticPerformer.performHaptic(SwitcherHapticCue.COMMIT_CLICK)
+        onRenderStateChanged(SwitcherRenderState(), SlidebarViewportSnapshot())
+        onCommitAction(SwitcherCommitAction.LaunchQuickSearchApp(item))
+        onTelemetryChanged(phase, SwitcherMode.HIDDEN, false, TelemetryCounterKind.SLIDEBAR)
+        emitGestureEnd(GestureEndTraceOutcome.Commit(item.traceTargetToken()))
+        resetToIdle()
+    }
+
+    fun onQuickSearchDismissed(): Boolean {
+        if (!isQuickSearchOpen && phase != SwitcherGesturePhase.SLIDEBAR_OPEN) return false
+        isQuickSearchOpen = false
+        cancelActiveGesture(
+            counter = if (hasExecutedLiveSwitch) TelemetryCounterKind.LIVE_ROLLBACK else null,
+            endOutcome = GestureEndTraceOutcome.Cancel,
+        )
+        return true
+    }
+
+    fun onOverlayBackPressed(): Boolean {
+        if (isQuickSearchOpen) {
+            return onQuickSearchDismissed()
+        }
+        if (popoverState != null) {
+            return dismissPopoverOnly()
+        }
+        return false
     }
 
     fun onTimerTick(
@@ -2328,6 +2938,7 @@ class SwitcherStateMachine(
 
             TimerToken.LIVE_SWITCH_DEBOUNCE -> {
                 if (activeConfig.liveSwitchingEnabled &&
+                    !isQuickSearchOpen &&
                     (phase == SwitcherGesturePhase.SLIDE_ACTIVE ||
                         phase == SwitcherGesturePhase.SHUFFLE_BUMP ||
                         phase == SwitcherGesturePhase.EDGE_DWELL ||
@@ -2347,6 +2958,37 @@ class SwitcherStateMachine(
                     }
                 }
             }
+
+            TimerToken.SLIDEBAR_LONG_PRESS -> {
+                val downId = downHitIdentity ?: return
+                if (phase == SwitcherGesturePhase.SLIDEBAR_OPEN &&
+                    slidebarScrollEngine.isLatchedInteractive &&
+                    !isQuickSearchOpen &&
+                    popoverState == null &&
+                    latchedPointerMode == LatchedPointerMode.UNDECIDED
+                ) {
+                    val idx = gestureItems.indexOfFirst { it.identityKey() == downId }
+                    if (idx >= 0) {
+                        val targetItem = gestureItems[idx]
+                        val centerY = slidebarScrollEngine.itemCenterYPx(idx, fallback = downHitRawY)
+                        popoverState = SlidebarPopoverState(
+                            edge = activeEdge,
+                            itemIndex = idx,
+                            targetItem = targetItem,
+                            targetIdentity = downId,
+                            anchorCenterYPx = centerY,
+                            capsuleLeftPx = slidebarScrollEngine.metrics.capsuleLeftPx,
+                            capsuleRightPx = slidebarScrollEngine.metrics.capsuleRightPx,
+                        )
+                        latchedPointerMode = LatchedPointerMode.POPOVER_ACTIVE
+                        downHitIdentity = null
+                        downHitIndex = -1
+                        slidebarScrollEngine.cancelTouchOnly()
+                        hapticPerformer.performHaptic(SwitcherHapticCue.SLIDEBAR_LONG_PRESS_TICK)
+                        publishRenderAndTelemetry(counter = null)
+                    }
+                }
+            }
         }
     }
 
@@ -2358,14 +3000,14 @@ class SwitcherStateMachine(
         if (phase != SwitcherGesturePhase.SLIDEBAR_OPEN || !slidebarScrollEngine.isLatchedInteractive) {
             return
         }
-        val prevApp = gestureItems.getOrNull(selectedIndex)?.primaryProfileKey
-        val prevAnchorApp = gestureItems.getOrNull(slidebarScrollEngine.metrics.mruAnchorItemIndex)?.primaryProfileKey
+        val prevSelectedIdentity = gestureItems.getOrNull(selectedIndex)?.identityKey()
+        val prevAnchorIdentity = gestureItems.getOrNull(slidebarScrollEngine.metrics.mruAnchorItemIndex)?.identityKey()
         val updatedItems = snapshot.itemsForEdge(activeEdge)
         gestureItems = updatedItems
         selectedIndex = when {
             updatedItems.isEmpty() -> -1
-            prevApp != null -> {
-                val keptIdx = updatedItems.indexOfFirst { it.primaryProfileKey == prevApp }
+            prevSelectedIdentity != null -> {
+                val keptIdx = updatedItems.indexOfFirst { it.identityKey() == prevSelectedIdentity }
                 if (keptIdx >= 0) keptIdx else selectedIndex.coerceIn(0, updatedItems.lastIndex)
             }
             selectedIndex < 0 -> -1
@@ -2373,8 +3015,8 @@ class SwitcherStateMachine(
         }
         val remappedMruAnchor = when {
             updatedItems.isEmpty() -> -1
-            prevAnchorApp != null -> {
-                val keptMru = updatedItems.indexOfFirst { !it.isPinned && it.primaryProfileKey == prevAnchorApp }
+            prevAnchorIdentity != null -> {
+                val keptMru = updatedItems.indexOfFirst { !it.isPinned && it.identityKey() == prevAnchorIdentity }
                 if (keptMru >= 0) keptMru else updatedItems.indexOfFirst { !it.isPinned }
             }
             else -> updatedItems.indexOfFirst { !it.isPinned }
@@ -2394,7 +3036,61 @@ class SwitcherStateMachine(
             widthScale = activeConfig.slidebarWidthScale,
             maxHeightFraction = activeConfig.slidebarMaxHeightFraction,
             itemScale = activeConfig.slidebarItemScale,
+            showQuickSearchHeader = activeConfig.slidebarQuickSearchEnabled,
         )
+
+        downHitIdentity?.let { id ->
+            val remappedDown = updatedItems.indexOfFirst { it.identityKey() == id }
+            if (remappedDown >= 0) {
+                downHitIndex = remappedDown
+            } else {
+                timerScheduler.cancel(TimerToken.SLIDEBAR_LONG_PRESS)
+                downHitIdentity = null
+                downHitIndex = -1
+                if (latchedPointerMode == LatchedPointerMode.UNDECIDED) {
+                    latchedPointerMode = LatchedPointerMode.NONE
+                }
+            }
+        }
+
+        swipingItemIdentity?.let { id ->
+            val remappedSwipe = updatedItems.indexOfFirst { it.identityKey() == id }
+            if (remappedSwipe >= 0) {
+                swipingItemIndex = remappedSwipe
+            } else {
+                swipingItemIdentity = null
+                swipingItemIndex = -1
+                swipingItemOffsetXPx = 0f
+                swipingItemArmed = false
+                swipeReturning = false
+                swipeReturnSpring.snapTo(0f)
+                if (latchedPointerMode == LatchedPointerMode.SWIPE_X) {
+                    latchedPointerMode = LatchedPointerMode.NONE
+                }
+            }
+        }
+
+        popoverState?.let { pop ->
+            val remappedPopoverIdx = updatedItems.indexOfFirst { it.identityKey() == pop.targetIdentity }
+            if (remappedPopoverIdx >= 0) {
+                val centerY = slidebarScrollEngine.itemCenterYPx(remappedPopoverIdx, fallback = pop.anchorCenterYPx)
+                popoverState = pop.copy(
+                    itemIndex = remappedPopoverIdx,
+                    targetItem = updatedItems[remappedPopoverIdx],
+                    anchorCenterYPx = centerY,
+                    capsuleLeftPx = slidebarScrollEngine.metrics.capsuleLeftPx,
+                    capsuleRightPx = slidebarScrollEngine.metrics.capsuleRightPx,
+                )
+            } else {
+                popoverState = null
+                popoverDownAction = null
+                popoverDownInside = false
+                if (latchedPointerMode == LatchedPointerMode.POPOVER_ACTIVE) {
+                    latchedPointerMode = LatchedPointerMode.NONE
+                }
+            }
+        }
+
         publishRenderAndTelemetry(counter = null)
     }
 
@@ -2413,7 +3109,12 @@ class SwitcherStateMachine(
         val prevSwipeUpAction = activeConfig.swipeUpAction
         val prevSwipeDownAction = activeConfig.swipeDownAction
         val prevSwipeDownThresholdDp = activeConfig.swipeDownThresholdDp
+        val prevShowQuickSearch = activeConfig.slidebarQuickSearchEnabled
         activeConfig = config
+        if (!config.slidebarQuickSearchEnabled) {
+            isQuickSearchOpen = false
+            searchHeaderHighlighted = false
+        }
         if (config.slideCardScale != prevCardScale && screenBounds.width >= 2 && screenBounds.height >= 2) {
             horizontalZones = SlideCardGeometryMath.computeHorizontalZones(
                 screenBounds = screenBounds,
@@ -2457,8 +3158,9 @@ class SwitcherStateMachine(
                 widthScale = config.slidebarWidthScale,
                 maxHeightFraction = config.slidebarMaxHeightFraction,
                 itemScale = config.slidebarItemScale,
+                showQuickSearchHeader = config.slidebarQuickSearchEnabled,
             )
-            if (layoutOrderChanged || scaleChanged || true) {
+            if (layoutOrderChanged || scaleChanged || prevShowQuickSearch != config.slidebarQuickSearchEnabled || true) {
                 publishRenderAndTelemetry(counter = null)
             }
         } else if (phase != SwitcherGesturePhase.IDLE) {
@@ -2508,6 +3210,20 @@ class SwitcherStateMachine(
 
         val morphRunning = morphSpring.advanceByNanos(dtNanos)
         val closeRunning = closeSpring.advanceByNanos(dtNanos)
+        val swipeReturnRunning = if (swipeReturning) {
+            val running = swipeReturnSpring.advanceByNanos(dtNanos)
+            swipingItemOffsetXPx = if (running) swipeReturnSpring.value else 0f
+            if (!running) {
+                swipeReturning = false
+                swipingItemIndex = -1
+                swipingItemIdentity = null
+                swipingItemOffsetXPx = 0f
+                swipingItemArmed = false
+            }
+            running
+        } else {
+            false
+        }
         val scrollChanged = slidebarScrollEngine.stepFrame(dtNanos)
 
         if (phase == SwitcherGesturePhase.SLIDEBAR_OPEN &&
@@ -2528,7 +3244,10 @@ class SwitcherStateMachine(
             publishRenderAndTelemetry(counter = null)
         }
 
-        val stillNeedsFrames = morphRunning || closeRunning || slidebarScrollEngine.hasActiveAnimation
+        val stillNeedsFrames = morphRunning ||
+            closeRunning ||
+            swipeReturnRunning ||
+            slidebarScrollEngine.hasActiveAnimation
         if (!stillNeedsFrames) {
             stopFrameClock()
         }
@@ -2604,6 +3323,7 @@ class SwitcherStateMachine(
             widthScale = activeConfig.slidebarWidthScale,
             maxHeightFraction = activeConfig.slidebarMaxHeightFraction,
             itemScale = activeConfig.slidebarItemScale,
+            showQuickSearchHeader = activeConfig.slidebarQuickSearchEnabled,
         )
         slidebarScrollEngine.setLatchedInteractive(latched)
         stopFrameClock()
@@ -2669,8 +3389,22 @@ class SwitcherStateMachine(
         hasExecutedLiveSwitch = false
         lastLiveSwitchedApp = null
         hasScrubbedInSlidebar = false
+        searchHeaderHighlighted = false
+        latchedPointerMode = LatchedPointerMode.NONE
+        downHitIndex = -1
+        downHitIdentity = null
+        swipingItemIndex = -1
+        swipingItemIdentity = null
+        swipingItemOffsetXPx = 0f
+        swipingItemArmed = false
+        swipeReturning = false
+        popoverState = null
+        popoverDownAction = null
+        popoverDownInside = false
+        isQuickSearchOpen = false
         morphSpring.snapTo(0f)
         closeSpring.snapTo(0f)
+        swipeReturnSpring.snapTo(0f)
         slidebarScrollEngine.reset()
         onRenderStateChanged(SwitcherRenderState(), SlidebarViewportSnapshot())
         onTelemetryChanged(SwitcherGesturePhase.IDLE, SwitcherMode.HIDDEN, false, null)
@@ -2738,6 +3472,12 @@ class SwitcherStateMachine(
             activeVerticalActionPreview = armedVerticalAction,
             isForceCloseSupported = isForceCloseSupported(),
             slideCardBounds = cardBounds,
+            swipingItemIndex = swipingItemIndex,
+            swipingItemOffsetXPx = swipingItemOffsetXPx,
+            swipingItemArmed = swipingItemArmed,
+            popoverState = popoverState,
+            showQuickSearchButton = activeConfig.slidebarQuickSearchEnabled,
+            isQuickSearchOpen = isQuickSearchOpen,
         )
         onRenderStateChanged(renderState, viewport)
         onTelemetryChanged(phase, mode, slidebarScrollEngine.isLatchedInteractive, counter)
@@ -2929,6 +3669,11 @@ class SwitcherStateMachine(
         const val VERTICAL_HAPTIC_REARM_MARGIN_DP: Float = 6f
         const val SLIDEBAR_SCRUB_SLOP_DP: Float = 16f
         const val SLIDEBAR_NEUTRAL_DETACH_DP: Float = 180f
+        const val SLIDEBAR_LONG_PRESS_MS: Long = 420L
+        const val SLIDEBAR_GESTURE_SLOP_DP: Float = 8f
+        const val SLIDEBAR_SWIPE_DISMISS_THRESHOLD_DP: Float = 56f
+        const val SLIDEBAR_SWIPE_DISARM_HYSTERESIS_DP: Float = 10f
+        const val SLIDEBAR_HORIZONTAL_DOMINANCE_RATIO: Float = 1.25f
         private const val MAX_DRIFT_RATIO: Float = 1.35f
         private const val DEFAULT_FRAME_NANOS: Long = 8_333_333L
 
@@ -3196,6 +3941,11 @@ internal class SwitcherSessionCoordinator(
         secondaryApp: AppProfileKey?,
         attemptStartedAtUptimeMs: Long,
     ) -> Unit)? = null,
+    private val isSplitScreenActiveProvider: () -> Boolean = { false },
+    private val onTogglePinItem: (EdgeSide, SwitcherItemModel) -> Unit = { _, _ -> },
+    private val onRemoveMruItem: (SwitcherItemModel) -> Unit = {},
+    private val onOpenAppInfo: (SwitcherItemModel) -> Unit = {},
+    private val onSplitScreenLaunchResult: (SplitScreenLaunchOutcome) -> Unit = {},
 ) {
     private val gestureGeneration = AtomicLong(0L)
     @Volatile
@@ -3279,6 +4029,9 @@ internal class SwitcherSessionCoordinator(
         gestureTraceSink = gestureTraceSink,
         liveOriginIsHomeProvider = liveOriginIsHomeProvider,
         liveForegroundAppProvider = liveForegroundAppProvider,
+        onCloseUnsupportedFeedback = { edge, targetItem ->
+            renderer.triggerCloseUnsupportedFeedback(edge, targetItem)
+        },
     )
 
     private var activeTargetZone: SwipeTargetZone? = null
@@ -3312,10 +4065,31 @@ internal class SwitcherSessionCoordinator(
     init {
         renderer.applyVisualConfig(currentConfig)
         renderer.setOverlayTouchListener(overlayTouchListener)
+        renderer.updateLaunchableAppsCatalog(mruSnapshotProvider().launchableApps)
+        renderer.setQuickSearchCallbacks(
+            onAppSelected = { item ->
+                if (!isTornDown && isSessionStillValid()) {
+                    stateMachine.onQuickSearchAppCommitted(item)
+                }
+            },
+            onDismissRequested = {
+                if (!isTornDown && isSessionStillValid()) {
+                    stateMachine.onQuickSearchDismissed()
+                }
+            },
+        )
     }
 
     val isGestureActive: Boolean
         get() = stateMachine.isGestureActive || activeTargetZone != null
+
+    val isQuickSearchOpen: Boolean
+        get() = stateMachine.isQuickSearchOpen
+
+    fun onOverlayBackPressed(): Boolean {
+        if (isTornDown || !isSessionStillValid()) return false
+        return stateMachine.onOverlayBackPressed()
+    }
 
     fun onEdgeTouch(
         edge: EdgeSide,
@@ -3417,6 +4191,7 @@ internal class SwitcherSessionCoordinator(
 
     fun onMruSnapshotUpdated(snapshot: MruRuntimeSnapshot) {
         if (isTornDown || !isSessionStillValid()) return
+        renderer.updateLaunchableAppsCatalog(snapshot.launchableApps)
         stateMachine.onMruSnapshotUpdated(snapshot)
     }
 
@@ -3459,6 +4234,7 @@ internal class SwitcherSessionCoordinator(
         lastTelemetryPhase = SwitcherGesturePhase.IDLE
         lastTelemetryMode = SwitcherMode.HIDDEN
         lastTelemetryLatched = false
+        renderer.setQuickSearchCallbacks(onAppSelected = {}, onDismissRequested = {})
         renderer.setOverlayTouchListener(null)
         renderer.setOverlayInteractive(false)
         renderer.dismiss()
@@ -3648,7 +4424,25 @@ internal class SwitcherSessionCoordinator(
 
     private fun executeCommitAction(action: SwitcherCommitAction) {
         if (isTornDown || !isSessionStillValid()) return
-        renderer.setOverlayInteractive(false)
+        val closesOverlay = when (action) {
+            SwitcherCommitAction.None,
+            is SwitcherCommitAction.CloseSlidebarItem,
+            is SwitcherCommitAction.RemoveSlidebarMruItem,
+            is SwitcherCommitAction.TogglePinItem,
+            -> false
+
+            is SwitcherCommitAction.QuickFlip,
+            is SwitcherCommitAction.LaunchItem,
+            is SwitcherCommitAction.CloseItem,
+            is SwitcherCommitAction.OpenItemInSplitScreen,
+            is SwitcherCommitAction.OpenAppInfo,
+            is SwitcherCommitAction.LaunchQuickSearchApp,
+            is SwitcherCommitAction.GlobalAction,
+            -> true
+        }
+        if (closesOverlay) {
+            renderer.setOverlayInteractive(false)
+        }
         if (action != SwitcherCommitAction.None) {
             recordSwitcherCommitSwipe()
         }
@@ -3661,13 +4455,23 @@ internal class SwitcherSessionCoordinator(
                 actionExecutor.enqueue {
                     if (isTornDown || !isSessionStillValid()) return@enqueue
                     val attemptUptimeMs = clock.nowUptimeMs()
-                    val launchRes = try {
-                        actionCoordinator.switchToItem(action.targetItem, transitionMode)
+                    val launchedOk = try {
+                        if (action.targetItem.isAppPair) {
+                            val splitOutcome = actionCoordinator.launchAppPairInSplitScreen(
+                                item = action.targetItem,
+                                isAlreadyMultiWindow = isSplitScreenActiveProvider(),
+                                transitionMode = transitionMode,
+                            )
+                            onSplitScreenLaunchResult(splitOutcome)
+                            splitOutcome.primaryResult is LaunchAppResult.Launched
+                        } else {
+                            actionCoordinator.switchToItem(action.targetItem, transitionMode) is LaunchAppResult.Launched
+                        }
                     } catch (e: Exception) {
                         onErrorLogger("QuickFlip launch failed for ${action.targetItem.primaryProfileKey.toDiagnosticToken()}", e)
-                        null
+                        false
                     }
-                    if (launchRes is LaunchAppResult.Launched) {
+                    if (launchedOk) {
                         notifyLaunchAttemptConfirmed(
                             primary = action.targetItem.primaryProfileKey,
                             secondary = action.targetItem.secondaryProfileKey,
@@ -3687,13 +4491,23 @@ internal class SwitcherSessionCoordinator(
                         confirmedLiveSwitchedGenApp == (gen to action.item.primaryProfileKey)
                     if (!alreadyConfirmed) {
                         val attemptUptimeMs = clock.nowUptimeMs()
-                        val launchRes = try {
-                            actionCoordinator.switchToItem(action.item, transitionMode)
+                        val launchedOk = try {
+                            if (action.item.isAppPair) {
+                                val splitOutcome = actionCoordinator.launchAppPairInSplitScreen(
+                                    item = action.item,
+                                    isAlreadyMultiWindow = isSplitScreenActiveProvider(),
+                                    transitionMode = transitionMode,
+                                )
+                                onSplitScreenLaunchResult(splitOutcome)
+                                splitOutcome.primaryResult is LaunchAppResult.Launched
+                            } else {
+                                actionCoordinator.switchToItem(action.item, transitionMode) is LaunchAppResult.Launched
+                            }
                         } catch (e: Exception) {
                             onErrorLogger("LaunchItem failed for ${action.item.primaryProfileKey.toDiagnosticToken()}", e)
-                            null
+                            false
                         }
-                        if (launchRes is LaunchAppResult.Launched) {
+                        if (launchedOk) {
                             notifyLaunchAttemptConfirmed(
                                 primary = action.item.primaryProfileKey,
                                 secondary = action.item.secondaryProfileKey,
@@ -3736,6 +4550,102 @@ internal class SwitcherSessionCoordinator(
                         onItemClosed(action.targetItem)
                     }
                     recordSummary("CLOSE_APP(${action.targetItem.primaryProfileKey.toDiagnosticToken()}) -> ${closeResult.javaClass.simpleName}")
+                }
+            }
+
+            is SwitcherCommitAction.CloseSlidebarItem -> {
+                actionExecutor.enqueue {
+                    if (isTornDown || !isSessionStillValid()) return@enqueue
+                    val closeResult = try {
+                        actionCoordinator.closeItem(action.targetItem)
+                    } catch (e: Exception) {
+                        onErrorLogger("CloseSlidebarItem failed for ${action.targetItem.primaryProfileKey.toDiagnosticToken()}", e)
+                        CloseAppResult.FailedSafe(action.targetItem.packageName, e.javaClass.simpleName)
+                    }
+                    if (closeResult is CloseAppResult.UnsupportedInStandardMode) {
+                        uiThreadPoster {
+                            if (!isTornDown && isSessionStillValid()) {
+                                renderer.triggerCloseUnsupportedFeedback(action.edge, action.targetItem)
+                            }
+                        }
+                    } else if (closeResult is CloseAppResult.Closed) {
+                        onItemClosed(action.targetItem)
+                    }
+                    recordSummary("CLOSE_SLIDEBAR_APP(${action.targetItem.primaryProfileKey.toDiagnosticToken()}) -> ${closeResult.javaClass.simpleName}")
+                }
+            }
+
+            is SwitcherCommitAction.RemoveSlidebarMruItem -> {
+                onRemoveMruItem(action.targetItem)
+                recordSummary("REMOVE_SLIDEBAR_MRU(${action.targetItem.primaryProfileKey.toDiagnosticToken()})")
+            }
+
+            is SwitcherCommitAction.TogglePinItem -> {
+                onTogglePinItem(action.edge, action.targetItem)
+                recordSummary("TOGGLE_PIN(${action.edge.name}:${action.targetItem.primaryProfileKey.toDiagnosticToken()})")
+            }
+
+            is SwitcherCommitAction.OpenItemInSplitScreen -> {
+                actionExecutor.enqueue {
+                    if (isTornDown || !isSessionStillValid()) return@enqueue
+                    val attemptUptimeMs = clock.nowUptimeMs()
+                    val splitOutcome = try {
+                        if (action.targetItem.isAppPair) {
+                            actionCoordinator.launchAppPairInSplitScreen(
+                                item = action.targetItem,
+                                isAlreadyMultiWindow = isSplitScreenActiveProvider(),
+                                transitionMode = transitionMode,
+                            )
+                        } else {
+                            actionCoordinator.launchSingleAppInSplitScreen(
+                                packageName = action.targetItem.packageName,
+                                isAlreadyMultiWindow = isSplitScreenActiveProvider(),
+                                transitionMode = transitionMode,
+                                userId = action.targetItem.userId,
+                                activityName = action.targetItem.activityName,
+                            )
+                        }
+                    } catch (e: Exception) {
+                        onErrorLogger("OpenItemInSplitScreen failed for ${action.targetItem.primaryProfileKey.toDiagnosticToken()}", e)
+                        null
+                    }
+                    if (splitOutcome != null) {
+                        onSplitScreenLaunchResult(splitOutcome)
+                        if (splitOutcome.primaryResult is LaunchAppResult.Launched) {
+                            notifyLaunchAttemptConfirmed(
+                                primary = action.targetItem.primaryProfileKey,
+                                secondary = action.targetItem.secondaryProfileKey,
+                                attemptUptimeMs = attemptUptimeMs,
+                            )
+                        }
+                    }
+                    recordSummary("SPLIT_SCREEN(${action.targetItem.primaryProfileKey.toDiagnosticToken()}) -> ${splitOutcome?.degradationReason?.name}")
+                }
+            }
+
+            is SwitcherCommitAction.OpenAppInfo -> {
+                onOpenAppInfo(action.targetItem)
+                recordSummary("APP_INFO(${action.targetItem.primaryProfileKey.toDiagnosticToken()})")
+            }
+
+            is SwitcherCommitAction.LaunchQuickSearchApp -> {
+                actionExecutor.enqueue {
+                    if (isTornDown || !isSessionStillValid()) return@enqueue
+                    val attemptUptimeMs = clock.nowUptimeMs()
+                    val launchRes = try {
+                        actionCoordinator.switchToItem(action.targetItem, transitionMode)
+                    } catch (e: Exception) {
+                        onErrorLogger("QuickSearch launch failed for ${action.targetItem.primaryProfileKey.toDiagnosticToken()}", e)
+                        null
+                    }
+                    if (launchRes is LaunchAppResult.Launched) {
+                        notifyLaunchAttemptConfirmed(
+                            primary = action.targetItem.primaryProfileKey,
+                            secondary = action.targetItem.secondaryProfileKey,
+                            attemptUptimeMs = attemptUptimeMs,
+                        )
+                    }
+                    recordSummary("QUICK_SEARCH -> ${action.targetItem.primaryProfileKey.toDiagnosticToken()}")
                 }
             }
 

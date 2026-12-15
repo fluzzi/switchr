@@ -1,11 +1,13 @@
 package com.switchr.app.service
 
 import android.accessibilityservice.AccessibilityService
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.LauncherApps
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Rect
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -564,8 +566,50 @@ class SwitchrAccessibilityService : AccessibilityService() {
                     handleGlobalHomeConfirmed(attemptStartedAtUptimeMs)
                 }
             },
+            isSplitScreenActiveProvider = {
+                val bounds = readScreenBoundsAndStatusBarInset().first
+                WindowSnapshotAnalyzer.isSplitScreenMultiWindowActive(bounds, latestObservedWindows)
+            },
+            onTogglePinItem = { edge, targetItem ->
+                val activeEngine = mruEngine
+                val activeScope = serviceScope
+                if (activeEngine != null && activeScope != null && instanceSessionId == sessionId) {
+                    activeScope.launch(Dispatchers.IO) {
+                        if (instanceSessionId == sessionId) {
+                            activeEngine.togglePinFromEdge(
+                                edge = edge,
+                                packageName = targetItem.packageName,
+                                userId = targetItem.userId,
+                                activityName = targetItem.activityName,
+                                secondaryPackageName = targetItem.secondaryPackageName,
+                                secondaryUserId = targetItem.secondaryUserId,
+                            )
+                        }
+                    }
+                }
+            },
+            onRemoveMruItem = { targetItem ->
+                val activeEngine = mruEngine
+                val activeScope = serviceScope
+                if (activeEngine != null && activeScope != null && instanceSessionId == sessionId) {
+                    activeScope.launch(Dispatchers.IO) {
+                        if (instanceSessionId == sessionId) {
+                            activeEngine.onAppForceClosed(targetItem.packageName, targetItem.userId)
+                        }
+                    }
+                }
+            },
+            onOpenAppInfo = { targetItem ->
+                if (instanceSessionId == sessionId) {
+                    openAppDetailsScreen(targetItem)
+                }
+            },
+            onSplitScreenLaunchResult = { splitOutcome ->
+                Log.i(MRU_TAG, "splitScreenLaunch=$splitOutcome")
+            },
         )
         switcherCoordinator = localSwitcherCoordinator
+        windowRenderer.onBackPressedDelegate = { localSwitcherCoordinator.onOverlayBackPressed() }
 
         val touchStreamListener = EdgeTouchStreamListener { edge, role, action, rawX, rawY, eventTimeMs, switchrBounds, delegatedBackZones, screenBounds, density ->
             localSwitcherCoordinator.onEdgeTouch(
@@ -714,6 +758,13 @@ class SwitchrAccessibilityService : AccessibilityService() {
             }
         }
         scope.launch {
+            SwitchrNotificationListenerService.unreadBadges.collect { badgesByApp ->
+                if (instanceSessionId == sessionId) {
+                    engine.updateUnreadBadges(badgesByApp)
+                }
+            }
+        }
+        scope.launch {
             mruRuntimeHub.commandsFlow.collect { command ->
                 if (instanceSessionId != sessionId) return@collect
                 val activeActions = actionCoordinator ?: return@collect
@@ -813,6 +864,21 @@ class SwitchrAccessibilityService : AccessibilityService() {
                         }
                     }
 
+                    is MruRuntimeCommand.TogglePinFromSlidebar -> {
+                        val res = engine.togglePinFromEdge(
+                            edge = command.edge,
+                            packageName = command.packageName,
+                            userId = command.userId,
+                            activityName = command.activityName,
+                            secondaryPackageName = command.secondaryPackageName,
+                            secondaryUserId = command.secondaryUserId,
+                        )
+                        Log.i(
+                            MRU_TAG,
+                            "togglePinFromSlidebar edge=${command.edge} pkg=${command.packageName} result=$res",
+                        )
+                    }
+
                     is MruRuntimeCommand.RefreshBootstrap -> {
                         val wasHydrated = engine.state.value.isHydrated
                         val refreshed = engine.refreshBootstrap()
@@ -846,6 +912,18 @@ class SwitchrAccessibilityService : AccessibilityService() {
 
         if (eventType != WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT &&
             eventType != WindowSnapshotAnalyzer.TYPE_WINDOWS_CHANGED_EVENT
+        ) {
+            return
+        }
+
+        val quickSearchActive = switcherCoordinator?.isQuickSearchOpen == true
+        if (shouldIgnoreAccessibilityEventDuringQuickSearch(
+                isQuickSearchOpen = quickSearchActive,
+                eventType = eventType,
+                eventPackageName = eventPackageName,
+                ownPackageName = resolvedOwnPackage,
+                knownImePackages = knownNonAppPackages,
+            )
         ) {
             return
         }
@@ -965,11 +1043,13 @@ class SwitchrAccessibilityService : AccessibilityService() {
                 privilegedRefreshFlow?.tryEmit(Unit)
             }
         } else {
-            reconcileActiveWindowAndSyncMru(
-                observedWindows = observedWindows,
-                nowUptimeMs = eventUptimeMs,
-                emitRefreshIfCacheExpired = true,
-            )
+            if (!quickSearchActive) {
+                reconcileActiveWindowAndSyncMru(
+                    observedWindows = observedWindows,
+                    nowUptimeMs = eventUptimeMs,
+                    emitRefreshIfCacheExpired = true,
+                )
+            }
         }
 
         refreshOverlayEnvironment(preloadedWindows = observedWindows)
@@ -1418,6 +1498,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
                 ),
                 layer = windowInfo.layer,
                 isActive = windowInfo.isActive,
+                isInPictureInPicture = windowInfo.isInPictureInPictureMode,
             )
         }
         val immutable = java.util.List.copyOf(result)
@@ -1460,14 +1541,52 @@ class SwitchrAccessibilityService : AccessibilityService() {
             foregroundUserId = fgState.currentForegroundUserId,
         )
         val config = runtimeHub.configFlow.value
-        switcherCoordinator?.onEnvironmentChanged(
+        val activeSwitcher = switcherCoordinator
+        val isQuickSearchOpen = activeSwitcher?.isQuickSearchOpen == true
+        activeSwitcher?.onEnvironmentChanged(
             screenBounds = env.screenBounds,
-            suppressedByFullscreen = config.autoHideInFullscreen && env.isFullscreen,
+            suppressedByFullscreen = if (isQuickSearchOpen) {
+                env.isFullscreen && config.autoHideInFullscreen && !env.isImeVisible
+            } else {
+                config.autoHideInFullscreen && env.isFullscreen
+            },
         )
         activeCoordinator.evaluateAndApply(
             env = env,
             config = config,
         )
+    }
+
+    private fun openAppDetailsScreen(item: SwitcherItemModel) {
+        val pkg = item.packageName.trim()
+        if (pkg.isEmpty()) return
+        val launcherApps = runCatching { getSystemService(LauncherApps::class.java) }.getOrNull()
+        val targetHandle = AndroidUserHandleBridge.findUserHandle(applicationContext, item.userId)
+        val component = run {
+            val explicitAct = item.activityName?.trim()?.takeIf { it.isNotEmpty() }
+            if (explicitAct != null) {
+                ComponentName(pkg, explicitAct)
+            } else if (launcherApps != null && targetHandle != null) {
+                runCatching {
+                    launcherApps.getActivityList(pkg, targetHandle).firstOrNull()?.componentName
+                }.getOrNull()
+            } else {
+                null
+            }
+        }
+        if (launcherApps != null && targetHandle != null && component != null) {
+            val launched = runCatching {
+                launcherApps.startAppDetailsActivity(component, targetHandle, null, null)
+                true
+            }.getOrDefault(false)
+            if (launched) return
+        }
+        val fallbackIntent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", pkg, null),
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { startActivity(fallbackIntent) }
+            .onFailure { Log.w(TAG, "Failed opening app details for ${item.primaryProfileKey.toDiagnosticToken()}", it) }
     }
 
     private fun teardownTriggerSession(restoreSystemBackOnDisconnect: Boolean = false) {
@@ -1760,4 +1879,20 @@ internal fun resolveLiveExternalForegroundApp(
             app.packageName != WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE &&
             app.packageName !in knownNonAppPackages
     }
+}
+
+internal fun shouldIgnoreAccessibilityEventDuringQuickSearch(
+    isQuickSearchOpen: Boolean,
+    eventType: Int,
+    eventPackageName: String?,
+    ownPackageName: String,
+    knownImePackages: Set<String>,
+): Boolean {
+    if (!isQuickSearchOpen) return false
+    if (eventType != WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT) return false
+    val pkg = eventPackageName?.trim().orEmpty()
+    if (pkg.isEmpty()) return false
+    return pkg == ownPackageName.trim() ||
+        pkg == WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE ||
+        pkg in knownImePackages
 }

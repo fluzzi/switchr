@@ -637,4 +637,91 @@ class SettingsModelsAndLogicTest {
         )
         assertEquals(188f, preview.swipeDownThresholdDp, 0.0001f)
     }
+
+    @Test
+    fun notificationListenerPermissionCheckerEnforcesExactMatchingAgainstPrefixSpoofing() {
+        val ownPkg = "com.switchr.app"
+        val svcClass = "com.switchr.app.service.SwitchrNotificationListenerService"
+
+        assertTrue(
+            NotificationListenerPermissionChecker.isServiceEnabled(
+                enabledListenersFlat = "com.other/Svc:$ownPkg/$svcClass",
+                ownPackageName = ownPkg,
+                serviceClassName = svcClass,
+            ),
+        )
+        assertTrue(
+            NotificationListenerPermissionChecker.isServiceEnabled(
+                enabledListenersFlat = " $ownPkg/.service.SwitchrNotificationListenerService : com.other/A",
+                ownPackageName = ownPkg,
+                serviceClassName = svcClass,
+            ),
+        )
+
+        // Counterexamples: spoofing similar package prefixes or class suffixes must fail closed
+        assertFalse(
+            NotificationListenerPermissionChecker.isServiceEnabled(
+                enabledListenersFlat = "com.switchr.app.evil/$svcClass",
+                ownPackageName = ownPkg,
+                serviceClassName = svcClass,
+            ),
+        )
+        assertFalse(
+            NotificationListenerPermissionChecker.isServiceEnabled(
+                enabledListenersFlat = "$ownPkg/${svcClass}Fake",
+                ownPackageName = ownPkg,
+                serviceClassName = svcClass,
+            ),
+        )
+        assertFalse(NotificationListenerPermissionChecker.isServiceEnabled(null, ownPkg, svcClass))
+        assertFalse(NotificationListenerPermissionChecker.isServiceEnabled("", ownPkg, svcClass))
+        assertFalse(NotificationListenerPermissionChecker.isServiceEnabled("$ownPkg/$svcClass", "", svcClass))
+    }
+
+    @Test
+    fun rankQuickSearchResultsPrioritizesMatchTiersMruAndWorkProfilesWithinLimit() {
+        val ownPkgCatalog = (1..30).map { i ->
+            LaunchableAppInfo(
+                packageName = "com.batch.app$i",
+                activityName = "com.batch.app$i.Main",
+                label = "App $i",
+                userId = 0,
+            )
+        }
+        val slack0 = LaunchableAppInfo("com.slack", "com.slack.Main", "Slack", userId = 0, isWorkProfile = false)
+        val slack10 = LaunchableAppInfo("com.slack", "com.slack.Main", "Slack", userId = 10, isWorkProfile = true)
+        val wordSlack = LaunchableAppInfo("com.notes.app", "com.notes.Main", "My Slack Notes", userId = 0)
+        val substringApp = LaunchableAppInfo("com.sub", "com.sub.Main", "Unislackish", userId = 0)
+        val pkgMatch = LaunchableAppInfo("org.slack.bridge", "org.slack.Main", "Workspace Bridge", userId = 0)
+
+        val catalog = listOf(pkgMatch, substringApp, wordSlack, slack10, slack0) + ownPkgCatalog
+
+        // Empty query puts MRU keys first (keeping u10 separate from u0) and respects default limit 24
+        val emptyQueryRanked = AppsCatalogFilter.rankQuickSearchResults(
+            catalog = catalog,
+            mruKeys = listOf(slack10.profileKey, pkgMatch.profileKey),
+            query = "   ",
+        )
+        assertEquals(24, emptyQueryRanked.size)
+        assertEquals(slack10.profileKey, emptyQueryRanked[0].profileKey)
+        assertEquals(pkgMatch.profileKey, emptyQueryRanked[1].profileKey)
+
+        // Query "slack" ranks: Tier 0 startsWith (slack0 vs slack10 by userId/MRU) -> Tier 1 word -> Tier 2 substring -> Tier 3 pkg
+        val queried = AppsCatalogFilter.rankQuickSearchResults(
+            catalog = catalog,
+            mruKeys = listOf(slack0.profileKey),
+            query = "  SlAcK ",
+            limit = 10,
+        )
+        assertEquals(
+            listOf(
+                slack0.profileKey,
+                slack10.profileKey,
+                wordSlack.profileKey,
+                substringApp.profileKey,
+                pkgMatch.profileKey,
+            ),
+            queried.map { it.profileKey },
+        )
+    }
 }

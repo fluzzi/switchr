@@ -340,6 +340,8 @@ class IconPackPersistedConfig private constructor(
     val activePackPackageName: String?,
     val themedMonochromeFallback: Boolean,
     val overrides: Map<NormalizedComponent, AppIconOverride>,
+    val iconShape: IconShapeSpec,
+    val legacyReshapeMode: LegacyIconReshapeMode,
 ) {
     init {
         require(
@@ -354,10 +356,14 @@ class IconPackPersistedConfig private constructor(
         activePackPackageName: String? = this.activePackPackageName,
         themedMonochromeFallback: Boolean = this.themedMonochromeFallback,
         overrides: Map<NormalizedComponent, AppIconOverride> = this.overrides,
+        iconShape: IconShapeSpec = this.iconShape,
+        legacyReshapeMode: LegacyIconReshapeMode = this.legacyReshapeMode,
     ): IconPackPersistedConfig = invoke(
         activePackPackageName = activePackPackageName,
         themedMonochromeFallback = themedMonochromeFallback,
         overrides = overrides,
+        iconShape = iconShape,
+        legacyReshapeMode = legacyReshapeMode,
     )
 
     override fun equals(other: Any?): Boolean {
@@ -365,29 +371,38 @@ class IconPackPersistedConfig private constructor(
         if (other !is IconPackPersistedConfig) return false
         return activePackPackageName == other.activePackPackageName &&
             themedMonochromeFallback == other.themedMonochromeFallback &&
-            overrides == other.overrides
+            overrides == other.overrides &&
+            iconShape == other.iconShape &&
+            legacyReshapeMode == other.legacyReshapeMode
     }
 
     override fun hashCode(): Int {
         var result = activePackPackageName?.hashCode() ?: 0
         result = 31 * result + themedMonochromeFallback.hashCode()
         result = 31 * result + overrides.hashCode()
+        result = 31 * result + iconShape.hashCode()
+        result = 31 * result + legacyReshapeMode.hashCode()
         return result
     }
 
     override fun toString(): String =
         "IconPackPersistedConfig(activePackPackageName=$activePackPackageName, " +
-            "themedMonochromeFallback=$themedMonochromeFallback, overrides=$overrides)"
+            "themedMonochromeFallback=$themedMonochromeFallback, overrides=$overrides, " +
+            "iconShape=${iconShape.cacheToken}, legacyReshapeMode=$legacyReshapeMode)"
 
     companion object {
         operator fun invoke(
             activePackPackageName: String? = null,
             themedMonochromeFallback: Boolean = false,
             overrides: Map<NormalizedComponent, AppIconOverride> = emptyMap(),
+            iconShape: IconShapeSpec = IconShapeSpec.DEFAULT,
+            legacyReshapeMode: LegacyIconReshapeMode = LegacyIconReshapeMode.OFF,
         ): IconPackPersistedConfig = IconPackPersistedConfig(
             activePackPackageName = activePackPackageName,
             themedMonochromeFallback = themedMonochromeFallback,
             overrides = java.util.Map.copyOf(overrides),
+            iconShape = iconShape,
+            legacyReshapeMode = legacyReshapeMode,
         )
     }
 }
@@ -483,6 +498,8 @@ class PrewarmStructuralKey private constructor(
     val overrides: Map<NormalizedComponent, AppIconOverride>,
     val calendarTag: String,
     val activeMonochromePalette: MonochromePalette?,
+    val iconShape: IconShapeSpec,
+    val legacyReshapeMode: LegacyIconReshapeMode,
 ) {
     fun copy(
         targets: Set<IconResolveRequest> = this.targets,
@@ -492,6 +509,8 @@ class PrewarmStructuralKey private constructor(
         overrides: Map<NormalizedComponent, AppIconOverride> = this.overrides,
         calendarTag: String = this.calendarTag,
         activeMonochromePalette: MonochromePalette? = this.activeMonochromePalette,
+        iconShape: IconShapeSpec = this.iconShape,
+        legacyReshapeMode: LegacyIconReshapeMode = this.legacyReshapeMode,
     ): PrewarmStructuralKey = invoke(
         targets = targets,
         activePackPackageName = activePackPackageName,
@@ -500,6 +519,8 @@ class PrewarmStructuralKey private constructor(
         overrides = overrides,
         calendarTag = calendarTag,
         activeMonochromePalette = activeMonochromePalette,
+        iconShape = iconShape,
+        legacyReshapeMode = legacyReshapeMode,
     )
 
     override fun equals(other: Any?): Boolean {
@@ -511,7 +532,9 @@ class PrewarmStructuralKey private constructor(
             themedMonochromeFallback == other.themedMonochromeFallback &&
             overrides == other.overrides &&
             calendarTag == other.calendarTag &&
-            activeMonochromePalette == other.activeMonochromePalette
+            activeMonochromePalette == other.activeMonochromePalette &&
+            iconShape == other.iconShape &&
+            legacyReshapeMode == other.legacyReshapeMode
     }
 
     override fun hashCode(): Int {
@@ -522,13 +545,16 @@ class PrewarmStructuralKey private constructor(
         result = 31 * result + overrides.hashCode()
         result = 31 * result + calendarTag.hashCode()
         result = 31 * result + (activeMonochromePalette?.hashCode() ?: 0)
+        result = 31 * result + iconShape.hashCode()
+        result = 31 * result + legacyReshapeMode.hashCode()
         return result
     }
 
     override fun toString(): String =
         "PrewarmStructuralKey(targets=${targets.size}, activePack=$activePackPackageName, " +
             "ver=$activePackVersionCode, mono=$themedMonochromeFallback, overrides=${overrides.size}, " +
-            "calendarTag=$calendarTag, palette=${activeMonochromePalette?.cacheToken})"
+            "calendarTag=$calendarTag, palette=${activeMonochromePalette?.cacheToken}, " +
+            "shape=${iconShape.cacheToken}, legacy=$legacyReshapeMode)"
 
     companion object {
         operator fun invoke(
@@ -539,6 +565,8 @@ class PrewarmStructuralKey private constructor(
             overrides: Map<NormalizedComponent, AppIconOverride>,
             calendarTag: String,
             activeMonochromePalette: MonochromePalette? = null,
+            iconShape: IconShapeSpec = IconShapeSpec.DEFAULT,
+            legacyReshapeMode: LegacyIconReshapeMode = LegacyIconReshapeMode.OFF,
         ): PrewarmStructuralKey = PrewarmStructuralKey(
             targets = java.util.Set.copyOf(targets),
             activePackPackageName = activePackPackageName,
@@ -547,6 +575,8 @@ class PrewarmStructuralKey private constructor(
             overrides = java.util.Map.copyOf(overrides),
             calendarTag = calendarTag,
             activeMonochromePalette = activeMonochromePalette,
+            iconShape = iconShape,
+            legacyReshapeMode = legacyReshapeMode,
         )
     }
 }
@@ -585,6 +615,8 @@ class IconPackRuntimeSnapshot private constructor(
     val generation: Long,
     val activeMonochromePalette: MonochromePalette?,
     val resolvedAccentsByApp: Map<AppProfileKey, Int>,
+    val iconShape: IconShapeSpec,
+    val legacyReshapeMode: LegacyIconReshapeMode,
 ) {
     fun copy(
         isHydrated: Boolean = this.isHydrated,
@@ -607,6 +639,8 @@ class IconPackRuntimeSnapshot private constructor(
         generation: Long = this.generation,
         activeMonochromePalette: MonochromePalette? = this.activeMonochromePalette,
         resolvedAccentsByApp: Map<AppProfileKey, Int> = this.resolvedAccentsByApp,
+        iconShape: IconShapeSpec = this.iconShape,
+        legacyReshapeMode: LegacyIconReshapeMode = this.legacyReshapeMode,
     ): IconPackRuntimeSnapshot = invoke(
         isHydrated = isHydrated,
         isPersistenceDegraded = isPersistenceDegraded,
@@ -628,6 +662,8 @@ class IconPackRuntimeSnapshot private constructor(
         generation = generation,
         activeMonochromePalette = activeMonochromePalette,
         resolvedAccentsByApp = resolvedAccentsByApp,
+        iconShape = iconShape,
+        legacyReshapeMode = legacyReshapeMode,
     )
 
     override fun equals(other: Any?): Boolean {
@@ -652,7 +688,9 @@ class IconPackRuntimeSnapshot private constructor(
             resolvedAccentsByApp == other.resolvedAccentsByApp &&
             cacheMetrics == other.cacheMetrics &&
             generation == other.generation &&
-            activeMonochromePalette == other.activeMonochromePalette
+            activeMonochromePalette == other.activeMonochromePalette &&
+            iconShape == other.iconShape &&
+            legacyReshapeMode == other.legacyReshapeMode
     }
 
     override fun hashCode(): Int {
@@ -676,6 +714,8 @@ class IconPackRuntimeSnapshot private constructor(
         result = 31 * result + cacheMetrics.hashCode()
         result = 31 * result + generation.hashCode()
         result = 31 * result + (activeMonochromePalette?.hashCode() ?: 0)
+        result = 31 * result + iconShape.hashCode()
+        result = 31 * result + legacyReshapeMode.hashCode()
         return result
     }
 
@@ -683,7 +723,7 @@ class IconPackRuntimeSnapshot private constructor(
         "IconPackRuntimeSnapshot(isHydrated=$isHydrated, activePack=$activePackPackageName, " +
             "installedPacks=${installedPacks.size}, overrides=${overrides.size}, " +
             "accents=${resolvedAccentsByApp.size}, palette=${activeMonochromePalette?.cacheToken}, " +
-            "generation=$generation)"
+            "shape=${iconShape.cacheToken}, legacy=$legacyReshapeMode, generation=$generation)"
 
     companion object {
         operator fun invoke(
@@ -707,6 +747,8 @@ class IconPackRuntimeSnapshot private constructor(
             generation: Long = 0L,
             activeMonochromePalette: MonochromePalette? = null,
             resolvedAccentsByApp: Map<AppProfileKey, Int> = emptyMap(),
+            iconShape: IconShapeSpec = IconShapeSpec.DEFAULT,
+            legacyReshapeMode: LegacyIconReshapeMode = LegacyIconReshapeMode.OFF,
         ): IconPackRuntimeSnapshot = IconPackRuntimeSnapshot(
             isHydrated = isHydrated,
             isPersistenceDegraded = isPersistenceDegraded,
@@ -728,6 +770,8 @@ class IconPackRuntimeSnapshot private constructor(
             generation = generation,
             activeMonochromePalette = activeMonochromePalette,
             resolvedAccentsByApp = java.util.Map.copyOf(resolvedAccentsByApp),
+            iconShape = iconShape,
+            legacyReshapeMode = legacyReshapeMode,
         )
     }
 }

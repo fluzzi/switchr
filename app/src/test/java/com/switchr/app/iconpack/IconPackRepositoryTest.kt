@@ -1317,4 +1317,245 @@ class IconPackRepositoryTest {
         assertNull(repo.peekMemoryIcon(pkg, act, userId = 0))
         assertTrue(diskDir.listFiles { _, name -> name.endsWith(".icache") }.isNullOrEmpty())
     }
+
+    @Test
+    fun shapeAndLegacyReshapeInvalidationRollsBackOnErrorAndOrdersPackMaskWithFinalWorkBadge() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val diskDir = File(tempFolder.root, "shape_2f_repo")
+        val codec = FakeBitmapCodec()
+        val packPkg = "com.pack.mixed"
+        val appPkg = "com.demo.app"
+        val appAct = "com.demo.app.Main"
+        val trace = mutableListOf<String>()
+
+        val sysGateway = object : SystemAppIconGateway<FakeBitmap> {
+            override fun getInstalledAppVersionCode(packageName: String): Long = 10L
+
+            override fun loadSystemAppIcon(
+                packageName: String,
+                activityName: String?,
+                targetSizePx: Int,
+                preferMonochrome: Boolean,
+                monochromePalette: MonochromePalette?,
+            ): RawBitmapData<FakeBitmap>? = solidBitmapData("sys_legacy_$packageName", 0xFF335577.toInt())
+
+            override fun loadSystemAppIcon(
+                packageName: String,
+                activityName: String?,
+                targetSizePx: Int,
+                preferMonochrome: Boolean,
+                monochromePalette: MonochromePalette?,
+                userId: Int,
+                iconShape: IconShapeSpec,
+                legacyReshapeMode: LegacyIconReshapeMode,
+                applyIconShape: Boolean,
+                applyUserBadge: Boolean,
+            ): RawBitmapData<FakeBitmap>? {
+                trace += "sys:u=$userId:shape=$applyIconShape:badge=$applyUserBadge:sh=${iconShape.preset}:lr=$legacyReshapeMode"
+                return solidBitmapData(
+                    "sys_${iconShape.preset}_${legacyReshapeMode}_s=${applyIconShape}_b=${applyUserBadge}",
+                    0xFF335577.toInt(),
+                )
+            }
+
+            override fun reshapePackComposedIcon(
+                raw: RawBitmapData<FakeBitmap>,
+                iconShape: IconShapeSpec,
+                legacyReshapeMode: LegacyIconReshapeMode,
+            ): RawBitmapData<FakeBitmap> {
+                trace += "reshapeComposed:${iconShape.preset}:$legacyReshapeMode"
+                val px = raw.argbPixels.copyOf()
+                return RawBitmapData(
+                    bitmap = FakeBitmap("reshaped_${raw.bitmap.label}_${iconShape.preset}_$legacyReshapeMode", raw.widthPx, raw.heightPx, px),
+                    widthPx = raw.widthPx,
+                    heightPx = raw.heightPx,
+                    argbPixels = px,
+                )
+            }
+
+            override fun applyUserBadgeIfNeeded(
+                raw: RawBitmapData<FakeBitmap>,
+                userId: Int,
+            ): RawBitmapData<FakeBitmap> {
+                if (userId <= 0) return raw
+                trace += "badge:u=$userId:after=${raw.bitmap.label}"
+                val px = raw.argbPixels.copyOf()
+                px[px.lastIndex] = 0xFFFF8800.toInt()
+                return RawBitmapData(
+                    bitmap = FakeBitmap("badged_${raw.bitmap.label}_u$userId", raw.widthPx, raw.heightPx, px),
+                    widthPx = raw.widthPx,
+                    heightPx = raw.heightPx,
+                    argbPixels = px,
+                )
+            }
+        }
+
+        val packGateway = object : ExternalIconPackGateway<FakeBitmap> {
+            private val packs = listOf(IconPackInfo(packPkg, "MixedPack", 3L))
+            private val filter = AppFilterDefinition(
+                xmlOrigin = AppFilterXmlOrigin.RES_XML,
+                iconBacks = listOf("icon_back"),
+                iconMasks = listOf("icon_mask"),
+                scaleFactor = 0.8f,
+                referencedDrawables = setOf("icon_back", "icon_mask"),
+            )
+
+            override fun discoverInstalledIconPacks(): List<IconPackInfo> = packs
+            override fun getPackVersionCode(packPackageName: String): Long? = 3L
+            override fun loadAppFilter(packPackageName: String): AppFilterDefinition = filter
+            override fun loadSearchableDrawableCatalog(packPackageName: String, appFilter: AppFilterDefinition): Set<String> =
+                filter.referencedDrawables
+
+            override fun hasPackDrawable(packPackageName: String, drawableName: String): Boolean =
+                drawableName == "icon_back" || drawableName == "icon_mask"
+
+            override fun loadPackDrawable(
+                packPackageName: String,
+                drawableName: String,
+                targetSizePx: Int,
+            ): RawBitmapData<FakeBitmap>? = when (drawableName) {
+                "icon_back" -> solidBitmapData("icon_back", 0xFF102030.toInt())
+                "icon_mask" -> solidBitmapData("icon_mask", 0xFF000000.toInt())
+                else -> null
+            }
+
+            override fun loadPackDrawable(
+                packPackageName: String,
+                drawableName: String,
+                targetSizePx: Int,
+                iconShape: IconShapeSpec,
+                legacyReshapeMode: LegacyIconReshapeMode,
+            ): RawBitmapData<FakeBitmap>? {
+                trace += "packDrawable:$drawableName:${iconShape.preset}:$legacyReshapeMode"
+                return loadPackDrawable(packPackageName, drawableName, targetSizePx)
+            }
+        }
+
+        val persistence = FakePersistence(IconPackPersistedConfig(activePackPackageName = packPkg))
+        val diskCache = FileIconDiskCache(diskDir, codec)
+        val repo = IconPackRepository(
+            packGateway = packGateway,
+            systemGateway = sysGateway,
+            bitmapCodec = codec,
+            iconCompositor = PureJvmArgbIconCompositor { w, h, px -> FakeBitmap("composed", w, h, px) },
+            persistence = persistence,
+            diskCache = diskCache,
+            repositoryScope = backgroundScope,
+            ioDispatcher = dispatcher,
+            computeDispatcher = dispatcher,
+        )
+
+        // 1. PACK_MASK_COMPOSED under default OFF: raw baseIcon (no shape, no badge), NO reshapeComposed, Work badge strictly last
+        trace.clear()
+        val composedOff = repo.resolveAppIcon(appPkg, appAct, userId = 10)!!
+        assertEquals(IconResolutionOrigin.PACK_MASK_COMPOSED, composedOff.resolutionOrigin)
+        assertEquals(0xFFFF8800.toInt(), composedOff.bitmap.pixels.last())
+        assertTrue(trace.any { it.startsWith("sys:u=10:shape=false:badge=false:") })
+        assertFalse(trace.any { it.startsWith("reshapeComposed:") })
+        assertTrue(trace.last().startsWith("badge:u=10:"))
+        assertFalse(diskDir.listFiles { _, n -> n.endsWith(".icache") }.isNullOrEmpty())
+
+        // 2. Write failure on setIconShape must roll back cleanly leaving RAM, disk, and state intact
+        persistence.writeError = IOException("disk full")
+        val failedShape = repo.setIconShape(IconShapeSpec(preset = IconShapePreset.FLOWER))
+        assertTrue(failedShape is IconPackMutationResult.PersistenceFailed)
+        assertEquals(IconShapeSpec.DEFAULT, repo.state.value.iconShape)
+        assertNotNull(repo.peekMemoryIcon(appPkg, appAct, userId = 10))
+        assertFalse(diskDir.listFiles { _, n -> n.endsWith(".icache") }.isNullOrEmpty())
+
+        // 3. Successful setIconShape + setLegacyReshapeMode(AUTO) invalidates RAM+disk and runs reshapeComposed before badge
+        persistence.writeError = null
+        assertEquals(
+            IconPackMutationResult.Committed,
+            repo.setIconShape(IconShapeSpec(preset = IconShapePreset.FLOWER)),
+        )
+        assertNull(repo.peekMemoryIcon(appPkg, appAct, userId = 10))
+        assertTrue(diskDir.listFiles { _, n -> n.endsWith(".icache") }.isNullOrEmpty())
+        assertEquals(IconShapePreset.FLOWER, repo.state.value.iconShape.preset)
+
+        assertEquals(
+            IconPackMutationResult.Committed,
+            repo.setLegacyReshapeMode(LegacyIconReshapeMode.AUTO),
+        )
+        assertEquals(LegacyIconReshapeMode.AUTO, repo.state.value.legacyReshapeMode)
+
+        trace.clear()
+        val composedAuto = repo.resolveAppIcon(appPkg, appAct, userId = 10)!!
+        assertEquals(IconResolutionOrigin.PACK_MASK_COMPOSED, composedAuto.resolutionOrigin)
+        assertEquals(0xFFFF8800.toInt(), composedAuto.bitmap.pixels.last())
+        val baseIdx = trace.indexOfFirst { it.startsWith("sys:u=10:shape=false:badge=false:") }
+        val reshapeIdx = trace.indexOfFirst { it == "reshapeComposed:FLOWER:AUTO" }
+        val badgeIdx = trace.indexOfFirst { it.startsWith("badge:u=10:after=reshaped_composed_FLOWER_AUTO") }
+        assertTrue("Expected baseIcon -> reshapeComposed -> Work badge order in $trace", baseIdx >= 0 && reshapeIdx > baseIdx && badgeIdx > reshapeIdx)
+
+        // 4. ALWAYS mode also runs reshapeComposed before final Work badge
+        assertEquals(
+            IconPackMutationResult.Committed,
+            repo.setLegacyReshapeMode(LegacyIconReshapeMode.ALWAYS),
+        )
+        trace.clear()
+        val composedAlways = repo.resolveAppIcon(appPkg, appAct, userId = 10)!!
+        assertEquals(IconResolutionOrigin.PACK_MASK_COMPOSED, composedAlways.resolutionOrigin)
+        assertTrue(trace.contains("reshapeComposed:FLOWER:ALWAYS"))
+        assertTrue(trace.last().startsWith("badge:u=10:after=reshaped_composed_FLOWER_ALWAYS"))
+    }
+
+    @Test
+    fun staleColdResolutionAfterIconShapeChangeIsDiscardedFromRamAndDisk() {
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            runBlocking {
+                val execDispatcher = pool.asCoroutineDispatcher()
+                val diskDir = File(tempFolder.root, "shape_race")
+                val codec = FakeBitmapCodec()
+                val pkg = "com.race.app"
+                val act = "com.race.app.Main"
+                val enteredColdLoad = CountDownLatch(1)
+                val releaseColdLoad = CountDownLatch(1)
+
+                val sysGateway = FakeSystemGateway().apply {
+                    versionCodes[pkg] = 5L
+                    icons[pkg] = solidBitmapData("old_round_icon", 0xFF11AA22.toInt())
+                    onBeforeLoadIconHook = { targetPkg ->
+                        if (targetPkg == pkg && releaseColdLoad.count > 0L) {
+                            enteredColdLoad.countDown()
+                            assertTrue(releaseColdLoad.await(5, TimeUnit.SECONDS))
+                        }
+                    }
+                }
+                val persistence = FakePersistence()
+                val diskCache = FileIconDiskCache(diskDir, codec)
+                val repoScope = CoroutineScope(SupervisorJob() + execDispatcher)
+                val repo = IconPackRepository(
+                    packGateway = FakePackGateway(),
+                    systemGateway = sysGateway,
+                    bitmapCodec = codec,
+                    iconCompositor = PureJvmArgbIconCompositor { w, h, px -> FakeBitmap("c", w, h, px) },
+                    persistence = persistence,
+                    diskCache = diskCache,
+                    repositoryScope = repoScope,
+                    ioDispatcher = execDispatcher,
+                    computeDispatcher = execDispatcher,
+                )
+
+                val coldJob = async(execDispatcher) { repo.resolveAppIcon(pkg, act) }
+                assertTrue(enteredColdLoad.await(5, TimeUnit.SECONDS))
+
+                // Concurrent shape mutation advances globalGeneration while cold resolve is suspended
+                assertEquals(
+                    IconPackMutationResult.Committed,
+                    repo.setIconShape(IconShapeSpec(preset = IconShapePreset.HEXAGON_POINTY)),
+                )
+                releaseColdLoad.countDown()
+                coldJob.await()
+
+                // Stale ROUND icon must not pollute RAM or disk under the new HEXAGON_POINTY state
+                assertNull(repo.peekMemoryIcon(pkg, act))
+                assertTrue(diskDir.listFiles { _, n -> n.endsWith(".icache") }.isNullOrEmpty())
+                repoScope.coroutineContext[Job]?.cancelAndJoin()
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+    }
 }

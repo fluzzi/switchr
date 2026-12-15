@@ -261,4 +261,80 @@
     <string name="diag_debug_trace_btn_copy">Copiar traza</string>
     <string name="diag_debug_trace_copied_feedback">Traza copiada</string>
     <string name="diag_debug_trace_btn_clear">Limpiar traza</string>
+
+    <!-- 2E Micro-Badges -->
+    <string name="notification_listener_label" formatted="false">Switchr Badges (100% local)</string>
+    <string name="switcher_badges_toggle">2E Micro-badges de notificaciones</string>
+    <string name="switcher_badges_hint" formatted="false">Muestra puntos y contadores sin leer 100% en RAM (0 red).</string>
+    <string name="switcher_badges_perm_granted">Acceso a notificaciones activo</string>
+    <string name="switcher_badges_perm_missing">Permiso de notificaciones requerido</string>
+    <string name="switcher_badges_grant_btn">Conceder permiso</string>
+
+    <!-- 3A Popover Slidebar -->
+    <string name="slidebar_action_pin">Fijar en Slidebar</string>
+    <string name="slidebar_action_unpin">Desfijar de Slidebar</string>
+    <string name="slidebar_action_split_screen">Abrir en pantalla dividida</string>
+    <string name="slidebar_action_app_info">Info de la app</string>
+
+    <!-- 3B App Pairs -->
+    <string name="apps_pairs_section">3B App Pairs (Pantalla Dividida)</string>
+    <string name="apps_pairs_hint">Combina dos apps o perfiles (ej. Personal + Trabajo) en un acceso fijo.</string>
+    <string name="apps_pairs_create_btn">Crear App Pair</string>
+    <string name="apps_pairs_dialog_title">Nuevo App Pair (%1$s)</string>
+    <string name="apps_pairs_primary_label">App superior / izquierda</string>
+    <string name="apps_pairs_secondary_label">App inferior / derecha</string>
+    <string name="apps_pairs_swap_desc">Invertir apps del par</string>
+    <string name="apps_pairs_select_placeholder">Seleccionar app…</string>
+    <string name="apps_pairs_save">Guardar par</string>
+    <string name="apps_pairs_cancel">Cancelar</string>
+    <string name="apps_pairs_delete">Quitar par</string>
+    <string name="apps_pairs_duplicate_warning">Ese par exacto ya existe en este slot.</string>
+    <string name="apps_pairs_same_warning">Elige dos apps o perfiles distintos.</string>
+    <string name="apps_pairs_empty">Sin App Pairs fijados en este slot.</string>
+
+    <!-- 3C Quick Search -->
+    <string name="switcher_quick_search_toggle">3C Búsqueda rápida en Slidebar</string>
+    <string name="switcher_quick_search_hint">Añade un botón de lupa arriba en Slidebar para buscar y lanzar cualquier app.</string>
+    <string name="quick_search_label">Buscar</string>
+    <string name="quick_search_input_hint">Buscar app…</string>
+    <string name="quick_search_empty">Sin apps coincidentes.</string>
+    <string name="quick_search_work_badge">Trabajo</string>
+    <string name="quick_search_clear_desc">Limpiar búsqueda</string>
+
+    <!-- 2F Adaptive Icon Shapes & Reshape Legacy -->
+    <string name="icons_shape_section">2F Forma de íconos Adaptive</string>
+    <string name="icons_shape_active_summary">Forma activa: %1$s</string>
+    <string name="icons_shape_more_btn">Más formas (10)</string>
+    <string name="icons_shape_custom_btn">Personalizar</string>
+    <string name="icons_shape_more_title">Elegir forma de ícono</string>
+    <string name="icons_shape_custom_title">Forma personalizada</string>
+    <string name="icons_shape_corner_family">Tipo de esquina</string>
+    <string name="icons_shape_family_rounded">Redondeada</string>
+    <string name="icons_shape_family_cut">Cortada</string>
+    <string name="icons_shape_corners_linked">Vincular las 4 esquinas</string>
+    <string name="icons_shape_corner_all">Radio uniforme (%1$d%%)</string>
+    <string name="icons_shape_corner_tl">Sup. izquierda (%1$d%%)</string>
+    <string name="icons_shape_corner_tr">Sup. derecha (%1$d%%)</string>
+    <string name="icons_shape_corner_br">Inf. derecha (%1$d%%)</string>
+    <string name="icons_shape_corner_bl">Inf. izquierda (%1$d%%)</string>
+    <string name="icons_shape_apply">Aplicar forma</string>
+    <string name="icons_legacy_reshape_title">Adaptar íconos antiguos (Reshape Legacy)</string>
+    <string name="icons_legacy_reshape_off">Desactivado</string>
+    <string name="icons_legacy_reshape_auto">Automático</string>
+    <string name="icons_legacy_reshape_always">Siempre</string>
+    <string name="icons_shape_round">Round (Default)</string>
+    <string name="icons_shape_squircle">Squircle</string>
+    <string name="icons_shape_rounded_square">Rounded square</string>
+    <string name="icons_shape_flower">Flower</string>
+    <string name="icons_shape_square">Square</string>
+    <string name="icons_shape_teardrop">Teardrop</string>
+    <string name="icons_shape_pebble">Pebble</string>
+    <string name="icons_shape_vessel">Vessel</string>
+    <string name="icons_shape_pentagon">Pentagon</string>
+    <string name="icons_shape_hexagon_flat">Hexagon</string>
+    <string name="icons_shape_hexagon_pointy">Hexagon vert.</string>
+    <string name="icons_shape_heptagon">Heptagon</string>
+    <string name="icons_shape_octagon">Octagon</string>
+    <string name="icons_shape_crop">Crop</string>
+    <string name="icons_shape_custom">Custom</string>
 </resources>

@@ -142,6 +142,7 @@ class SwitcherEngineTest {
         val viewportHistory = mutableListOf<SlidebarViewportSnapshot>()
         val quickFlips = mutableListOf<Pair<EdgeSide, SwitcherItemModel>>()
         val commits = mutableListOf<SwitcherCommitAction>()
+        val closeUnsupportedEvents = mutableListOf<Pair<EdgeSide, SwitcherItemModel>>()
         val rollbacks = mutableListOf<Triple<String?, Boolean, Boolean>>()
         val liveSwitches = mutableListOf<SwitcherItemModel>()
         val telemetryEvents = mutableListOf<TelemetryCounterKind>()
@@ -247,7 +248,19 @@ class SwitcherEngineTest {
                         }
                     }
                     is SwitcherCommitAction.GlobalAction -> actionCoordinator.performSystemAction(action.action)
-                    SwitcherCommitAction.None -> Unit
+                    is SwitcherCommitAction.CloseSlidebarItem -> {
+                        val res = actionCoordinator.closeItem(action.targetItem)
+                        if (res is CloseAppResult.UnsupportedInStandardMode) {
+                            renderer.triggerCloseUnsupportedFeedback(action.edge, action.targetItem)
+                        }
+                    }
+                    is SwitcherCommitAction.RemoveSlidebarMruItem,
+                    is SwitcherCommitAction.TogglePinItem,
+                    is SwitcherCommitAction.OpenItemInSplitScreen,
+                    is SwitcherCommitAction.OpenAppInfo,
+                    is SwitcherCommitAction.LaunchQuickSearchApp,
+                    SwitcherCommitAction.None,
+                    -> Unit
                 }
             },
             onCancelRollback = { originPkg, originIsHome, hadLive ->
@@ -268,6 +281,10 @@ class SwitcherEngineTest {
                 if (kind != null) telemetryEvents += kind
             },
             liveForegroundAppProvider = { liveForegroundAppOverride },
+            onCloseUnsupportedFeedback = { edge, targetItem ->
+                closeUnsupportedEvents += edge to targetItem
+                renderer.triggerCloseUnsupportedFeedback(edge, targetItem)
+            },
         )
 
         fun advanceTo(targetMs: Long) {
@@ -4153,5 +4170,279 @@ class SwitcherEngineTest {
         } catch (_: IllegalArgumentException) {
             // Expected
         }
+    }
+
+    @Test
+    fun slidebarHorizontalSwipeArmsHysteresisRemovesMruOrClosesAndSpringsBackPinnedInStandard() {
+        val items = listOf(
+            item("com.pin.one", "Pin 1", pinned = true, taskId = 1),
+            item("com.mru.one", "MRU 1", pinned = false, taskId = 2),
+            item("com.mru.two", "MRU 2", pinned = false, taskId = 3),
+        )
+        val snap = mruSnapshot(items, foreground = null, quickSwitchTarget = items[1])
+
+        // 1. Standard mode: MRU swipe outward >= 56 dp arms, -10 dp hysteresis keeps at 49 dp, disarms at 40 dp,
+        //    re-arms at 60 dp -> RemoveSlidebarMruItem; pinned item fires onCloseUnsupportedFeedback and springs back to 0f.
+        val hStd = Harness(forceCloseSupported = false)
+        hStd.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDEBAR, 10f, 1200f, 1000L, pixel9Screen, pixel9Density, snap, emptySet(),
+            SwitcherConfig(),
+        )
+        hStd.stateMachine.onEdgeTouchMove(10f + dp(24f), 1200f, 1020L)
+        hStd.stateMachine.onEdgeTouchUp(dp(200f), 1200f, 1040L)
+        assertTrue(hStd.stateMachine.isLatchedInteractive)
+
+        val metrics = SlidebarGeometryMath.computeMetrics(
+            EdgeSide.LEFT, items, 1200f, false, pixel9Screen, pixel9Density,
+            mruAnchorItemIndex = hStd.viewportHistory.last().mruAnchorItemIndex, isLatched = true,
+        )
+        val mruDisplay0CenterY = metrics.mruViewportTopPx + metrics.itemSlotHeightPx * 0.5f
+        val startX = dp(120f)
+        hStd.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, startX, mruDisplay0CenterY, 1100L)
+        hStd.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_MOVE, startX + dp(60f), mruDisplay0CenterY, 1120L)
+        assertTrue(hStd.viewportHistory.last().swipingItemArmed)
+        assertEquals(1, hStd.haptics.count { it == SwitcherHapticCue.SLIDEBAR_SWIPE_CLOSE_ARM })
+
+        // Back off to +49 dp (within 56 - 10 = 46 dp hysteresis) -> remains armed!
+        hStd.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_MOVE, startX + dp(49f), mruDisplay0CenterY, 1130L)
+        assertTrue(hStd.viewportHistory.last().swipingItemArmed)
+
+        // Back off to +40 dp -> disarms!
+        hStd.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_MOVE, startX + dp(40f), mruDisplay0CenterY, 1140L)
+        assertFalse(hStd.viewportHistory.last().swipingItemArmed)
+
+        // Re-arm at +60 dp and release -> RemoveSlidebarMruItem on com.mru.one (index 1 since mruAnchor == 1)
+        hStd.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_MOVE, startX + dp(60f), mruDisplay0CenterY, 1150L)
+        hStd.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_UP, startX + dp(60f), mruDisplay0CenterY, 1160L)
+        val removed = hStd.commits.filterIsInstance<SwitcherCommitAction.RemoveSlidebarMruItem>().single()
+        assertEquals("com.mru.one", removed.targetItem.packageName)
+        assertTrue(hStd.stateMachine.isLatchedInteractive)
+
+        // Swipe pinned item (index 0) in Standard mode -> triggers closeUnsupportedFeedback & spring return to 0f
+        val pinnedCenterY = metrics.pinnedHeaderTopPx + metrics.pinnedSlotHeightPx * 0.5f
+        hStd.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, startX, pinnedCenterY, 1200L)
+        hStd.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_MOVE, startX + dp(62f), pinnedCenterY, 1220L)
+        hStd.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_UP, startX + dp(62f), pinnedCenterY, 1240L)
+        assertEquals(1, hStd.closeUnsupportedEvents.size)
+        assertEquals("com.pin.one", hStd.closeUnsupportedEvents.single().second.packageName)
+        assertFalse(hStd.viewportHistory.last().swipingItemArmed)
+        assertTrue(hStd.frames.isRunning)
+        hStd.frames.stepFrames(80)
+        assertEquals(0f, hStd.viewportHistory.last().swipingItemOffsetXPx, 0.5f)
+        assertEquals(-1, hStd.viewportHistory.last().swipingItemIndex)
+
+        // 2. Shizuku mode: swiping pinned item arms CloseSlidebarItem
+        val hPriv = Harness(forceCloseSupported = true, closeOverrides = { _, _ -> CloseAppResult.Closed(true) })
+        hPriv.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDEBAR, 10f, 1200f, 2000L, pixel9Screen, pixel9Density, snap, emptySet(),
+            SwitcherConfig(),
+        )
+        hPriv.stateMachine.onEdgeTouchMove(10f + dp(24f), 1200f, 2020L)
+        hPriv.stateMachine.onEdgeTouchUp(dp(200f), 1200f, 2040L)
+        hPriv.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, startX, pinnedCenterY, 2100L)
+        hPriv.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_MOVE, startX + dp(62f), pinnedCenterY, 2120L)
+        hPriv.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_UP, startX + dp(62f), pinnedCenterY, 2140L)
+        val closed = hPriv.commits.filterIsInstance<SwitcherCommitAction.CloseSlidebarItem>().single()
+        assertEquals("com.pin.one", closed.targetItem.packageName)
+        assertEquals(listOf("com.pin.one" to 1), hPriv.closedCalls)
+    }
+
+    @Test
+    fun slidebarLongPressPopoverDispatchesActionsAndReconcilesIdentityAcrossMruUpdates() {
+        val pin0 = item("com.pin.zero", "Pin 0", pinned = true)
+        val mru1 = item("com.mru.one", "MRU 1", pinned = false)
+        val mru2 = item("com.mru.two", "MRU 2", pinned = false)
+        val extraPin = item("com.pin.extra", "Extra Pin", pinned = true)
+        val initialItems = listOf(pin0, mru1, mru2)
+        val initialSnap = mruSnapshot(initialItems, foreground = null, quickSwitchTarget = mru1)
+
+        val h = Harness()
+        h.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDEBAR, 10f, 1200f, 1000L, pixel9Screen, pixel9Density, initialSnap, emptySet(),
+            SwitcherConfig(),
+        )
+        h.stateMachine.onEdgeTouchMove(10f + dp(24f), 1200f, 1020L)
+        h.stateMachine.onEdgeTouchUp(dp(200f), 1200f, 1040L)
+        assertTrue(h.stateMachine.isLatchedInteractive)
+
+        val metrics = SlidebarGeometryMath.computeMetrics(
+            EdgeSide.LEFT, initialItems, 1200f, false, pixel9Screen, pixel9Density,
+            mruAnchorItemIndex = 1, isLatched = true,
+        )
+        val mru1CenterY = metrics.mruViewportTopPx + metrics.itemSlotHeightPx * 0.5f
+        val capCx = (metrics.capsuleLeftPx + metrics.capsuleRightPx) * 0.5f
+
+        // 1. Long-press 420 ms opens popover for mru1 (index 1)
+        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, capCx, mru1CenterY, 1100L)
+        assertTrue(h.timers.isScheduled(TimerToken.SLIDEBAR_LONG_PRESS))
+        h.advanceTo(1100L + 420L)
+        val openedPop = h.viewportHistory.last().popoverState!!
+        assertEquals(1, openedPop.itemIndex)
+        assertEquals(mru1.identityKey(), openedPop.targetIdentity)
+        assertEquals(1, h.haptics.count { it == SwitcherHapticCue.SLIDEBAR_LONG_PRESS_TICK })
+
+        // 2. Counterexample (iii-a): MRU snapshot prepends extraPin shifting mru1 from 1 -> 2; identity reconciles!
+        val shiftedItems = listOf(extraPin, pin0, mru1, mru2)
+        h.stateMachine.onMruSnapshotUpdated(mruSnapshot(shiftedItems, foreground = null, quickSwitchTarget = mru1))
+        val shiftedPop = h.viewportHistory.last().popoverState!!
+        assertEquals(2, shiftedPop.itemIndex)
+        assertEquals(mru1.identityKey(), shiftedPop.targetIdentity)
+
+        // 3. Tap TOGGLE_PIN row -> emits TogglePinItem(LEFT, mru1), dismisses popover, keeps Slidebar open
+        val popRect = SlidebarPopoverGeometryMath.computeRect(shiftedPop, pixel9Screen, pixel9Density)
+        val toggleIdx = SlidebarPopoverAction.entries.indexOf(SlidebarPopoverAction.TOGGLE_PIN)
+        val popCx = (popRect.left + popRect.right) * 0.5f
+        val toggleCy = popRect.top + popRect.verticalPaddingPx + (toggleIdx + 0.5f) * popRect.rowHeightPx
+        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, popCx, toggleCy, 1600L)
+        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_UP, popCx, toggleCy, 1620L)
+        val pinCommit = h.commits.filterIsInstance<SwitcherCommitAction.TogglePinItem>().single()
+        assertEquals(EdgeSide.LEFT, pinCommit.edge)
+        assertEquals(mru1.identityKey(), pinCommit.targetItem.identityKey())
+        assertNull(h.viewportHistory.last().popoverState)
+        assertTrue(h.stateMachine.isLatchedInteractive)
+
+        // 4. Counterexample (iii-b): active swipe target disappears in onMruSnapshotUpdated -> clean reset (0 OOB)
+        val shiftedMetrics = SlidebarGeometryMath.computeMetrics(
+            EdgeSide.LEFT, shiftedItems, 1200f, false, pixel9Screen, pixel9Density,
+            mruAnchorItemIndex = h.viewportHistory.last().mruAnchorItemIndex, isLatched = true,
+        )
+        // Find mru2 vertical position via hit-test or anchored slot (shiftedItems MRU: [mru1, mru2])
+        val mru2Y = shiftedMetrics.mruViewportTopPx + shiftedMetrics.itemSlotHeightPx * 1.5f
+        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, capCx, mru2Y, 1700L)
+        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_MOVE, capCx + dp(58f), mru2Y, 1720L)
+        assertEquals(3, h.viewportHistory.last().swipingItemIndex)
+        assertTrue(h.viewportHistory.last().swipingItemArmed)
+
+        val droppedMru2 = listOf(extraPin, pin0, mru1)
+        h.stateMachine.onMruSnapshotUpdated(mruSnapshot(droppedMru2, foreground = null, quickSwitchTarget = mru1))
+        val afterDropVp = h.viewportHistory.last()
+        assertEquals(-1, afterDropVp.swipingItemIndex)
+        assertEquals(0f, afterDropVp.swipingItemOffsetXPx, 0.001f)
+        assertFalse(afterDropVp.swipingItemArmed)
+
+        // 5. Open popover on pin0, press Back -> popover closes keeping Slidebar open; reopen -> OPEN_SPLIT_SCREEN resets PASSIVE before commit
+        val dropMetrics = SlidebarGeometryMath.computeMetrics(
+            EdgeSide.LEFT, droppedMru2, 1200f, false, pixel9Screen, pixel9Density,
+            mruAnchorItemIndex = afterDropVp.mruAnchorItemIndex, isLatched = true,
+        )
+        val pin0Y = dropMetrics.pinnedHeaderTopPx + dropMetrics.pinnedSlotHeightPx * 1.5f
+        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, capCx, pin0Y, 1800L)
+        h.advanceTo(1800L + 420L)
+        assertNotNull(h.viewportHistory.last().popoverState)
+        assertTrue(h.stateMachine.onOverlayBackPressed())
+        assertNull(h.viewportHistory.last().popoverState)
+        assertTrue(h.stateMachine.isLatchedInteractive)
+
+        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, capCx, pin0Y, 2300L)
+        h.advanceTo(2300L + 420L)
+        val pop2 = h.viewportHistory.last().popoverState!!
+        val pop2Rect = SlidebarPopoverGeometryMath.computeRect(pop2, pixel9Screen, pixel9Density)
+        val splitIdx = SlidebarPopoverAction.entries.indexOf(SlidebarPopoverAction.OPEN_SPLIT_SCREEN)
+        val splitCy = pop2Rect.top + pop2Rect.verticalPaddingPx + (splitIdx + 0.5f) * pop2Rect.rowHeightPx
+        val pop2Cx = (pop2Rect.left + pop2Rect.right) * 0.5f
+        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, pop2Cx, splitCy, 2760L)
+        h.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_UP, pop2Cx, splitCy, 2780L)
+        assertEquals(SwitcherGesturePhase.IDLE, h.stateMachine.phase)
+        assertEquals(SwitcherMode.HIDDEN, h.renderHistory.last().mode)
+        assertNull(h.viewportHistory.last().popoverState)
+        assertEquals(
+            "com.pin.zero",
+            h.commits.filterIsInstance<SwitcherCommitAction.OpenItemInSplitScreen>().single().targetItem.packageName,
+        )
+    }
+
+    @Test
+    fun quickSearchHeaderResetsStateOnCommitAndRollsBackLiveSwitchOnDismiss() {
+        val items = sampleItems(4, pinnedCount = 1)
+        val snap = mruSnapshot(items, foreground = null, quickSwitchTarget = items[1])
+        val searchLiveCfg = SwitcherConfig(
+            slidebarQuickSearchEnabled = true,
+            liveSwitchingEnabled = true,
+            quickFlipEnabled = false,
+            slidebarDwellMs = 320L,
+        )
+
+        // 1. Live switch in SLIDE -> dwell into SLIDEBAR -> tap 🔍 header -> Back dismisses & rolls back Live Switch!
+        val hRollback = Harness()
+        hRollback.liveForegroundAppOverride = AppProfileKey("com.origin.app", 0)
+        hRollback.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 1000L, pixel9Screen, pixel9Density, snap, emptySet(), searchLiveCfg,
+        )
+        hRollback.stateMachine.onEdgeTouchMove(dp(120f), 1200f, 1020L)
+        hRollback.advanceTo(1140L) // LIVE_SWITCH_DEBOUNCE fires (110 ms)
+        assertEquals(1, hRollback.liveSwitches.size)
+
+        // Dwell on origin wall 320 ms -> SLIDEBAR_OPEN -> lift finger -> latched interactive
+        hRollback.stateMachine.onEdgeTouchMove(dp(40f), 1200f, 1150L)
+        hRollback.advanceTo(1480L)
+        assertEquals(SwitcherGesturePhase.SLIDEBAR_OPEN, hRollback.stateMachine.phase)
+        hRollback.stateMachine.onEdgeTouchUp(dp(40f), 1200f, 1500L)
+        assertTrue(hRollback.stateMachine.isLatchedInteractive)
+
+        val metricsWithSearch = SlidebarGeometryMath.computeMetrics(
+            EdgeSide.LEFT, items, 1200f, false, pixel9Screen, pixel9Density,
+            mruAnchorItemIndex = hRollback.viewportHistory.last().mruAnchorItemIndex,
+            isLatched = true,
+            showQuickSearchHeader = true,
+        )
+        assertTrue(metricsWithSearch.searchHeaderHeightPx > 0f)
+        val headerCy = (metricsWithSearch.searchHeaderTopPx + metricsWithSearch.searchHeaderBottomPx) * 0.5f
+        val capCx = (metricsWithSearch.capsuleLeftPx + metricsWithSearch.capsuleRightPx) * 0.5f
+
+        hRollback.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_DOWN, capCx, headerCy, 1550L)
+        hRollback.stateMachine.onLatchedOverlayTouch(OverlayTouchListener.ACTION_UP, capCx, headerCy, 1570L)
+        assertTrue(hRollback.stateMachine.isQuickSearchOpen)
+        assertTrue(hRollback.viewportHistory.last().isQuickSearchOpen)
+        assertEquals(-1, hRollback.renderHistory.last().selectedIndex)
+
+        // Back closes Quick Search AND executes Live Switching rollback to com.origin.app
+        assertTrue(hRollback.stateMachine.onOverlayBackPressed())
+        assertFalse(hRollback.stateMachine.isQuickSearchOpen)
+        assertEquals(SwitcherGesturePhase.IDLE, hRollback.stateMachine.phase)
+        assertEquals(Triple("com.origin.app", false, true), hRollback.rollbacks.single())
+
+        // 2. Scrub directly onto 🔍 header in SLIDEBAR -> commit search result -> PASSIVE before LaunchQuickSearchApp!
+        val hCommit = Harness()
+        val orderedEvents = mutableListOf<String>()
+        val probeSm = SwitcherStateMachine(
+            clock = hCommit.clock,
+            timerScheduler = hCommit.timers,
+            frameClockDriver = hCommit.frames,
+            hapticPerformer = { hCommit.haptics += it },
+            scrollerPort = hCommit.scroller,
+            onRenderStateChanged = { state, vp ->
+                orderedEvents += "RENDER:${state.mode}:qs=${vp.isQuickSearchOpen}"
+                hCommit.renderHistory += state
+                hCommit.viewportHistory += vp
+            },
+            onCommitAction = { act ->
+                orderedEvents += "COMMIT:${act.javaClass.simpleName}"
+                hCommit.commits += act
+            },
+        )
+        probeSm.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDEBAR, 10f, 1200f, 2000L, pixel9Screen, pixel9Density, snap, emptySet(), searchLiveCfg,
+        )
+        probeSm.onEdgeTouchMove(10f + dp(24f), 1200f, 2020L)
+        // Scrub up to 🔍 header near edge and lift -> opens Quick Search directly
+        val scrubSearchM = SlidebarGeometryMath.computeMetrics(
+            EdgeSide.LEFT, items, 1200f, false, pixel9Screen, pixel9Density,
+            mruAnchorItemIndex = hCommit.viewportHistory.last().mruAnchorItemIndex,
+            isLatched = false,
+            showQuickSearchHeader = true,
+        )
+        val scrubHeaderCy = (scrubSearchM.searchHeaderTopPx + scrubSearchM.searchHeaderBottomPx) * 0.5f
+        probeSm.onEdgeTouchUp(dp(40f), scrubHeaderCy, 2040L)
+        assertTrue(probeSm.isQuickSearchOpen)
+
+        orderedEvents.clear()
+        val targetApp = item("com.target.searchapp", "Target")
+        probeSm.onQuickSearchAppCommitted(targetApp)
+        assertFalse(probeSm.isQuickSearchOpen)
+        assertEquals(SwitcherGesturePhase.IDLE, probeSm.phase)
+        assertEquals(
+            listOf("RENDER:HIDDEN:qs=false", "COMMIT:LaunchQuickSearchApp", "RENDER:HIDDEN:qs=false"),
+            orderedEvents,
+        )
     }
 }

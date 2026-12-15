@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -30,6 +31,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -39,6 +41,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -55,7 +61,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
@@ -66,9 +74,16 @@ import com.switchr.app.R
 import com.switchr.app.iconpack.AppIconOverride
 import com.switchr.app.iconpack.CachedAppIcon
 import com.switchr.app.iconpack.ComponentInfoParser
+import com.switchr.app.iconpack.CustomCornerFamily
+import com.switchr.app.iconpack.CustomIconShapeSpec
 import com.switchr.app.iconpack.IconPackRepository
 import com.switchr.app.iconpack.IconPackRuntimeSnapshot
+import com.switchr.app.iconpack.IconShapeGeometryGenerator
+import com.switchr.app.iconpack.IconShapePreset
+import com.switchr.app.iconpack.IconShapeSpec
+import com.switchr.app.iconpack.LegacyIconReshapeMode
 import com.switchr.app.iconpack.NormalizedComponent
+import com.switchr.app.iconpack.NormalizedPathCommand
 import com.switchr.app.mru.LaunchableAppInfo
 import com.switchr.app.mru.MruRuntimeSnapshot
 import com.switchr.app.mru.SystemGlobalAction
@@ -79,6 +94,7 @@ import com.switchr.app.service.DebugTraceSnapshot
 import com.switchr.app.trigger.EdgeTriggerConfig
 import com.switchr.app.trigger.EdgeTriggerDiagnosticsState
 import java.util.Locale
+import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 
 private data class OverridePickerTarget(
@@ -120,11 +136,15 @@ fun IconPacksAndDiagnosticsScreen(
     debugTraceSnapshot: DebugTraceSnapshot = DebugTraceSnapshot(),
     onSetDebugTracingEnabled: (Boolean) -> Unit = {},
     onClearDebugTrace: () -> Unit = {},
+    onSetIconShape: (IconShapeSpec) -> Unit = {},
+    onSetLegacyReshapeMode: (LegacyIconReshapeMode) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var onlyOverrides by remember { mutableStateOf(false) }
     var pickerTarget by remember { mutableStateOf<OverridePickerTarget?>(null) }
+    var showMoreShapesDialog by remember { mutableStateOf(false) }
+    var showCustomShapeDialog by remember { mutableStateOf(false) }
     var diagnosticsExpanded by remember { mutableStateOf(false) }
     var lastPeekStatus by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var localCacheNonce by remember { mutableIntStateOf(0) }
@@ -219,6 +239,117 @@ fun IconPacksAndDiagnosticsScreen(
                             checked = iconPackState.themedMonochromeFallback,
                             onCheckedChange = onSetMonochromeFallback,
                         )
+                    }
+                }
+            }
+        }
+
+        // 1B. 2F Adaptive Icon Shape & Legacy Reshape
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.icons_shape_section),
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        IconShapeVectorPreview(
+                            spec = iconPackState.iconShape,
+                            fillColor = MaterialTheme.colorScheme.primaryContainer,
+                            strokeColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(48.dp),
+                        )
+                        Text(
+                            text = stringResource(
+                                R.string.icons_shape_active_summary,
+                                iconShapeDisplayName(iconPackState.iconShape),
+                            ),
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        IconShapePreset.PRIMARY_PRESETS.forEach { preset ->
+                            val spec = IconShapeSpec(
+                                preset = preset,
+                                custom = iconPackState.iconShape.custom,
+                            )
+                            FilterChip(
+                                selected = iconPackState.iconShape.preset == preset,
+                                onClick = { onSetIconShape(spec) },
+                                leadingIcon = {
+                                    IconShapeVectorPreview(
+                                        spec = IconShapeSpec(preset = preset),
+                                        fillColor = MaterialTheme.colorScheme.secondaryContainer,
+                                        strokeColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                },
+                                label = { Text(iconShapePresetLabel(preset)) },
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = { showMoreShapesDialog = true },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.icons_shape_more_btn),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { showCustomShapeDialog = true },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.icons_shape_custom_btn),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+
+                    HorizontalDivider()
+
+                    Text(
+                        text = stringResource(R.string.icons_legacy_reshape_title),
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        val modes = LegacyIconReshapeMode.entries
+                        modes.forEachIndexed { idx, mode ->
+                            SegmentedButton(
+                                selected = iconPackState.legacyReshapeMode == mode,
+                                onClick = { onSetLegacyReshapeMode(mode) },
+                                shape = SegmentedButtonDefaults.itemShape(index = idx, count = modes.size),
+                            ) {
+                                Text(
+                                    text = legacyReshapeModeLabel(mode),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -843,6 +974,303 @@ fun IconPacksAndDiagnosticsScreen(
             onDismiss = { pickerTarget = null },
         )
     }
+
+    if (showMoreShapesDialog) {
+        MoreIconShapesDialog(
+            currentShape = iconPackState.iconShape,
+            onDismiss = { showMoreShapesDialog = false },
+            onSelectPreset = { preset ->
+                onSetIconShape(
+                    IconShapeSpec(
+                        preset = preset,
+                        custom = iconPackState.iconShape.custom,
+                    ),
+                )
+                showMoreShapesDialog = false
+            },
+        )
+    }
+
+    if (showCustomShapeDialog) {
+        CustomIconShapeDialog(
+            initialCustom = iconPackState.iconShape.custom,
+            onDismiss = { showCustomShapeDialog = false },
+            onApplyCustom = { customSpec ->
+                onSetIconShape(
+                    IconShapeSpec(
+                        preset = IconShapePreset.CUSTOM,
+                        custom = customSpec,
+                    ),
+                )
+                showCustomShapeDialog = false
+            },
+        )
+    }
+}
+
+@Composable
+private fun IconShapeVectorPreview(
+    spec: IconShapeSpec,
+    fillColor: Color,
+    strokeColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    val commands = remember(spec) {
+        IconShapeGeometryGenerator.generateNormalizedCommands(spec)
+    }
+    Canvas(modifier = modifier) {
+        val s = minOf(size.width, size.height)
+        val dx = (size.width - s) * 0.5f
+        val dy = (size.height - s) * 0.5f
+        val path = Path().apply {
+            for (cmd in commands) {
+                when (cmd) {
+                    is NormalizedPathCommand.MoveTo -> moveTo(dx + cmd.x * s, dy + cmd.y * s)
+                    is NormalizedPathCommand.LineTo -> lineTo(dx + cmd.x * s, dy + cmd.y * s)
+                    is NormalizedPathCommand.CubicTo -> cubicTo(
+                        dx + cmd.x1 * s,
+                        dy + cmd.y1 * s,
+                        dx + cmd.x2 * s,
+                        dy + cmd.y2 * s,
+                        dx + cmd.x3 * s,
+                        dy + cmd.y3 * s,
+                    )
+                    NormalizedPathCommand.Close -> close()
+                }
+            }
+        }
+        drawPath(path = path, color = fillColor)
+        drawPath(path = path, color = strokeColor, style = Stroke(width = 1.5.dp.toPx()))
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MoreIconShapesDialog(
+    currentShape: IconShapeSpec,
+    onDismiss: () -> Unit,
+    onSelectPreset: (IconShapePreset) -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.icons_shape_more_title)) },
+        text = {
+            FlowRow(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                IconShapePreset.MORE_PRESETS.forEach { preset ->
+                    FilterChip(
+                        selected = currentShape.preset == preset,
+                        onClick = { onSelectPreset(preset) },
+                        leadingIcon = {
+                            IconShapeVectorPreview(
+                                spec = IconShapeSpec(preset = preset),
+                                fillColor = MaterialTheme.colorScheme.secondaryContainer,
+                                strokeColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        },
+                        label = { Text(iconShapePresetLabel(preset)) },
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.icons_picker_close))
+            }
+        },
+    )
+}
+
+@Composable
+private fun CustomIconShapeDialog(
+    initialCustom: CustomIconShapeSpec,
+    onDismiss: () -> Unit,
+    onApplyCustom: (CustomIconShapeSpec) -> Unit,
+) {
+    var draft by remember(initialCustom) { mutableStateOf(initialCustom) }
+    val previewSpec = remember(draft) {
+        IconShapeSpec(preset = IconShapePreset.CUSTOM, custom = draft)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.icons_shape_custom_title)) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    IconShapeVectorPreview(
+                        spec = previewSpec,
+                        fillColor = MaterialTheme.colorScheme.primaryContainer,
+                        strokeColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.size(64.dp),
+                    )
+                }
+
+                Text(
+                    text = stringResource(R.string.icons_shape_corner_family),
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    val families = CustomCornerFamily.entries
+                    families.forEachIndexed { idx, family ->
+                        SegmentedButton(
+                            selected = draft.cornerFamily == family,
+                            onClick = { draft = draft.copy(cornerFamily = family) },
+                            shape = SegmentedButtonDefaults.itemShape(index = idx, count = families.size),
+                        ) {
+                            Text(
+                                text = stringResource(
+                                    if (family == CustomCornerFamily.ROUNDED) {
+                                        R.string.icons_shape_family_rounded
+                                    } else {
+                                        R.string.icons_shape_family_cut
+                                    },
+                                ),
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = stringResource(R.string.icons_shape_corners_linked),
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Switch(
+                        checked = draft.cornersLinked,
+                        onCheckedChange = { linked -> draft = draft.copy(cornersLinked = linked) },
+                    )
+                }
+
+                if (draft.cornersLinked) {
+                    CornerSizeSlider(
+                        label = stringResource(
+                            R.string.icons_shape_corner_all,
+                            (draft.globalCornerSize * 100f).roundToInt(),
+                        ),
+                        value = draft.globalCornerSize,
+                        onValueChange = { next ->
+                            draft = draft.copy(
+                                globalCornerSize = next,
+                                topLeft = next,
+                                topRight = next,
+                                bottomRight = next,
+                                bottomLeft = next,
+                            )
+                        },
+                    )
+                } else {
+                    CornerSizeSlider(
+                        label = stringResource(
+                            R.string.icons_shape_corner_tl,
+                            (draft.topLeft * 100f).roundToInt(),
+                        ),
+                        value = draft.topLeft,
+                        onValueChange = { next -> draft = draft.copy(topLeft = next) },
+                    )
+                    CornerSizeSlider(
+                        label = stringResource(
+                            R.string.icons_shape_corner_tr,
+                            (draft.topRight * 100f).roundToInt(),
+                        ),
+                        value = draft.topRight,
+                        onValueChange = { next -> draft = draft.copy(topRight = next) },
+                    )
+                    CornerSizeSlider(
+                        label = stringResource(
+                            R.string.icons_shape_corner_br,
+                            (draft.bottomRight * 100f).roundToInt(),
+                        ),
+                        value = draft.bottomRight,
+                        onValueChange = { next -> draft = draft.copy(bottomRight = next) },
+                    )
+                    CornerSizeSlider(
+                        label = stringResource(
+                            R.string.icons_shape_corner_bl,
+                            (draft.bottomLeft * 100f).roundToInt(),
+                        ),
+                        value = draft.bottomLeft,
+                        onValueChange = { next -> draft = draft.copy(bottomLeft = next) },
+                    )
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.apps_pairs_cancel))
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onApplyCustom(draft) }) {
+                Text(stringResource(R.string.icons_shape_apply))
+            }
+        },
+    )
+}
+
+@Composable
+private fun CornerSizeSlider(
+    label: String,
+    value: Float,
+    onValueChange: (Float) -> Unit,
+) {
+    Column {
+        Text(text = label, style = MaterialTheme.typography.bodySmall)
+        Slider(
+            value = value,
+            onValueChange = { raw ->
+                if (raw.isFinite()) {
+                    onValueChange(raw.coerceIn(0f, 1f))
+                }
+            },
+            valueRange = 0f..1f,
+        )
+    }
+}
+
+@Composable
+private fun iconShapeDisplayName(spec: IconShapeSpec): String = iconShapePresetLabel(spec.preset)
+
+@Composable
+private fun iconShapePresetLabel(preset: IconShapePreset): String = when (preset) {
+    IconShapePreset.ROUND -> stringResource(R.string.icons_shape_round)
+    IconShapePreset.SQUIRCLE -> stringResource(R.string.icons_shape_squircle)
+    IconShapePreset.ROUNDED_SQUARE -> stringResource(R.string.icons_shape_rounded_square)
+    IconShapePreset.FLOWER -> stringResource(R.string.icons_shape_flower)
+    IconShapePreset.SQUARE -> stringResource(R.string.icons_shape_square)
+    IconShapePreset.TEARDROP -> stringResource(R.string.icons_shape_teardrop)
+    IconShapePreset.PEBBLE -> stringResource(R.string.icons_shape_pebble)
+    IconShapePreset.VESSEL -> stringResource(R.string.icons_shape_vessel)
+    IconShapePreset.PENTAGON -> stringResource(R.string.icons_shape_pentagon)
+    IconShapePreset.HEXAGON_FLAT -> stringResource(R.string.icons_shape_hexagon_flat)
+    IconShapePreset.HEXAGON_POINTY -> stringResource(R.string.icons_shape_hexagon_pointy)
+    IconShapePreset.HEPTAGON -> stringResource(R.string.icons_shape_heptagon)
+    IconShapePreset.OCTAGON -> stringResource(R.string.icons_shape_octagon)
+    IconShapePreset.CROP -> stringResource(R.string.icons_shape_crop)
+    IconShapePreset.CUSTOM -> stringResource(R.string.icons_shape_custom)
+}
+
+@Composable
+private fun legacyReshapeModeLabel(mode: LegacyIconReshapeMode): String = when (mode) {
+    LegacyIconReshapeMode.OFF -> stringResource(R.string.icons_legacy_reshape_off)
+    LegacyIconReshapeMode.AUTO -> stringResource(R.string.icons_legacy_reshape_auto)
+    LegacyIconReshapeMode.ALWAYS -> stringResource(R.string.icons_legacy_reshape_always)
 }
 
 @Composable

@@ -103,6 +103,8 @@ internal object IconPackMruPrewarmCoordinator {
                         overrides = iconSnap.overrides,
                         calendarTag = iconPackRepo.currentCalendarTag(),
                         activeMonochromePalette = iconSnap.activeMonochromePalette,
+                        iconShape = iconSnap.iconShape,
+                        legacyReshapeMode = iconSnap.legacyReshapeMode,
                     )
                 }
             }
@@ -189,6 +191,10 @@ class IconPackRepository<TBitmap>(
     private var committedConfig: IconPackPersistedConfig = IconPackPersistedConfig()
     @Volatile
     private var volatileThemedMonochromeFallback: Boolean = false
+    @Volatile
+    private var volatileIconShape: IconShapeSpec = IconShapeSpec.DEFAULT
+    @Volatile
+    private var volatileLegacyReshapeMode: LegacyIconReshapeMode = LegacyIconReshapeMode.OFF
     private var activeMonochromePalette: MonochromePalette? = null
     private var installedPacks: List<IconPackInfo> = emptyList()
     private var activeFilter: AppFilterDefinition = AppFilterDefinition.EMPTY
@@ -239,6 +245,13 @@ class IconPackRepository<TBitmap>(
                 return null
             }
         } else if (keyMonoToken != null) {
+            memoryCache.remove(candidateKey)
+            return null
+        }
+
+        if (IconCacheKey.extractShapeToken(candidateKey.packIdentity) != volatileIconShape.cacheToken ||
+            IconCacheKey.extractLegacyModeToken(candidateKey.packIdentity) != volatileLegacyReshapeMode.name
+        ) {
             memoryCache.remove(candidateKey)
             return null
         }
@@ -460,6 +473,88 @@ class IconPackRepository<TBitmap>(
                 activeMonochromePalette = nextPalette
                 isPersistenceDegraded = false
                 invalidateGlobalLocked()
+                publishSnapshotLocked()
+                IconPackMutationResult.Committed
+            }
+        }
+
+    suspend fun setIconShape(iconShape: IconShapeSpec): IconPackMutationResult =
+        withContext(ioDispatcher) {
+            recordIoThreadCheck()
+            stateMutex.withLock {
+                if (!ensureHydratedLocked()) {
+                    return@withLock IconPackMutationResult.PersistenceFailed("hydration_read_failed")
+                }
+
+                val candidate = committedConfig.copy(iconShape = iconShape)
+                if (candidate == committedConfig && !isPersistenceDegraded) {
+                    publishSnapshotLocked()
+                    return@withLock IconPackMutationResult.Committed
+                }
+
+                try {
+                    persistence.writeConfig(candidate)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    onErrorLogger("Failed persisting icon shape", e)
+                    return@withLock IconPackMutationResult.PersistenceFailed(
+                        e.message ?: e.javaClass.simpleName,
+                    )
+                }
+
+                committedConfig = candidate
+                volatileIconShape = iconShape
+                isPersistenceDegraded = false
+                invalidateGlobalLocked()
+                try {
+                    diskCache.invalidateAll()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    onErrorLogger("Failed invalidating icon disk cache after shape change", e)
+                }
+                publishSnapshotLocked()
+                IconPackMutationResult.Committed
+            }
+        }
+
+    suspend fun setLegacyReshapeMode(mode: LegacyIconReshapeMode): IconPackMutationResult =
+        withContext(ioDispatcher) {
+            recordIoThreadCheck()
+            stateMutex.withLock {
+                if (!ensureHydratedLocked()) {
+                    return@withLock IconPackMutationResult.PersistenceFailed("hydration_read_failed")
+                }
+
+                val candidate = committedConfig.copy(legacyReshapeMode = mode)
+                if (candidate == committedConfig && !isPersistenceDegraded) {
+                    publishSnapshotLocked()
+                    return@withLock IconPackMutationResult.Committed
+                }
+
+                try {
+                    persistence.writeConfig(candidate)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    onErrorLogger("Failed persisting legacy icon reshape mode", e)
+                    return@withLock IconPackMutationResult.PersistenceFailed(
+                        e.message ?: e.javaClass.simpleName,
+                    )
+                }
+
+                committedConfig = candidate
+                volatileLegacyReshapeMode = mode
+                isPersistenceDegraded = false
+                invalidateGlobalLocked()
+                try {
+                    diskCache.invalidateAll()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    onErrorLogger("Failed invalidating icon disk cache after legacy mode change", e)
+                }
                 publishSnapshotLocked()
                 IconPackMutationResult.Committed
             }
@@ -756,6 +851,8 @@ class IconPackRepository<TBitmap>(
                 val calendarTag = if (calendarRule != null) todayTag else IconCacheKey.STATIC_CALENDAR_TAG
                 val mono = committedConfig.themedMonochromeFallback
                 val capturedPalette = if (mono) safeResolveMonochromePalette() else null
+                val capturedIconShape = committedConfig.iconShape
+                val capturedLegacyReshapeMode = committedConfig.legacyReshapeMode
                 if (capturedPalette != activeMonochromePalette) {
                     activeMonochromePalette = capturedPalette
                     invalidateGlobalLocked()
@@ -768,6 +865,8 @@ class IconPackRepository<TBitmap>(
                     forceSystemOverride = effectiveOverride is AppIconOverride.ForceSystemDefault,
                     themedMonochromeFallback = mono,
                     monochromePalette = capturedPalette,
+                    iconShape = capturedIconShape,
+                    legacyReshapeMode = capturedLegacyReshapeMode,
                 )
                 val overrideIdentity = IconCacheKey.overrideIdentityFor(effectiveOverride, activePack)
 
@@ -817,6 +916,8 @@ class IconPackRepository<TBitmap>(
                                 themedMonochrome = mono,
                                 capturedMonochromePalette = capturedPalette,
                                 calendarRule = calendarRule,
+                                capturedIconShape = capturedIconShape,
+                                capturedLegacyReshapeMode = capturedLegacyReshapeMode,
                             )
                         } finally {
                             withContext(NonCancellable) {
@@ -1067,6 +1168,8 @@ class IconPackRepository<TBitmap>(
         themedMonochrome: Boolean,
         capturedMonochromePalette: MonochromePalette?,
         calendarRule: CalendarIconRule?,
+        capturedIconShape: IconShapeSpec,
+        capturedLegacyReshapeMode: LegacyIconReshapeMode,
     ): CachedAppIcon<TBitmap>? {
         val capturedKey = token.cacheKey
         val pkg = appKey.packageName
@@ -1105,6 +1208,8 @@ class IconPackRepository<TBitmap>(
             themedMonochrome = themedMonochrome,
             capturedMonochromePalette = capturedMonochromePalette,
             calendarRule = calendarRule,
+            capturedIconShape = capturedIconShape,
+            capturedLegacyReshapeMode = capturedLegacyReshapeMode,
         ) ?: return null
 
         val accentColorArgb = withContext(computeDispatcher) {
@@ -1178,6 +1283,8 @@ class IconPackRepository<TBitmap>(
         themedMonochrome: Boolean,
         capturedMonochromePalette: MonochromePalette?,
         calendarRule: CalendarIconRule?,
+        capturedIconShape: IconShapeSpec,
+        capturedLegacyReshapeMode: LegacyIconReshapeMode,
     ): ColdRawResolution<TBitmap>? {
         var overrideFallbackActive = false
 
@@ -1189,6 +1296,10 @@ class IconPackRepository<TBitmap>(
                     preferMonochrome = themedMonochrome,
                     monochromePalette = capturedMonochromePalette,
                     userId = userId,
+                    iconShape = capturedIconShape,
+                    legacyReshapeMode = capturedLegacyReshapeMode,
+                    applyIconShape = true,
+                    applyUserBadge = true,
                 ) ?: return null
                 return ColdRawResolution(
                     raw = sysRaw,
@@ -1199,8 +1310,10 @@ class IconPackRepository<TBitmap>(
 
             is AppIconOverride.CustomPackDrawable -> {
                 val ovrRaw = safeLoadPackDrawable(
-                    effectiveOverride.packPackageName,
-                    effectiveOverride.drawableName,
+                    packPackageName = effectiveOverride.packPackageName,
+                    drawableName = effectiveOverride.drawableName,
+                    iconShape = capturedIconShape,
+                    legacyReshapeMode = capturedLegacyReshapeMode,
                 )
                 if (ovrRaw != null) {
                     return ColdRawResolution(
@@ -1218,12 +1331,21 @@ class IconPackRepository<TBitmap>(
         if (activePack != null) {
             if (calendarRule != null) {
                 val day = calendarDayProvider.currentDayOfMonth().coerceIn(1, 31)
-                val calRaw = safeLoadPackDrawable(activePack, "${calendarRule.prefix}$day")
-                    ?: if (day in 1..9) {
-                        safeLoadPackDrawable(activePack, "${calendarRule.prefix}0$day")
-                    } else {
-                        null
-                    }
+                val calRaw = safeLoadPackDrawable(
+                    packPackageName = activePack,
+                    drawableName = "${calendarRule.prefix}$day",
+                    iconShape = capturedIconShape,
+                    legacyReshapeMode = capturedLegacyReshapeMode,
+                ) ?: if (day in 1..9) {
+                    safeLoadPackDrawable(
+                        packPackageName = activePack,
+                        drawableName = "${calendarRule.prefix}0$day",
+                        iconShape = capturedIconShape,
+                        legacyReshapeMode = capturedLegacyReshapeMode,
+                    )
+                } else {
+                    null
+                }
                 if (calRaw != null) {
                     return ColdRawResolution(
                         raw = safeApplyUserBadgeIfNeeded(calRaw, userId),
@@ -1235,7 +1357,12 @@ class IconPackRepository<TBitmap>(
 
             val dedicatedName = capturedFilter.resolveDedicatedDrawable(pkg, normActivity)
             if (dedicatedName != null) {
-                val dedicatedRaw = safeLoadPackDrawable(activePack, dedicatedName)
+                val dedicatedRaw = safeLoadPackDrawable(
+                    packPackageName = activePack,
+                    drawableName = dedicatedName,
+                    iconShape = capturedIconShape,
+                    legacyReshapeMode = capturedLegacyReshapeMode,
+                )
                 if (dedicatedRaw != null) {
                     return ColdRawResolution(
                         raw = safeApplyUserBadgeIfNeeded(dedicatedRaw, userId),
@@ -1245,69 +1372,73 @@ class IconPackRepository<TBitmap>(
                 }
             }
 
-            val baseIcon = safeLoadSystemIcon(
-                packageName = pkg,
-                activityName = normActivity,
-                preferMonochrome = themedMonochrome,
-                monochromePalette = capturedMonochromePalette,
-                userId = userId,
-            ) ?: return null
             if (capturedFilter.hasCompositionLayers) {
-                val backName = IconCompositionPlanner.selectDeterministic(capturedFilter.iconBacks, pkg)
-                val maskName = IconCompositionPlanner.selectDeterministic(capturedFilter.iconMasks, pkg)
-                val uponName = IconCompositionPlanner.selectDeterministic(capturedFilter.iconUpons, pkg)
+                val baseIcon = safeLoadSystemIcon(
+                    packageName = pkg,
+                    activityName = normActivity,
+                    preferMonochrome = themedMonochrome,
+                    monochromePalette = capturedMonochromePalette,
+                    userId = userId,
+                    iconShape = capturedIconShape,
+                    legacyReshapeMode = capturedLegacyReshapeMode,
+                    applyIconShape = false,
+                    applyUserBadge = false,
+                )
+                if (baseIcon != null) {
+                    val backName = IconCompositionPlanner.selectDeterministic(capturedFilter.iconBacks, pkg)
+                    val maskName = IconCompositionPlanner.selectDeterministic(capturedFilter.iconMasks, pkg)
+                    val uponName = IconCompositionPlanner.selectDeterministic(capturedFilter.iconUpons, pkg)
 
-                val iconBack = backName?.let { safeLoadPackDrawable(activePack, it) }
-                val iconMask = maskName?.let { safeLoadPackDrawable(activePack, it) }
-                val iconUpon = uponName?.let { safeLoadPackDrawable(activePack, it) }
+                    val iconBack = backName?.let { safeLoadPackDrawable(activePack, it) }
+                    val iconMask = maskName?.let { safeLoadPackDrawable(activePack, it) }
+                    val iconUpon = uponName?.let { safeLoadPackDrawable(activePack, it) }
 
-                if (iconBack != null || iconMask != null || iconUpon != null) {
-                    val blendOp = if (iconMask != null) {
-                        MaskPolarityDetector.detect(
-                            widthPx = iconMask.widthPx,
-                            heightPx = iconMask.heightPx,
-                            argbPixels = iconMask.argbPixels,
+                    if (iconBack != null || iconMask != null || iconUpon != null) {
+                        val blendOp = if (iconMask != null) {
+                            MaskPolarityDetector.detect(
+                                widthPx = iconMask.widthPx,
+                                heightPx = iconMask.heightPx,
+                                argbPixels = iconMask.argbPixels,
+                            )
+                        } else {
+                            MaskBlendOp.DST_OUT
+                        }
+                        val plan = IconCompositionPlanner.plan(
+                            packageName = pkg,
+                            appFilter = capturedFilter,
+                            targetSizePx = targetIconSizePx,
+                            baseWidthPx = baseIcon.widthPx,
+                            baseHeightPx = baseIcon.heightPx,
+                            maskBlendOp = blendOp,
                         )
-                    } else {
-                        MaskBlendOp.DST_OUT
+                        val composed = withContext(computeDispatcher) {
+                            iconCompositor.compose(
+                                plan = plan,
+                                baseIcon = baseIcon,
+                                iconBack = iconBack,
+                                iconMask = iconMask,
+                                iconUpon = iconUpon,
+                            )
+                        }
+                        if (PureJvmArgbIconCompositor.hasVisiblePixels(composed.argbPixels)) {
+                            val reshapedComposed = if (capturedLegacyReshapeMode != LegacyIconReshapeMode.OFF) {
+                                safeReshapePackComposedIcon(
+                                    raw = composed,
+                                    iconShape = capturedIconShape,
+                                    legacyReshapeMode = capturedLegacyReshapeMode,
+                                )
+                            } else {
+                                composed
+                            }
+                            return ColdRawResolution(
+                                raw = safeApplyUserBadgeIfNeeded(reshapedComposed, userId),
+                                origin = IconResolutionOrigin.PACK_MASK_COMPOSED,
+                                overrideFallbackActive = overrideFallbackActive,
+                            )
+                        }
                     }
-                    val plan = IconCompositionPlanner.plan(
-                        packageName = pkg,
-                        appFilter = capturedFilter,
-                        targetSizePx = targetIconSizePx,
-                        baseWidthPx = baseIcon.widthPx,
-                        baseHeightPx = baseIcon.heightPx,
-                        maskBlendOp = blendOp,
-                    )
-                    val composed = withContext(computeDispatcher) {
-                        iconCompositor.compose(
-                            plan = plan,
-                            baseIcon = baseIcon,
-                            iconBack = iconBack,
-                            iconMask = iconMask,
-                            iconUpon = iconUpon,
-                        )
-                    }
-                    if (!PureJvmArgbIconCompositor.hasVisiblePixels(composed.argbPixels)) {
-                        return ColdRawResolution(
-                            raw = baseIcon,
-                            origin = IconResolutionOrigin.SYSTEM_FALLBACK,
-                            overrideFallbackActive = overrideFallbackActive,
-                        )
-                    }
-                    return ColdRawResolution(
-                        raw = safeApplyUserBadgeIfNeeded(composed, userId),
-                        origin = IconResolutionOrigin.PACK_MASK_COMPOSED,
-                        overrideFallbackActive = overrideFallbackActive,
-                    )
                 }
             }
-
-            return ColdRawResolution(
-                raw = baseIcon,
-                origin = IconResolutionOrigin.SYSTEM_FALLBACK,
-                overrideFallbackActive = overrideFallbackActive,
-            )
         }
 
         val fallbackRaw = safeLoadSystemIcon(
@@ -1316,6 +1447,10 @@ class IconPackRepository<TBitmap>(
             preferMonochrome = themedMonochrome,
             monochromePalette = capturedMonochromePalette,
             userId = userId,
+            iconShape = capturedIconShape,
+            legacyReshapeMode = capturedLegacyReshapeMode,
+            applyIconShape = true,
+            applyUserBadge = true,
         ) ?: return null
         return ColdRawResolution(
             raw = fallbackRaw,
@@ -1372,6 +1507,8 @@ class IconPackRepository<TBitmap>(
 
         committedConfig = reconciled
         volatileThemedMonochromeFallback = reconciled.themedMonochromeFallback
+        volatileIconShape = reconciled.iconShape
+        volatileLegacyReshapeMode = reconciled.legacyReshapeMode
         activeMonochromePalette = if (reconciled.themedMonochromeFallback) {
             safeResolveMonochromePalette()
         } else {
@@ -1578,6 +1715,8 @@ class IconPackRepository<TBitmap>(
                 null
             },
             resolvedAccentsByApp = resolvedAccentsByApp,
+            iconShape = committedConfig.iconShape,
+            legacyReshapeMode = committedConfig.legacyReshapeMode,
         )
         mutableState.value = snapshot
         onSnapshotPublished(snapshot)
@@ -1647,8 +1786,20 @@ class IconPackRepository<TBitmap>(
     private fun safeLoadPackDrawable(
         packPackageName: String,
         drawableName: String,
+        iconShape: IconShapeSpec = IconShapeSpec.DEFAULT,
+        legacyReshapeMode: LegacyIconReshapeMode = LegacyIconReshapeMode.OFF,
     ): RawBitmapData<TBitmap>? = try {
-        packGateway.loadPackDrawable(packPackageName, drawableName, targetIconSizePx)
+        if (iconShape == IconShapeSpec.DEFAULT && legacyReshapeMode == LegacyIconReshapeMode.OFF) {
+            packGateway.loadPackDrawable(packPackageName, drawableName, targetIconSizePx)
+        } else {
+            packGateway.loadPackDrawable(
+                packPackageName = packPackageName,
+                drawableName = drawableName,
+                targetSizePx = targetIconSizePx,
+                iconShape = iconShape,
+                legacyReshapeMode = legacyReshapeMode,
+            )
+        }
     } catch (e: Exception) {
         onErrorLogger("Failed loading drawable $drawableName from $packPackageName", e)
         null
@@ -1669,6 +1820,10 @@ class IconPackRepository<TBitmap>(
         preferMonochrome: Boolean,
         monochromePalette: MonochromePalette?,
         userId: Int,
+        iconShape: IconShapeSpec = IconShapeSpec.DEFAULT,
+        legacyReshapeMode: LegacyIconReshapeMode = LegacyIconReshapeMode.OFF,
+        applyIconShape: Boolean = true,
+        applyUserBadge: Boolean = true,
     ): RawBitmapData<TBitmap>? = try {
         systemGateway.loadSystemAppIcon(
             packageName = packageName,
@@ -1677,10 +1832,29 @@ class IconPackRepository<TBitmap>(
             preferMonochrome = preferMonochrome,
             monochromePalette = monochromePalette,
             userId = userId,
+            iconShape = iconShape,
+            legacyReshapeMode = legacyReshapeMode,
+            applyIconShape = applyIconShape,
+            applyUserBadge = applyUserBadge,
         )
     } catch (e: Exception) {
         onErrorLogger("Failed loading system icon for $packageName@u$userId", e)
         null
+    }
+
+    private fun safeReshapePackComposedIcon(
+        raw: RawBitmapData<TBitmap>,
+        iconShape: IconShapeSpec,
+        legacyReshapeMode: LegacyIconReshapeMode,
+    ): RawBitmapData<TBitmap> = try {
+        systemGateway.reshapePackComposedIcon(
+            raw = raw,
+            iconShape = iconShape,
+            legacyReshapeMode = legacyReshapeMode,
+        )
+    } catch (e: Exception) {
+        onErrorLogger("Failed reshaping composed icon with shape=${iconShape.cacheToken}", e)
+        raw
     }
 
     private fun safeApplyUserBadgeIfNeeded(

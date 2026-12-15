@@ -81,6 +81,8 @@ fun SwitcherSettingsScreen(
     onApplyLivePreviewConfig: (SwitcherConfig) -> Unit,
     onCommitSwitcherConfig: suspend ((SwitcherConfig) -> SwitcherConfig) -> Boolean,
     onResetSwitcher: () -> Unit,
+    notificationListenerGranted: Boolean = false,
+    onOpenNotificationListenerSettings: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val draftController = remember { DraftCommitController(switcherConfig) }
@@ -602,6 +604,57 @@ fun SwitcherSettingsScreen(
                             commitDiscrete { it.copy(dynamicAppAccentEnabled = enabled) }
                         },
                     )
+                    SwitcherSwitchRow(
+                        label = stringResource(R.string.switcher_quick_search_toggle),
+                        checked = effectiveConfig.slidebarQuickSearchEnabled,
+                        onCheckedChange = { enabled ->
+                            commitDiscrete { it.copy(slidebarQuickSearchEnabled = enabled) }
+                        },
+                    )
+                    Text(
+                        text = stringResource(R.string.switcher_quick_search_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    HorizontalDivider()
+
+                    SwitcherSwitchRow(
+                        label = stringResource(R.string.switcher_badges_toggle),
+                        checked = effectiveConfig.notificationBadgesEnabled,
+                        onCheckedChange = { enabled ->
+                            commitDiscrete { it.copy(notificationBadgesEnabled = enabled) }
+                        },
+                    )
+                    Text(
+                        text = stringResource(R.string.switcher_badges_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        AssistChip(
+                            onClick = onOpenNotificationListenerSettings,
+                            label = {
+                                Text(
+                                    text = stringResource(
+                                        if (notificationListenerGranted) {
+                                            R.string.switcher_badges_perm_granted
+                                        } else {
+                                            R.string.switcher_badges_perm_missing
+                                        },
+                                    ),
+                                )
+                            },
+                        )
+                        if (!notificationListenerGranted) {
+                            OutlinedButton(onClick = onOpenNotificationListenerSettings) {
+                                Text(stringResource(R.string.switcher_badges_grant_btn))
+                            }
+                        }
+                    }
 
                     HorizontalDivider()
 

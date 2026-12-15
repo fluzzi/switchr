@@ -52,6 +52,8 @@ import com.switchr.app.R
 import com.switchr.app.iconpack.AppIconOverride
 import com.switchr.app.iconpack.IconPackRepository
 import com.switchr.app.iconpack.IconPackRuntimeSnapshot
+import com.switchr.app.iconpack.IconShapeSpec
+import com.switchr.app.iconpack.LegacyIconReshapeMode
 import com.switchr.app.iconpack.SwitchrIconPackStoreProvider
 import com.switchr.app.mru.MruEngine
 import com.switchr.app.mru.MruMutationResult
@@ -69,12 +71,14 @@ import com.switchr.app.render.SwitcherConfigMutationResult
 import com.switchr.app.render.SwitcherConfigRepository
 import com.switchr.app.render.SwitchrSwitcherConfigStoreProvider
 import com.switchr.app.service.SwitchrAccessibilityService
+import com.switchr.app.service.SwitchrNotificationListenerService
 import com.switchr.app.trigger.BackCoexistenceMode
 import com.switchr.app.trigger.EdgeTriggerConfigRepository
 import com.switchr.app.trigger.EdgeTriggerMutationResult
 import com.switchr.app.trigger.EdgeTriggerPersistedState
 import com.switchr.app.trigger.SwitchrEdgeTriggerStoreProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -100,10 +104,12 @@ class MainActivity : ComponentActivity() {
     private val fallbackController: StandardController by lazy {
         StandardController(applicationContext)
     }
+    private val notificationListenerGrantedFlow = MutableStateFlow(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        refreshNotificationListenerPermissionState()
         hydrateSubsystems()
 
         setContent {
@@ -123,6 +129,7 @@ class MainActivity : ComponentActivity() {
                 val privilegedCapability by SwitchrAccessibilityService.privilegedCapabilityState.collectAsStateWithLifecycle()
                 val shizukuDiagnostics by SwitchrAccessibilityService.shizukuDiagnosticsState.collectAsStateWithLifecycle()
                 val debugTraceSnapshot by SwitchrAccessibilityService.debugTraceState.collectAsStateWithLifecycle()
+                val notificationListenerGranted by notificationListenerGrantedFlow.collectAsStateWithLifecycle()
 
                 LaunchedEffect(
                     iconPackState.isHydrated,
@@ -270,6 +277,8 @@ class MainActivity : ComponentActivity() {
                                     switcherConfigRepository.resetConfig()
                                 }
                             },
+                            notificationListenerGranted = notificationListenerGranted,
+                            onOpenNotificationListenerSettings = ::openNotificationListenerSettings,
                             modifier = contentModifier,
                         )
 
@@ -319,6 +328,16 @@ class MainActivity : ComponentActivity() {
                             onSetEdgeExclusion = { pkg, uid, mode ->
                                 lifecycleScope.launch {
                                     mruEngine.setEdgeExclusion(pkg, mode, uid)
+                                }
+                            },
+                            onCreateAppPair = { slot, primary, secondary ->
+                                lifecycleScope.launch {
+                                    mruEngine.pinAppPair(
+                                        slot = slot,
+                                        primary = primary.profileKey,
+                                        secondary = secondary.profileKey,
+                                        activityName = primary.activityName,
+                                    )
                                 }
                             },
                             modifier = contentModifier,
@@ -378,6 +397,16 @@ class MainActivity : ComponentActivity() {
                             onSetMonochromeFallback = { enabled ->
                                 lifecycleScope.launch {
                                     iconPackRepository.setThemedMonochromeFallback(enabled)
+                                }
+                            },
+                            onSetIconShape = { shapeSpec: IconShapeSpec ->
+                                lifecycleScope.launch {
+                                    iconPackRepository.setIconShape(shapeSpec)
+                                }
+                            },
+                            onSetLegacyReshapeMode = { reshapeMode: LegacyIconReshapeMode ->
+                                lifecycleScope.launch {
+                                    iconPackRepository.setLegacyReshapeMode(reshapeMode)
                                 }
                             },
                             onSetCustomOverride = { component, packPkg, drawableName ->
@@ -541,6 +570,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        refreshNotificationListenerPermissionState()
         lifecycleScope.launch {
             mruEngine.refreshBootstrap()
         }
@@ -610,6 +640,28 @@ class MainActivity : ComponentActivity() {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 },
             )
+        }
+    }
+
+    private fun refreshNotificationListenerPermissionState() {
+        val enabledFlat = runCatching {
+            Settings.Secure.getString(contentResolver, "enabled_notification_listeners")
+        }.getOrNull()
+        notificationListenerGrantedFlow.value = NotificationListenerPermissionChecker.isServiceEnabled(
+            enabledListenersFlat = enabledFlat,
+            ownPackageName = packageName,
+            serviceClassName = SwitchrNotificationListenerService::class.java.name,
+        )
+    }
+
+    private fun openNotificationListenerSettings() {
+        val launched = runCatching {
+            startActivity(
+                Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        }.isSuccess
+        if (!launched) {
+            openAppDetailsSettings()
         }
     }
 

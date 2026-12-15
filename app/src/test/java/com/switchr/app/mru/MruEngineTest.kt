@@ -1785,4 +1785,148 @@ class MruEngineTest {
         assertEquals(listOf(AppProfileKey("com.slack", 0)), engine.state.value.pinnedApps.sharedPinned.map { it.primaryProfileKey })
         engine.close()
     }
+
+    @Test
+    fun badgesIsolateProfilesPairPinsRespectCrossProfile1CSlotsAndUninstallPrunesSecondaryPairMember() = runTest {
+        val slack0 = AppProfileKey("com.slack", 0)
+        val slack10 = AppProfileKey("com.slack", 10)
+        val discord10 = AppProfileKey("com.discord", 10)
+        val chrome0 = AppProfileKey("com.android.chrome", 0)
+        val homePkg = "com.google.android.apps.nexuslauncher"
+
+        val catalogMap = mapOf(
+            slack0 to LaunchableAppInfo("com.slack", "com.slack.Main", "Slack", userId = 0, isWorkProfile = false),
+            slack10 to LaunchableAppInfo("com.slack", "com.slack.Main", "Slack", userId = 10, isWorkProfile = true),
+            discord10 to LaunchableAppInfo("com.discord", "com.discord.Main", "Discord", userId = 10, isWorkProfile = true),
+            chrome0 to LaunchableAppInfo("com.android.chrome", "com.android.chrome.Main", "Chrome", userId = 0, isWorkProfile = false),
+        )
+        val legacyCat = mapOf(
+            "com.slack" to catalogMap.getValue(slack0),
+            "com.android.chrome" to catalogMap.getValue(chrome0),
+        )
+        val catSnapshot = CatalogSnapshot.fromKeyedApps(appsByKey = catalogMap, isAuthoritative = true)
+
+        // Counterexample (ii): MruListCombiner strictly isolates unreadBadgesByApp and legacy unreadBadgesByPackage from u10
+        val combinerPinned = PinnedAppsConfig(
+            sharedPinned = listOf(
+                PinnedItemSpec("com.slack", userId = 0),
+                PinnedItemSpec("com.slack", userId = 10),
+                PinnedItemSpec("com.slack", secondaryPackageName = "com.slack", userId = 0, secondaryUserId = 10),
+            ),
+        )
+        val authItems = MruListCombiner.buildItems(
+            pinnedSlot = PinnedSetSlot.SHARED,
+            pinnedApps = combinerPinned,
+            mruEntries = emptyList(),
+            blacklistedPackages = emptySet(),
+            catalog = legacyCat,
+            ownPackageName = "com.switchr.app",
+            catalogSnapshot = catSnapshot,
+            unreadBadgesByApp = mapOf(slack0 to 5),
+            unreadBadgesByPackage = mapOf("com.slack" to 9),
+            hasAuthoritativeAppBadges = true,
+        )
+        assertEquals(5, authItems[0].unreadBadgeCount)
+        assertEquals(0, authItems[1].unreadBadgeCount)
+        assertEquals(5, authItems[2].unreadBadgeCount)
+
+        val legacyOnlyItems = MruListCombiner.buildItems(
+            pinnedSlot = PinnedSetSlot.SHARED,
+            pinnedApps = combinerPinned,
+            mruEntries = emptyList(),
+            blacklistedPackages = emptySet(),
+            catalog = legacyCat,
+            ownPackageName = "com.switchr.app",
+            catalogSnapshot = catSnapshot,
+            unreadBadgesByApp = emptyMap(),
+            unreadBadgesByPackage = mapOf("com.slack" to 5),
+            hasAuthoritativeAppBadges = false,
+        )
+        assertEquals(5, legacyOnlyItems[0].unreadBadgeCount)
+        assertEquals(0, legacyOnlyItems[1].unreadBadgeCount)
+        assertEquals(5, legacyOnlyItems[2].unreadBadgeCount)
+
+        val suppressedLegacyWhenAuthoritativeEmpty = MruListCombiner.buildItems(
+            pinnedSlot = PinnedSetSlot.SHARED,
+            pinnedApps = combinerPinned,
+            mruEntries = emptyList(),
+            blacklistedPackages = emptySet(),
+            catalog = legacyCat,
+            ownPackageName = "com.switchr.app",
+            catalogSnapshot = catSnapshot,
+            unreadBadgesByApp = emptyMap(),
+            unreadBadgesByPackage = mapOf("com.slack" to 5),
+            hasAuthoritativeAppBadges = true,
+        )
+        assertTrue(suppressedLegacyWhenAuthoritativeEmpty.all { it.unreadBadgeCount == 0 })
+
+        // Engine level 2E + 3B cross-profile AppPair + 1C PER_EDGE slot isolation + uninstall prune
+        val store = FakePersistenceStore(
+            MruPersistedState(
+                pinnedSetBinding = PinnedSetBinding.PER_EDGE,
+                mruEntries = listOf(
+                    MruEntry("com.slack", lastActiveEpochMs = 4000L, userId = 0),
+                    MruEntry("com.slack", lastActiveEpochMs = 3000L, userId = 10),
+                    MruEntry("com.android.chrome", lastActiveEpochMs = 2000L, userId = 0),
+                ),
+            ),
+        )
+        val catalog = FakeCatalog(catSnapshot)
+        val engine = MruEngine(
+            catalog = catalog,
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(setOf(homePkg)),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = store,
+            engineScope = backgroundScope,
+        )
+        engine.hydrate()
+
+        // MruEngine filters ownPackageName & homePackages and never leaks slack@0 badge onto slack@10
+        engine.updateUnreadBadges(
+            mapOf(
+                slack0 to 5,
+                AppProfileKey("com.switchr.app", 0) to 99,
+                AppProfileKey(homePkg, 0) to 12,
+            ),
+        )
+        val mruLeftAfterBadges = engine.state.value.leftSwitcherItems
+        assertEquals(5, mruLeftAfterBadges.first { it.primaryProfileKey == slack0 }.unreadBadgeCount)
+        assertEquals(0, mruLeftAfterBadges.first { it.primaryProfileKey == slack10 }.unreadBadgeCount)
+
+        // Cross-profile pair (slack@0 + slack@10) is valid, identical (slack@10 + slack@10) is rejected, and I/O failure rolls back
+        assertTrue(engine.pinAppPair(PinnedSetSlot.LEFT, slack10, slack10) is MruMutationResult.ValidationRejected)
+        store.writeStateError = IOException("disk_full")
+        assertTrue(engine.pinAppPair(PinnedSetSlot.LEFT, slack0, slack10) is MruMutationResult.PersistenceFailed)
+        assertTrue(engine.state.value.pinnedApps.leftPinned.isEmpty())
+        store.writeStateError = null
+
+        assertEquals(MruMutationResult.Committed, engine.pinApp(PinnedSetSlot.LEFT, "com.slack", userId = 0))
+        assertEquals(MruMutationResult.Committed, engine.pinAppPair(PinnedSetSlot.LEFT, slack0, slack10))
+        assertEquals(MruMutationResult.Committed, engine.pinAppPair(PinnedSetSlot.RIGHT, chrome0, discord10))
+        assertEquals(2, engine.state.value.pinnedApps.leftPinned.size)
+        assertEquals(1, engine.state.value.pinnedApps.rightPinned.size)
+
+        // Toggling off the AppPair from LEFT slot preserves single homonym pin slack@0 on LEFT and preserves RIGHT slot!
+        assertEquals(
+            MruMutationResult.Committed,
+            engine.togglePinFromEdge(
+                edge = EdgeSide.LEFT,
+                packageName = "com.slack",
+                userId = 0,
+                secondaryPackageName = "com.slack",
+                secondaryUserId = 10,
+            ),
+        )
+        assertEquals(1, engine.state.value.pinnedApps.leftPinned.size)
+        assertFalse(engine.state.value.pinnedApps.leftPinned.single().isAppPair)
+        assertEquals(slack0, engine.state.value.pinnedApps.leftPinned.single().primaryProfileKey)
+        assertEquals(1, engine.state.value.pinnedApps.rightPinned.size)
+
+        // Uninstalling secondary AppPair member discord@10 prunes chrome0+discord10 pair from RIGHT without touching LEFT!
+        engine.onPackageRemoved("com.discord", userId = 10)
+        assertTrue(engine.state.value.pinnedApps.rightPinned.isEmpty())
+        assertEquals(1, engine.state.value.pinnedApps.leftPinned.size)
+        engine.close()
+    }
 }

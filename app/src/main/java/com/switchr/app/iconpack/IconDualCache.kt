@@ -80,8 +80,10 @@ data class IconCacheKey(
             forceSystemOverride: Boolean,
             themedMonochromeFallback: Boolean,
             monochromePalette: MonochromePalette?,
+            iconShape: IconShapeSpec = IconShapeSpec.DEFAULT,
+            legacyReshapeMode: LegacyIconReshapeMode = LegacyIconReshapeMode.OFF,
         ): String {
-            return if (activePackPackageName == null || forceSystemOverride) {
+            val base = if (activePackPackageName == null || forceSystemOverride) {
                 if (themedMonochromeFallback) {
                     val token = (monochromePalette ?: MonochromePalette.DEFAULT_LIGHT).cacheToken
                     "SYS_MONO:$token"
@@ -96,20 +98,43 @@ data class IconCacheKey(
                     "PACK:$activePackPackageName@${activePackVersionCode ?: 0L}:s=$scaleFactorRawBits:m=0"
                 }
             }
+            return if (iconShape == IconShapeSpec.DEFAULT && legacyReshapeMode == LegacyIconReshapeMode.OFF) {
+                base
+            } else {
+                "$base:sh=${iconShape.cacheToken}:lr=${legacyReshapeMode.name}"
+            }
         }
 
         fun extractMonochromeToken(packIdentity: String): String? {
             if (packIdentity.startsWith("SYS_MONO:")) {
-                return packIdentity.substring("SYS_MONO:".length).takeIf { it.isNotEmpty() }
+                return packIdentity
+                    .substring("SYS_MONO:".length)
+                    .substringBefore(':')
+                    .takeIf { it.isNotEmpty() }
             }
             if (packIdentity.startsWith("PACK:")) {
                 val marker = ":m=1:"
                 val idx = packIdentity.indexOf(marker)
                 if (idx >= 0) {
-                    return packIdentity.substring(idx + marker.length).takeIf { it.isNotEmpty() }
+                    return packIdentity
+                        .substring(idx + marker.length)
+                        .substringBefore(':')
+                        .takeIf { it.isNotEmpty() }
                 }
             }
             return null
+        }
+
+        fun extractShapeToken(packIdentity: String): String {
+            val idx = packIdentity.indexOf(":sh=")
+            if (idx < 0) return IconShapeSpec.DEFAULT.cacheToken
+            return packIdentity.substring(idx + ":sh=".length).substringBefore(":lr=")
+        }
+
+        fun extractLegacyModeToken(packIdentity: String): String {
+            val idx = packIdentity.indexOf(":lr=")
+            if (idx < 0) return LegacyIconReshapeMode.OFF.name
+            return packIdentity.substring(idx + ":lr=".length)
         }
     }
 }

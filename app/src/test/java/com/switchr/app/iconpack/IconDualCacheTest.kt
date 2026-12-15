@@ -374,4 +374,96 @@ class IconDualCacheTest {
         assertEquals("foo_u10", diskCache.read(work)?.bitmap?.id)
         assertEquals("foobar_u0", diskCache.read(underscorePkg)?.bitmap?.id)
     }
+
+    @Test
+    fun packIdentityPreservesDefaultsAppendsShapeSuffixExtractsMonochromeAndKeepsWorkProfileSegment() {
+        val stdDefault = IconCacheKey.buildPackIdentity(
+            activePackPackageName = null,
+            activePackVersionCode = null,
+            scaleFactorRawBits = 1f.toRawBits(),
+            forceSystemOverride = false,
+            themedMonochromeFallback = false,
+            monochromePalette = null,
+        )
+        assertEquals("SYS_STD", stdDefault)
+        assertNull(IconCacheKey.extractMonochromeToken(stdDefault))
+        assertEquals(IconShapeSpec.DEFAULT.cacheToken, IconCacheKey.extractShapeToken(stdDefault))
+        assertEquals(LegacyIconReshapeMode.OFF.name, IconCacheKey.extractLegacyModeToken(stdDefault))
+
+        val monoDefault = IconCacheKey.buildPackIdentity(
+            activePackPackageName = null,
+            activePackVersionCode = null,
+            scaleFactorRawBits = 1f.toRawBits(),
+            forceSystemOverride = false,
+            themedMonochromeFallback = true,
+            monochromePalette = MonochromePalette(0xFF112233.toInt(), 0xFFAABBCC.toInt()),
+        )
+        val expectedMonoToken = MonochromePalette(0xFF112233.toInt(), 0xFFAABBCC.toInt()).cacheToken
+        assertEquals("SYS_MONO:$expectedMonoToken", monoDefault)
+        assertEquals(expectedMonoToken, IconCacheKey.extractMonochromeToken(monoDefault))
+
+        val squircleAuto = IconShapeSpec(preset = IconShapePreset.SQUIRCLE)
+        val sysMonoShaped = IconCacheKey.buildPackIdentity(
+            activePackPackageName = null,
+            activePackVersionCode = null,
+            scaleFactorRawBits = 1f.toRawBits(),
+            forceSystemOverride = false,
+            themedMonochromeFallback = true,
+            monochromePalette = MonochromePalette(0xFF112233.toInt(), 0xFFAABBCC.toInt()),
+            iconShape = squircleAuto,
+            legacyReshapeMode = LegacyIconReshapeMode.AUTO,
+        )
+        assertEquals("SYS_MONO:$expectedMonoToken:sh=SQUIRCLE:lr=AUTO", sysMonoShaped)
+        assertEquals(expectedMonoToken, IconCacheKey.extractMonochromeToken(sysMonoShaped))
+        assertEquals("SQUIRCLE", IconCacheKey.extractShapeToken(sysMonoShaped))
+        assertEquals("AUTO", IconCacheKey.extractLegacyModeToken(sysMonoShaped))
+
+        val customCut = IconShapeSpec(
+            preset = IconShapePreset.CUSTOM,
+            custom = CustomIconShapeSpec(
+                cornerFamily = CustomCornerFamily.CUT,
+                cornersLinked = false,
+                globalCornerSize = 0.25f,
+                topLeft = 0.1f,
+                topRight = 0.2f,
+                bottomRight = 0.3f,
+                bottomLeft = 0.4f,
+            ),
+        )
+        val packMonoShaped = IconCacheKey.buildPackIdentity(
+            activePackPackageName = "com.pack.adaptive",
+            activePackVersionCode = 77L,
+            scaleFactorRawBits = 0.9f.toRawBits(),
+            forceSystemOverride = false,
+            themedMonochromeFallback = true,
+            monochromePalette = MonochromePalette(0xFF112233.toInt(), 0xFFAABBCC.toInt()),
+            iconShape = customCut,
+            legacyReshapeMode = LegacyIconReshapeMode.ALWAYS,
+        )
+        assertEquals(expectedMonoToken, IconCacheKey.extractMonochromeToken(packMonoShaped))
+        assertEquals(customCut.cacheToken, IconCacheKey.extractShapeToken(packMonoShaped))
+        assertEquals(LegacyIconReshapeMode.ALWAYS.name, IconCacheKey.extractLegacyModeToken(packMonoShaped))
+
+        val workShapedKey = IconCacheKey(
+            packageName = "com.slack",
+            activityName = "com.slack.Main",
+            targetAppVersionCode = 12L,
+            packIdentity = packMonoShaped,
+            overrideIdentity = IconCacheKey.OVERRIDE_AUTO,
+            targetSizePx = 96,
+            userId = 10,
+        )
+        val canonical = workShapedKey.canonicalString()
+        assertTrue("Expected 8th Work profile segment 4:u=10| in $canonical", canonical.endsWith("|4:u=10|"))
+        val segments = canonical.trimEnd('|').split('|')
+        assertEquals(8, segments.size)
+        assertEquals("4:u=10", segments[7])
+
+        val personalShapedKey = workShapedKey.copy(userId = 0)
+        assertEquals(7, personalShapedKey.canonicalString().trimEnd('|').split('|').size)
+        assertNotEquals(
+            IconCacheFilenameEncoder.encodeFilename(personalShapedKey),
+            IconCacheFilenameEncoder.encodeFilename(workShapedKey),
+        )
+    }
 }
