@@ -4,11 +4,11 @@ import android.app.ActivityManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.LauncherApps
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
-import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import androidx.datastore.core.DataStore
@@ -19,7 +19,10 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
+import com.switchr.app.model.AppProfileKey
+import com.switchr.app.model.WebApkIdentityResolver
 import com.switchr.app.mru.AndroidHomePackageResolver
+import com.switchr.app.mru.AndroidUserHandleBridge
 import com.switchr.app.mru.SwitchrMruStoreProvider
 import com.switchr.app.service.SwitchrAccessibilityService
 import java.io.BufferedReader
@@ -145,7 +148,50 @@ class AndroidShizukuRuntimeGateway(
         }
     }
 
-    override fun resolveLaunchComponent(packageName: String): ResolvedComponentTarget? {
+    override fun resolveLaunchComponent(packageName: String): ResolvedComponentTarget? =
+        resolveLaunchComponent(
+            packageName = packageName,
+            userId = AndroidUserHandleBridge.myUserId(),
+            preferredActivityName = null,
+        )
+
+    override fun resolveLaunchComponent(
+        packageName: String,
+        userId: Int,
+        preferredActivityName: String?,
+    ): ResolvedComponentTarget? {
+        if (userId < 0) return null
+        val myUserId = AndroidUserHandleBridge.myUserId()
+        val userHandle = AndroidUserHandleBridge.findUserHandle(appContext, userId)
+        val launcherApps = runCatching {
+            appContext.getSystemService(LauncherApps::class.java)
+        }.getOrNull()
+        if (userHandle != null && launcherApps != null) {
+            val activities = runCatching {
+                launcherApps.getActivityList(packageName, userHandle)
+            }.getOrNull().orEmpty()
+            val normalizedPreferred = preferredActivityName?.trim()?.takeIf { it.isNotEmpty() }
+            val chosen = if (normalizedPreferred != null) {
+                activities.firstOrNull { it.componentName.className == normalizedPreferred }
+                    ?: activities.firstOrNull()
+            } else {
+                activities.firstOrNull()
+            }
+            if (chosen != null) {
+                val component = chosen.componentName
+                val className = component.className.trim()
+                if (className.isNotEmpty()) {
+                    return ResolvedComponentTarget(
+                        packageName = component.packageName,
+                        activityClassName = className,
+                        userId = userId,
+                    )
+                }
+            }
+        }
+        if (userId != myUserId) {
+            return null
+        }
         val launchIntent = try {
             packageManager.getLaunchIntentForPackage(packageName)
         } catch (_: RuntimeException) {
@@ -157,6 +203,7 @@ class AndroidShizukuRuntimeGateway(
         return ResolvedComponentTarget(
             packageName = component.packageName,
             activityClassName = className,
+            userId = userId,
         )
     }
 }
@@ -212,36 +259,72 @@ class AndroidShizukuBinderAdapter : ShizukuBinderPort {
 
         val appThreadClass = Class.forName("android.app.IApplicationThread")
         val profilerInfoClass = Class.forName("android.app.ProfilerInfo")
-        val startActivityMethod = atm.javaClass.getMethod(
-            "startActivity",
-            appThreadClass,
-            String::class.java,
-            String::class.java,
-            Intent::class.java,
-            String::class.java,
-            IBinder::class.java,
-            String::class.java,
-            Int::class.javaPrimitiveType,
-            Int::class.javaPrimitiveType,
-            profilerInfoClass,
-            Bundle::class.java,
-        )
+        val myUserId = AndroidUserHandleBridge.myUserId()
+        if (target.userId == myUserId) {
+            val startActivityMethod = atm.javaClass.getMethod(
+                "startActivity",
+                appThreadClass,
+                String::class.java,
+                String::class.java,
+                Intent::class.java,
+                String::class.java,
+                IBinder::class.java,
+                String::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                profilerInfoClass,
+                Bundle::class.java,
+            )
 
-        val res = startActivityMethod.invoke(
-            atm,
-            null,
-            callingPkg,
-            null,
-            intent,
-            null,
-            null,
-            null,
-            0,
-            0,
-            null,
-            null,
-        )
-        (res as? Int) ?: 0
+            val res = startActivityMethod.invoke(
+                atm,
+                null,
+                callingPkg,
+                null,
+                intent,
+                null,
+                null,
+                null,
+                0,
+                0,
+                null,
+                null,
+            )
+            (res as? Int) ?: 0
+        } else {
+            val startActivityAsUserMethod = atm.javaClass.getMethod(
+                "startActivityAsUser",
+                appThreadClass,
+                String::class.java,
+                String::class.java,
+                Intent::class.java,
+                String::class.java,
+                IBinder::class.java,
+                String::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                profilerInfoClass,
+                Bundle::class.java,
+                Int::class.javaPrimitiveType,
+            )
+
+            val res = startActivityAsUserMethod.invoke(
+                atm,
+                null,
+                callingPkg,
+                null,
+                intent,
+                null,
+                null,
+                null,
+                0,
+                0,
+                null,
+                null,
+                target.userId,
+            )
+            (res as? Int) ?: 0
+        }
     }
 
     override fun getRunningTasks(maxTasks: Int): List<ObservedRunningTask> =
@@ -263,21 +346,43 @@ class AndroidShizukuBinderAdapter : ShizukuBinderPort {
                 val info = entry as? ActivityManager.RunningTaskInfo ?: continue
                 val tid = info.taskId
                 if (tid < 0) continue
-                val pkg = info.topActivity?.packageName?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: info.baseActivity?.packageName?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: continue
+                val baseIntentPkg = info.baseIntent?.component?.packageName?.trim()
+                val baseActPkg = info.baseActivity?.packageName?.trim()
+                val origActPkg = info.origActivity?.packageName?.trim()
+                val affinityWebApk = WebApkIdentityResolver.extractWebApkPackageFromAffinity(
+                    readTaskAffinitySafely(info),
+                )
+                val topComp = info.topActivity
+                val topPkg = topComp?.packageName?.trim()
+                val pkg = listOfNotNull(
+                    baseIntentPkg?.takeIf { WebApkIdentityResolver.isWebApkPackage(it) },
+                    baseActPkg?.takeIf { WebApkIdentityResolver.isWebApkPackage(it) },
+                    origActPkg?.takeIf { WebApkIdentityResolver.isWebApkPackage(it) },
+                    affinityWebApk,
+                    topPkg?.takeIf { it.isNotEmpty() },
+                    baseActPkg?.takeIf { it.isNotEmpty() },
+                    baseIntentPkg?.takeIf { it.isNotEmpty() },
+                ).firstOrNull() ?: continue
                 if (!PackageTokenValidator.isValidPackageName(pkg)) continue
+                val uid = readTaskUserIdSafely(info)
+                val topIsWebApkHost = WebApkIdentityResolver.isWebApkHostActivityClass(topComp?.className)
                 observed += ObservedRunningTask(
                     taskId = tid,
                     packageName = pkg,
                     isVisible = readTaskIsVisibleSafely(info),
+                    userId = uid,
+                    topActivityIsWebApkHost = topIsWebApkHost,
                 )
             }
             observed
         }
 
     override fun forceStopPackage(packageName: String): Boolean =
+        forceStopPackage(packageName, AndroidUserHandleBridge.myUserId())
+
+    override fun forceStopPackage(packageName: String, userId: Int): Boolean =
         runBinderReflective("forceStopPackage") {
+            val safeUserId = userId.coerceAtLeast(AppProfileKey.PERSONAL_USER_ID)
             val rawBinder = SystemServiceHelper.getSystemService("activity")
                 ?: if (!Shizuku.pingBinder()) {
                     throw ShizukuDeadBinderException("activity binder unavailable for forceStopPackage")
@@ -293,8 +398,7 @@ class AndroidShizukuBinderAdapter : ShizukuBinderPort {
                 String::class.java,
                 Int::class.javaPrimitiveType,
             )
-            val userId = Process.myUid() / PER_USER_UID_RANGE
-            method.invoke(am, packageName, userId)
+            method.invoke(am, packageName, safeUserId)
             true
         }
 
@@ -380,6 +484,43 @@ class AndroidShizukuBinderAdapter : ShizukuBinderPort {
         }
     }
 
+    private fun readTaskUserIdSafely(info: ActivityManager.RunningTaskInfo): Int {
+        runCatching {
+            val field = info.javaClass.getField("userId")
+            val uid = field.getInt(info)
+            if (uid >= 0) return uid
+        }
+        runCatching {
+            val method = info.javaClass.getMethod("getUserId")
+            val uid = (method.invoke(info) as? Int) ?: -1
+            if (uid >= 0) return uid
+        }
+        runCatching {
+            val field = info.javaClass.getField("effectiveUid")
+            val effUid = field.getInt(info)
+            if (effUid >= 0) return effUid / PER_USER_UID_RANGE
+        }
+        TASK_INFO_USER_ID_REGEX.find(info.toString())
+            ?.groupValues?.getOrNull(1)?.toIntOrNull()
+            ?.takeIf { it >= 0 }
+            ?.let { return it }
+        return AppProfileKey.PERSONAL_USER_ID
+    }
+
+    private fun readTaskAffinitySafely(info: ActivityManager.RunningTaskInfo): String? {
+        runCatching {
+            val field = info.javaClass.getField("rootAffinity")
+            val value = field.get(info) as? String
+            if (!value.isNullOrBlank()) return value
+        }
+        runCatching {
+            val field = info.javaClass.getField("affinity")
+            val value = field.get(info) as? String
+            if (!value.isNullOrBlank()) return value
+        }
+        return null
+    }
+
     private inline fun <T> runBinderReflective(
         opName: String,
         block: () -> T,
@@ -402,6 +543,7 @@ class AndroidShizukuBinderAdapter : ShizukuBinderPort {
     companion object {
         private const val SHELL_CALLING_PACKAGE = "com.android.shell"
         private const val PER_USER_UID_RANGE = 100_000
+        private val TASK_INFO_USER_ID_REGEX = Regex("""\b(?:U|userId)=(\d+)\b""")
     }
 }
 
@@ -765,7 +907,7 @@ object SwitchrPrivilegedStoreProvider {
                     if (mruEngine != null) {
                         repoScope.launch {
                             runCatching {
-                                mruEngine.updateRunningTasksSnapshot(emptySet(), emptyMap())
+                                mruEngine.updateRunningTasksSnapshotByApp(emptySet(), emptyMap())
                             }
                         }
                     }

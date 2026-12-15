@@ -1,6 +1,8 @@
 package com.switchr.app.mru
 
+import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.SwitcherItemModel
+import com.switchr.app.model.WebApkIdentityResolver
 import com.switchr.app.privileged.PrivilegedCapabilityState
 import com.switchr.app.privileged.PrivilegedController
 import com.switchr.app.privileged.ShizukuDiagnosticsSnapshot
@@ -47,30 +49,56 @@ object MruListCombiner {
         currentExternalForegroundPackage: String? = null,
         runningPackages: Set<String> = emptySet(),
         taskIdsByPackage: Map<String, Int> = emptyMap(),
+        catalogSnapshot: CatalogSnapshot? = null,
+        currentExternalForegroundUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+        accentColorsByApp: Map<AppProfileKey, Int> = emptyMap(),
+        runningApps: Set<AppProfileKey> = emptySet(),
+        taskIdsByApp: Map<AppProfileKey, Int> = emptyMap(),
+        unreadBadgesByApp: Map<AppProfileKey, Int> = emptyMap(),
+        unreadBadgesByPackage: Map<String, Int> = emptyMap(),
     ): List<SwitcherItemModel> {
+        val resolvedCatalog = catalogSnapshot ?: CatalogSnapshot(catalog)
         val slotItems = pinnedApps.itemsForSlot(pinnedSlot)
         val result = ArrayList<SwitcherItemModel>(slotItems.size + mruEntries.size)
-        val seenSingles = HashSet<String>()
-        val seenPairs = HashSet<Pair<String, String>>()
+        val seenSingles = HashSet<AppProfileKey>()
+        val seenPairs = HashSet<Pair<AppProfileKey, AppProfileKey>>()
+
+        fun resolveAccent(info: LaunchableAppInfo): Int? =
+            accentColorsByApp[info.profileKey]
+                ?: if (info.userId == AppProfileKey.PERSONAL_USER_ID) accentColorsByPackage[info.packageName] else null
+
+        fun isRunning(info: LaunchableAppInfo): Boolean =
+            info.profileKey in runningApps ||
+                (info.userId == AppProfileKey.PERSONAL_USER_ID && info.packageName in runningPackages)
+
+        fun resolveTaskId(info: LaunchableAppInfo): Int? =
+            taskIdsByApp[info.profileKey]
+                ?: if (info.userId == AppProfileKey.PERSONAL_USER_ID) taskIdsByPackage[info.packageName] else null
+
+        fun resolveUnreadCount(info: LaunchableAppInfo): Int =
+            unreadBadgesByApp[info.profileKey]
+                ?: if (info.userId == AppProfileKey.PERSONAL_USER_ID) unreadBadgesByPackage[info.packageName] ?: 0 else 0
 
         for (pin in slotItems) {
+            val primaryKey = pin.primaryProfileKey
             if (pin.packageName == ownPackageName ||
-                pin.packageName in blacklistedPackages ||
+                primaryKey.toStorageKey() in blacklistedPackages ||
                 pin.packageName in homePackages
             ) {
                 continue
             }
-            val primaryInfo = catalog[pin.packageName] ?: continue
+            val primaryInfo = resolvedCatalog.find(primaryKey) ?: continue
             val secondaryPkg = pin.secondaryPackageName
             if (secondaryPkg != null) {
+                val secondaryKey = pin.secondaryProfileKey ?: continue
                 if (secondaryPkg == ownPackageName ||
-                    secondaryPkg in blacklistedPackages ||
+                    secondaryKey.toStorageKey() in blacklistedPackages ||
                     secondaryPkg in homePackages
                 ) {
                     continue
                 }
-                val secondaryInfo = catalog[secondaryPkg] ?: continue
-                if (!seenPairs.add(pin.packageName to secondaryPkg)) {
+                val secondaryInfo = resolvedCatalog.find(secondaryKey) ?: continue
+                if (!seenPairs.add(primaryKey to secondaryKey)) {
                     continue
                 }
                 result += SwitcherItemModel(
@@ -78,15 +106,18 @@ object MruListCombiner {
                     activityName = pin.activityName ?: primaryInfo.activityName,
                     label = "${primaryInfo.label} + ${secondaryInfo.label}",
                     isPinned = true,
-                    secondaryPackageName = secondaryPkg,
-                    accentColorArgb = accentColorsByPackage[primaryInfo.packageName],
-                    isRunningInMemory = primaryInfo.packageName in runningPackages ||
-                        secondaryInfo.packageName in runningPackages,
-                    taskId = taskIdsByPackage[primaryInfo.packageName]
-                        ?: taskIdsByPackage[secondaryInfo.packageName],
+                    secondaryPackageName = secondaryInfo.packageName,
+                    accentColorArgb = resolveAccent(primaryInfo),
+                    unreadBadgeCount = resolveUnreadCount(primaryInfo) + resolveUnreadCount(secondaryInfo),
+                    isRunningInMemory = isRunning(primaryInfo) || isRunning(secondaryInfo),
+                    taskId = resolveTaskId(primaryInfo) ?: resolveTaskId(secondaryInfo),
+                    userId = primaryInfo.userId,
+                    secondaryUserId = secondaryInfo.userId,
+                    isWorkProfile = primaryInfo.isWorkProfile,
+                    isSecondaryWorkProfile = secondaryInfo.isWorkProfile,
                 )
             } else {
-                if (!seenSingles.add(pin.packageName)) {
+                if (!seenSingles.add(primaryKey)) {
                     continue
                 }
                 result += SwitcherItemModel(
@@ -94,20 +125,26 @@ object MruListCombiner {
                     activityName = pin.activityName ?: primaryInfo.activityName,
                     label = primaryInfo.label,
                     isPinned = true,
-                    accentColorArgb = accentColorsByPackage[primaryInfo.packageName],
-                    isRunningInMemory = primaryInfo.packageName in runningPackages,
-                    taskId = taskIdsByPackage[primaryInfo.packageName],
+                    accentColorArgb = resolveAccent(primaryInfo),
+                    unreadBadgeCount = resolveUnreadCount(primaryInfo),
+                    isRunningInMemory = isRunning(primaryInfo),
+                    taskId = resolveTaskId(primaryInfo),
+                    userId = primaryInfo.userId,
+                    isWorkProfile = primaryInfo.isWorkProfile,
                 )
             }
         }
 
         for (entry in mruEntries) {
-            val pkg = entry.packageName
-            if (pkg == ownPackageName || pkg in blacklistedPackages || pkg in homePackages) {
+            val key = entry.profileKey
+            if (entry.packageName == ownPackageName ||
+                key.toStorageKey() in blacklistedPackages ||
+                entry.packageName in homePackages
+            ) {
                 continue
             }
-            val appInfo = catalog[pkg] ?: continue
-            if (!seenSingles.add(pkg)) {
+            val appInfo = resolvedCatalog.find(key) ?: continue
+            if (!seenSingles.add(key)) {
                 // Continue deduplicating rather than aborting list construction (fixes v5.0 return-void bug).
                 continue
             }
@@ -116,9 +153,12 @@ object MruListCombiner {
                 activityName = entry.activityName ?: appInfo.activityName,
                 label = appInfo.label,
                 isPinned = false,
-                accentColorArgb = accentColorsByPackage[appInfo.packageName],
-                isRunningInMemory = appInfo.packageName in runningPackages,
-                taskId = taskIdsByPackage[appInfo.packageName],
+                accentColorArgb = resolveAccent(appInfo),
+                unreadBadgeCount = resolveUnreadCount(appInfo),
+                isRunningInMemory = isRunning(appInfo),
+                taskId = resolveTaskId(appInfo),
+                userId = appInfo.userId,
+                isWorkProfile = appInfo.isWorkProfile,
             )
         }
 
@@ -128,6 +168,7 @@ object MruListCombiner {
             effectiveForegroundPackage = currentExternalForegroundPackage,
             ownPackageName = ownPackageName,
             homePackages = homePackages,
+            effectiveForegroundUserId = currentExternalForegroundUserId,
         )
     }
 
@@ -140,9 +181,10 @@ object MruListCombiner {
         effectiveForegroundPackage: String?,
         ownPackageName: String,
         homePackages: Set<String> = emptySet(),
+        effectiveForegroundUserId: Int = AppProfileKey.PERSONAL_USER_ID,
     ): List<SwitcherItemModel> {
         val fg = effectiveForegroundPackage?.trim()?.takeIf { it.isNotEmpty() } ?: return items
-        if (fg == ownPackageName || fg in homePackages) {
+        if (fg == ownPackageName || fg in homePackages || effectiveForegroundUserId < 0) {
             return items
         }
         var unpinnedCount = 0
@@ -153,7 +195,11 @@ object MruListCombiner {
             if (!item.isPinned) {
                 unpinnedCount++
                 lastUnpinnedIdx = i
-                if (targetIdx < 0 && !item.isAppPair && item.packageName == fg) {
+                if (targetIdx < 0 &&
+                    !item.isAppPair &&
+                    item.packageName == fg &&
+                    item.userId == effectiveForegroundUserId
+                ) {
                     targetIdx = i
                 }
             }
@@ -184,18 +230,24 @@ object MruListCombiner {
         effectiveForegroundPackage: String?,
         ownPackageName: String,
         homePackages: Set<String>,
+        snapshotForegroundUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+        mostRecentChronologicalUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+        effectiveForegroundUserId: Int = AppProfileKey.PERSONAL_USER_ID,
     ): List<SwitcherItemModel> {
         val snapFg = snapshotForegroundPackage?.trim()?.takeIf { it.isNotEmpty() }
         val effFg = effectiveForegroundPackage?.trim()?.takeIf { it.isNotEmpty() }
+        val fgChanged = snapFg != effFg || snapshotForegroundUserId != effectiveForegroundUserId
         val baseItems = if (
             snapFg != null &&
+            snapshotForegroundUserId >= 0 &&
             snapFg != ownPackageName &&
             snapFg !in homePackages &&
-            snapFg != effFg &&
-            snapFg == mostRecentChronologicalPackage
+            fgChanged &&
+            snapFg == mostRecentChronologicalPackage &&
+            snapshotForegroundUserId == mostRecentChronologicalUserId
         ) {
             val snapUnpinnedIdx = snapshotItems.indexOfFirst {
-                !it.isPinned && !it.isAppPair && it.packageName == snapFg
+                !it.isPinned && !it.isAppPair && it.packageName == snapFg && it.userId == snapshotForegroundUserId
             }
             val firstUnpinnedIdx = snapshotItems.indexOfFirst { !it.isPinned }
             if (snapUnpinnedIdx >= 0 && firstUnpinnedIdx in 0 until snapUnpinnedIdx) {
@@ -221,6 +273,7 @@ object MruListCombiner {
             effectiveForegroundPackage = effFg,
             ownPackageName = ownPackageName,
             homePackages = homePackages,
+            effectiveForegroundUserId = effectiveForegroundUserId,
         )
     }
 
@@ -234,30 +287,58 @@ object MruListCombiner {
         accentColorsByPackage: Map<String, Int> = emptyMap(),
         runningPackages: Set<String> = emptySet(),
         taskIdsByPackage: Map<String, Int> = emptyMap(),
+        catalogSnapshot: CatalogSnapshot? = null,
+        currentExternalForegroundUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+        accentColorsByApp: Map<AppProfileKey, Int> = emptyMap(),
+        runningApps: Set<AppProfileKey> = emptySet(),
+        taskIdsByApp: Map<AppProfileKey, Int> = emptyMap(),
+        unreadBadgesByApp: Map<AppProfileKey, Int> = emptyMap(),
+        unreadBadgesByPackage: Map<String, Int> = emptyMap(),
     ): SwitcherItemModel? {
+        val resolvedCatalog = catalogSnapshot ?: CatalogSnapshot(catalog)
         val eligible = ArrayList<SwitcherItemModel>(mruEntries.size)
         for (entry in mruEntries) {
-            val pkg = entry.packageName
-            if (pkg == ownPackageName || pkg in blacklistedPackages || pkg in homePackages) {
+            val key = entry.profileKey
+            if (entry.packageName == ownPackageName ||
+                key.toStorageKey() in blacklistedPackages ||
+                entry.packageName in homePackages
+            ) {
                 continue
             }
-            val appInfo = catalog[pkg] ?: continue
+            val appInfo = resolvedCatalog.find(key) ?: continue
+            val accent = accentColorsByApp[key]
+                ?: if (appInfo.userId == AppProfileKey.PERSONAL_USER_ID) accentColorsByPackage[appInfo.packageName] else null
+            val running = key in runningApps ||
+                (appInfo.userId == AppProfileKey.PERSONAL_USER_ID && appInfo.packageName in runningPackages)
+            val taskId = taskIdsByApp[key]
+                ?: if (appInfo.userId == AppProfileKey.PERSONAL_USER_ID) taskIdsByPackage[appInfo.packageName] else null
+            val badgeCount = unreadBadgesByApp[key]
+                ?: if (appInfo.userId == AppProfileKey.PERSONAL_USER_ID) unreadBadgesByPackage[appInfo.packageName] ?: 0 else 0
             eligible += SwitcherItemModel(
                 packageName = appInfo.packageName,
                 activityName = entry.activityName ?: appInfo.activityName,
                 label = appInfo.label,
                 isPinned = false,
-                accentColorArgb = accentColorsByPackage[appInfo.packageName],
-                isRunningInMemory = appInfo.packageName in runningPackages,
-                taskId = taskIdsByPackage[appInfo.packageName],
+                accentColorArgb = accent,
+                unreadBadgeCount = badgeCount,
+                isRunningInMemory = running,
+                taskId = taskId,
+                userId = appInfo.userId,
+                isWorkProfile = appInfo.isWorkProfile,
             )
         }
         if (eligible.isEmpty()) return null
-        if (currentExternalForegroundPackage != null &&
-            currentExternalForegroundPackage !in homePackages &&
-            currentExternalForegroundPackage in catalog
+        val fgPkg = currentExternalForegroundPackage?.trim()?.takeIf { it.isNotEmpty() }
+        val fgKey = if (fgPkg != null && !fgPkg.contains('@') && currentExternalForegroundUserId >= 0) {
+            AppProfileKey(fgPkg, currentExternalForegroundUserId)
+        } else {
+            null
+        }
+        if (fgKey != null &&
+            fgKey.packageName !in homePackages &&
+            resolvedCatalog.find(fgKey) != null
         ) {
-            return eligible.firstOrNull { it.packageName != currentExternalForegroundPackage }
+            return eligible.firstOrNull { it.primaryProfileKey != fgKey }
         }
         return eligible.first()
     }
@@ -308,11 +389,15 @@ class MruEngine(
     private var cachedImePackages: Set<String> = emptySet()
     private var cachedHomePackages: Set<String> = emptySet()
     private var cachedAccentColorsByPackage: Map<String, Int> = emptyMap()
+    private var cachedAccentColorsByApp: Map<AppProfileKey, Int> = emptyMap()
     private var cachedRunningPackages: Set<String> = emptySet()
     private var cachedTaskIdsByPackage: Map<String, Int> = emptyMap()
+    private var cachedRunningApps: Set<AppProfileKey> = emptySet()
+    private var cachedTaskIdsByApp: Map<AppProfileKey, Int> = emptyMap()
     private var cachedPermissionState: UsageStatsPermissionState = UsageStatsPermissionState.UNAVAILABLE
     private var currentExternalForegroundPackage: String? = null
-    private var pendingLastValidForegroundPackage: String? = null
+    private var currentExternalForegroundUserId: Int = AppProfileKey.PERSONAL_USER_ID
+    private var pendingLastValidForegroundApp: AppProfileKey? = null
     private var pendingPreHydrationHomePackage: String? = null
     private var pendingPreHydrationHomeClearedToNull: Boolean = false
     private var lastBootstrapMergedCount: Int = 0
@@ -334,9 +419,17 @@ class MruEngine(
         }
     }
 
-    fun exclusionForPackage(packageName: String?): EdgeExclusionMode {
-        if (packageName.isNullOrEmpty()) return EdgeExclusionMode.NONE
-        return fastExclusionsMap[packageName] ?: EdgeExclusionMode.NONE
+    fun exclusionForPackage(packageName: String?): EdgeExclusionMode =
+        exclusionForApp(packageName, AppProfileKey.PERSONAL_USER_ID)
+
+    fun exclusionForApp(
+        packageName: String?,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
+    ): EdgeExclusionMode {
+        if (packageName.isNullOrBlank() || userId < 0) return EdgeExclusionMode.NONE
+        val trimmed = packageName.trim()
+        val key = if (userId == AppProfileKey.PERSONAL_USER_ID) trimmed else "$trimmed@$userId"
+        return fastExclusionsMap[key] ?: EdgeExclusionMode.NONE
     }
 
     fun enqueueWindowStateChanged(
@@ -346,6 +439,7 @@ class MruEngine(
         eventClassName: String? = null,
         observedWindows: List<com.switchr.app.trigger.ObservedWindow> = emptyList(),
         dynamicImePackages: Set<String> = emptySet(),
+        eventUserId: Int = AppProfileKey.PERSONAL_USER_ID,
     ): Boolean {
         val capturedAtEpochMs = clock.nowEpochMs()
         val signal = WindowStateEventSignal(
@@ -356,6 +450,7 @@ class MruEngine(
             observedWindows = observedWindows,
             dynamicImePackages = dynamicImePackages,
             capturedAtEpochMs = capturedAtEpochMs,
+            eventUserId = eventUserId.coerceAtLeast(AppProfileKey.PERSONAL_USER_ID),
         )
         return eventChannel.trySend(QueueItem.Event(signal)).isSuccess
     }
@@ -368,6 +463,7 @@ class MruEngine(
         observedWindows: List<com.switchr.app.trigger.ObservedWindow> = emptyList(),
         dynamicImePackages: Set<String> = emptySet(),
         capturedAtEpochMs: Long = clock.nowEpochMs(),
+        eventUserId: Int = AppProfileKey.PERSONAL_USER_ID,
     ) {
         val signal = WindowStateEventSignal(
             eventType = eventType,
@@ -377,6 +473,7 @@ class MruEngine(
             observedWindows = observedWindows,
             dynamicImePackages = dynamicImePackages,
             capturedAtEpochMs = capturedAtEpochMs,
+            eventUserId = eventUserId.coerceAtLeast(AppProfileKey.PERSONAL_USER_ID),
         )
         processWindowStateSignal(signal)
     }
@@ -392,7 +489,7 @@ class MruEngine(
         }
         mutex.withLock {
             if (!isHydrated) {
-                pendingLastValidForegroundPackage = null
+                pendingLastValidForegroundApp = null
                 if (normHome != null) {
                     pendingPreHydrationHomePackage = normHome
                     pendingPreHydrationHomeClearedToNull = false
@@ -406,8 +503,10 @@ class MruEngine(
                 refreshHomePackagesLocked()
             }
             val prevForeground = currentExternalForegroundPackage
+            val prevUserId = currentExternalForegroundUserId
             currentExternalForegroundPackage = normHome
-            if (prevForeground != normHome) {
+            currentExternalForegroundUserId = AppProfileKey.PERSONAL_USER_ID
+            if (prevForeground != normHome || prevUserId != AppProfileKey.PERSONAL_USER_ID) {
                 publishSnapshotLocked()
             }
         }
@@ -443,7 +542,11 @@ class MruEngine(
         },
         transform = { current ->
             val existing = current.pinnedApps.itemsForSlot(slot)
-            if (existing.any { it.packageName == item.packageName && it.secondaryPackageName == item.secondaryPackageName }) {
+            if (existing.any {
+                    it.primaryProfileKey == item.primaryProfileKey &&
+                        it.secondaryProfileKey == item.secondaryProfileKey
+                }
+            ) {
                 current
             } else {
                 current.copy(pinnedApps = current.pinnedApps.withSlot(slot, existing + item))
@@ -456,21 +559,29 @@ class MruEngine(
         packageName: String,
         secondaryPackageName: String? = null,
         activityName: String? = null,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
+        secondaryUserId: Int = AppProfileKey.PERSONAL_USER_ID,
     ): MruMutationResult {
+        if (userId < 0 || secondaryUserId < 0) {
+            return MruMutationResult.ValidationRejected("invalid_user_id")
+        }
         val trimmedPkg = packageName.trim()
-        if (trimmedPkg.isEmpty()) {
+        if (trimmedPkg.isEmpty() || trimmedPkg.contains('@')) {
             return MruMutationResult.ValidationRejected("blank_package_name")
         }
         val trimmedSecondary = if (secondaryPackageName != null) {
             val t = secondaryPackageName.trim()
-            if (t.isEmpty()) {
+            if (t.isEmpty() || t.contains('@')) {
                 return MruMutationResult.ValidationRejected("blank_secondary_package_name")
             }
-            if (t == trimmedPkg) {
+            if (t == trimmedPkg && secondaryUserId == userId) {
                 return MruMutationResult.ValidationRejected("degenerate_app_pair")
             }
             t
         } else {
+            if (secondaryUserId != AppProfileKey.PERSONAL_USER_ID) {
+                return MruMutationResult.ValidationRejected("secondary_user_without_package")
+            }
             null
         }
         val trimmedActivity = if (activityName != null) {
@@ -488,6 +599,8 @@ class MruEngine(
                 packageName = trimmedPkg,
                 secondaryPackageName = trimmedSecondary,
                 activityName = trimmedActivity,
+                userId = userId,
+                secondaryUserId = secondaryUserId,
             ),
         )
     }
@@ -496,23 +609,36 @@ class MruEngine(
         slot: PinnedSetSlot,
         packageName: String,
         secondaryPackageName: String? = null,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
+        secondaryUserId: Int = AppProfileKey.PERSONAL_USER_ID,
     ): MruMutationResult {
+        if (userId < 0 || secondaryUserId < 0) {
+            return MruMutationResult.ValidationRejected("invalid_user_id")
+        }
         val trimmedPkg = packageName.trim()
-        if (trimmedPkg.isEmpty()) {
+        if (trimmedPkg.isEmpty() || trimmedPkg.contains('@')) {
             return MruMutationResult.ValidationRejected("blank_package_name")
         }
         val trimmedSecondary = if (secondaryPackageName != null) {
             val t = secondaryPackageName.trim()
-            if (t.isEmpty()) {
+            if (t.isEmpty() || t.contains('@')) {
                 return MruMutationResult.ValidationRejected("blank_secondary_package_name")
             }
             t
         } else {
             null
         }
+        val effectiveSecondaryUid = if (trimmedSecondary == null) {
+            AppProfileKey.PERSONAL_USER_ID
+        } else {
+            secondaryUserId
+        }
         return commitConfigMutationLocked { current ->
             val filtered = current.pinnedApps.itemsForSlot(slot).filterNot {
-                it.packageName == trimmedPkg && it.secondaryPackageName == trimmedSecondary
+                it.packageName == trimmedPkg &&
+                    it.userId == userId &&
+                    it.secondaryPackageName == trimmedSecondary &&
+                    it.secondaryUserId == effectiveSecondaryUid
             }
             current.copy(pinnedApps = current.pinnedApps.withSlot(slot, filtered))
         }
@@ -584,16 +710,30 @@ class MruEngine(
     suspend fun setPackageBlacklisted(
         packageName: String,
         blacklisted: Boolean,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
     ): MruMutationResult {
+        if (userId < 0) {
+            return MruMutationResult.ValidationRejected("invalid_user_id")
+        }
         val trimmedPkg = packageName.trim()
         if (trimmedPkg.isEmpty()) {
             return MruMutationResult.ValidationRejected("blank_package_name")
         }
+        val key = if (trimmedPkg.contains('@')) {
+            if (userId != AppProfileKey.PERSONAL_USER_ID) {
+                return MruMutationResult.ValidationRejected("invalid_package_name")
+            }
+            AppProfileKey.fromStorageKeyOrNull(trimmedPkg)
+                ?: return MruMutationResult.ValidationRejected("invalid_package_name")
+        } else {
+            AppProfileKey(trimmedPkg, userId)
+        }
+        val storageKey = key.toStorageKey()
         return commitConfigMutationLocked { current ->
             val next = if (blacklisted) {
-                current.blacklistedPackages + trimmedPkg
+                current.blacklistedPackages + storageKey
             } else {
-                current.blacklistedPackages - trimmedPkg
+                current.blacklistedPackages - storageKey
             }
             current.copy(blacklistedPackages = next)
         }
@@ -606,7 +746,9 @@ class MruEngine(
             if (trimmed.isEmpty()) {
                 return MruMutationResult.ValidationRejected("blank_package_name")
             }
-            normalized.add(trimmed)
+            val parsed = AppProfileKey.fromStorageKeyOrNull(trimmed)
+                ?: return MruMutationResult.ValidationRejected("invalid_package_name")
+            normalized.add(parsed.toStorageKey())
         }
         return commitConfigMutationLocked { current ->
             current.copy(blacklistedPackages = normalized)
@@ -616,17 +758,31 @@ class MruEngine(
     suspend fun setEdgeExclusion(
         packageName: String,
         mode: EdgeExclusionMode,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
     ): MruMutationResult {
+        if (userId < 0) {
+            return MruMutationResult.ValidationRejected("invalid_user_id")
+        }
         val trimmedPkg = packageName.trim()
         if (trimmedPkg.isEmpty()) {
             return MruMutationResult.ValidationRejected("blank_package_name")
         }
+        val key = if (trimmedPkg.contains('@')) {
+            if (userId != AppProfileKey.PERSONAL_USER_ID) {
+                return MruMutationResult.ValidationRejected("invalid_package_name")
+            }
+            AppProfileKey.fromStorageKeyOrNull(trimmedPkg)
+                ?: return MruMutationResult.ValidationRejected("invalid_package_name")
+        } else {
+            AppProfileKey(trimmedPkg, userId)
+        }
+        val storageKey = key.toStorageKey()
         return commitConfigMutationLocked { current ->
             val next = LinkedHashMap(current.edgeExclusions)
             if (mode == EdgeExclusionMode.NONE) {
-                next.remove(trimmedPkg)
+                next.remove(storageKey)
             } else {
-                next[trimmedPkg] = mode
+                next[storageKey] = mode
             }
             current.copy(edgeExclusions = next)
         }
@@ -639,8 +795,10 @@ class MruEngine(
             if (trimmed.isEmpty()) {
                 return MruMutationResult.ValidationRejected("blank_package_name")
             }
+            val parsed = AppProfileKey.fromStorageKeyOrNull(trimmed)
+                ?: return MruMutationResult.ValidationRejected("invalid_package_name")
             if (mode != EdgeExclusionMode.NONE) {
-                normalized[trimmed] = mode
+                normalized[parsed.toStorageKey()] = mode
             }
         }
         return commitConfigMutationLocked { current ->
@@ -669,67 +827,133 @@ class MruEngine(
         }
     }
 
-    suspend fun updateRunningTasksSnapshot(
-        runningPackages: Set<String>,
-        taskIdsByPackage: Map<String, Int>,
-    ) {
+    suspend fun updateAccentColorsByApp(accentsByApp: Map<AppProfileKey, Int>) {
         mutex.withLock {
-            val filteredPkgs = LinkedHashSet<String>(runningPackages.size)
-            for (raw in runningPackages) {
-                val trimmed = raw.trim()
-                if (trimmed.isNotEmpty() &&
-                    trimmed != ownPackageName &&
-                    trimmed !in cachedHomePackages
-                ) {
-                    filteredPkgs.add(trimmed)
+            val filtered = buildMap<AppProfileKey, Int>(accentsByApp.size) {
+                for ((key, argb) in accentsByApp) {
+                    if (key.packageName != ownPackageName &&
+                        key.packageName !in cachedHomePackages
+                    ) {
+                        put(key, argb)
+                    }
                 }
             }
-            val filteredTasks = LinkedHashMap<String, Int>(taskIdsByPackage.size)
-            for ((rawPkg, tid) in taskIdsByPackage) {
-                val trimmed = rawPkg.trim()
-                if (trimmed.isNotEmpty() &&
-                    tid >= 0 &&
-                    trimmed != ownPackageName &&
-                    trimmed !in cachedHomePackages
-                ) {
-                    filteredTasks[trimmed] = tid
-                }
-            }
-            val nextPkgs = java.util.Set.copyOf(filteredPkgs)
-            val nextTasks = java.util.Map.copyOf(filteredTasks)
-            if (nextPkgs != cachedRunningPackages || nextTasks != cachedTaskIdsByPackage) {
-                cachedRunningPackages = nextPkgs
-                cachedTaskIdsByPackage = nextTasks
+            val nextMap = java.util.Map.copyOf(filtered)
+            if (nextMap != cachedAccentColorsByApp) {
+                cachedAccentColorsByApp = nextMap
                 publishSnapshotLocked()
             }
         }
     }
 
-    suspend fun onAppForceClosed(packageName: String) {
+    suspend fun updateRunningTasksSnapshot(
+        runningPackages: Set<String>,
+        taskIdsByPackage: Map<String, Int>,
+    ) {
+        val apps = LinkedHashSet<AppProfileKey>(runningPackages.size)
+        for (raw in runningPackages) {
+            val trimmed = raw.trim()
+            if (trimmed.isNotEmpty() && !trimmed.contains('@') && trimmed.none { it.isWhitespace() }) {
+                apps.add(AppProfileKey(trimmed, AppProfileKey.PERSONAL_USER_ID))
+            }
+        }
+        val tasks = LinkedHashMap<AppProfileKey, Int>(taskIdsByPackage.size)
+        for ((rawPkg, tid) in taskIdsByPackage) {
+            val trimmed = rawPkg.trim()
+            if (trimmed.isNotEmpty() && !trimmed.contains('@') && trimmed.none { it.isWhitespace() } && tid >= 0) {
+                tasks[AppProfileKey(trimmed, AppProfileKey.PERSONAL_USER_ID)] = tid
+            }
+        }
+        updateRunningTasksSnapshotByApp(apps, tasks)
+    }
+
+    suspend fun updateRunningTasksSnapshotByApp(
+        runningApps: Set<AppProfileKey>,
+        taskIdsByApp: Map<AppProfileKey, Int>,
+    ) {
+        mutex.withLock {
+            val filteredApps = LinkedHashSet<AppProfileKey>(runningApps.size)
+            val filteredPkgs = LinkedHashSet<String>(runningApps.size)
+            for (app in runningApps) {
+                if (app.packageName != ownPackageName && app.packageName !in cachedHomePackages) {
+                    filteredApps.add(app)
+                    if (app.userId == AppProfileKey.PERSONAL_USER_ID) {
+                        filteredPkgs.add(app.packageName)
+                    }
+                }
+            }
+            val filteredAppTasks = LinkedHashMap<AppProfileKey, Int>(taskIdsByApp.size)
+            val filteredPkgTasks = LinkedHashMap<String, Int>(taskIdsByApp.size)
+            for ((app, tid) in taskIdsByApp) {
+                if (tid >= 0 &&
+                    app.packageName != ownPackageName &&
+                    app.packageName !in cachedHomePackages
+                ) {
+                    filteredAppTasks[app] = tid
+                    if (app.userId == AppProfileKey.PERSONAL_USER_ID) {
+                        filteredPkgTasks[app.packageName] = tid
+                    }
+                }
+            }
+            val nextApps = java.util.Set.copyOf(filteredApps)
+            val nextAppTasks = java.util.Map.copyOf(filteredAppTasks)
+            val nextPkgs = java.util.Set.copyOf(filteredPkgs)
+            val nextPkgTasks = java.util.Map.copyOf(filteredPkgTasks)
+            if (nextApps != cachedRunningApps ||
+                nextAppTasks != cachedTaskIdsByApp ||
+                nextPkgs != cachedRunningPackages ||
+                nextPkgTasks != cachedTaskIdsByPackage
+            ) {
+                cachedRunningApps = nextApps
+                cachedTaskIdsByApp = nextAppTasks
+                cachedRunningPackages = nextPkgs
+                cachedTaskIdsByPackage = nextPkgTasks
+                publishSnapshotLocked()
+            }
+        }
+    }
+
+    suspend fun onAppForceClosed(
+        packageName: String,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
+    ) {
+        if (userId < 0) return
         val trimmed = packageName.trim()
-        if (trimmed.isEmpty()) return
+        if (trimmed.isEmpty() || trimmed.contains('@') || trimmed.any { it.isWhitespace() }) return
+        val closedKey = AppProfileKey(trimmed, userId)
 
         mutex.withLock {
             val hydrated = ensureHydratedLocked()
-            pendingPreHydrationEntries.removeAll { it.packageName == trimmed }
-            if (currentExternalForegroundPackage == trimmed) {
+            pendingPreHydrationEntries.removeAll { it.profileKey == closedKey }
+            if (currentExternalForegroundPackage == trimmed && currentExternalForegroundUserId == userId) {
                 currentExternalForegroundPackage = null
+                currentExternalForegroundUserId = AppProfileKey.PERSONAL_USER_ID
             }
-            if (pendingLastValidForegroundPackage == trimmed) {
-                pendingLastValidForegroundPackage = null
+            if (pendingLastValidForegroundApp == closedKey) {
+                pendingLastValidForegroundApp = null
             }
-            if (cachedRunningPackages.contains(trimmed)) {
+            if (closedKey in cachedRunningApps) {
+                val nextApps = LinkedHashSet(cachedRunningApps)
+                nextApps.remove(closedKey)
+                cachedRunningApps = java.util.Set.copyOf(nextApps)
+            }
+            if (userId == AppProfileKey.PERSONAL_USER_ID && cachedRunningPackages.contains(trimmed)) {
                 val nextPkgs = LinkedHashSet(cachedRunningPackages)
                 nextPkgs.remove(trimmed)
                 cachedRunningPackages = java.util.Set.copyOf(nextPkgs)
             }
-            if (cachedTaskIdsByPackage.containsKey(trimmed)) {
+            if (closedKey in cachedTaskIdsByApp) {
+                val nextAppTasks = LinkedHashMap(cachedTaskIdsByApp)
+                nextAppTasks.remove(closedKey)
+                cachedTaskIdsByApp = java.util.Map.copyOf(nextAppTasks)
+            }
+            if (userId == AppProfileKey.PERSONAL_USER_ID && cachedTaskIdsByPackage.containsKey(trimmed)) {
                 val nextTasks = LinkedHashMap(cachedTaskIdsByPackage)
                 nextTasks.remove(trimmed)
                 cachedTaskIdsByPackage = java.util.Map.copyOf(nextTasks)
             }
 
-            val filteredEntries = committedState.mruEntries.filterNot { it.packageName == trimmed }
+            val filteredEntries = committedState.mruEntries.filterNot { it.profileKey == closedKey }
             val candidateState = committedState.copy(mruEntries = filteredEntries)
 
             if (!hydrated) {
@@ -754,7 +978,7 @@ class MruEngine(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    onErrorLogger("Failed to persist MRU after force-close of $trimmed", e)
+                    onErrorLogger("Failed to persist MRU after force-close of ${closedKey.toDiagnosticToken()}", e)
                     lastPersistenceError = e.message ?: e.javaClass.simpleName
                     committedState = candidateState
                     mruDirty = true
@@ -766,55 +990,79 @@ class MruEngine(
         }
     }
 
-    suspend fun onPackageRemoved(packageName: String) {
-        onPackagesUnavailable(listOf(packageName), replacing = false)
+    suspend fun onPackageRemoved(
+        packageName: String,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
+    ) {
+        onPackagesUnavailable(listOf(packageName), replacing = false, userId = userId)
     }
 
     suspend fun onPackagesUnavailable(
         packageNames: List<String>,
         replacing: Boolean,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
     ) {
-        if (replacing) return
+        if (replacing || userId < 0) return
         val removed = LinkedHashSet<String>(packageNames.size)
+        val removedKeys = LinkedHashSet<AppProfileKey>(packageNames.size)
         for (raw in packageNames) {
             val trimmed = raw.trim()
-            if (trimmed.isNotEmpty()) {
+            if (trimmed.isNotEmpty() && !trimmed.contains('@') && trimmed.none { it.isWhitespace() }) {
                 removed.add(trimmed)
+                removedKeys.add(AppProfileKey(trimmed, userId))
             }
         }
-        if (removed.isEmpty()) return
+        if (removedKeys.isEmpty()) return
 
         mutex.withLock {
             val hydrated = ensureHydratedLocked()
-            if (cachedHomePackages.isNotEmpty()) {
+            if (userId == AppProfileKey.PERSONAL_USER_ID && cachedHomePackages.isNotEmpty()) {
                 val remainingHome = cachedHomePackages - removed
                 if (remainingHome.size != cachedHomePackages.size) {
                     cachedHomePackages = java.util.Set.copyOf(remainingHome)
                 }
             }
-            if (cachedCatalog.appsByPackage.isNotEmpty()) {
-                val updatedMap = LinkedHashMap(cachedCatalog.appsByPackage)
+            if (cachedCatalog.appsByKey.isNotEmpty()) {
+                val updatedMap = LinkedHashMap(cachedCatalog.appsByKey)
                 var removedFromCatalog = false
-                for (pkg in removed) {
-                    if (updatedMap.remove(pkg) != null) {
+                for (key in removedKeys) {
+                    if (updatedMap.remove(key) != null) {
                         removedFromCatalog = true
                     }
                 }
                 if (removedFromCatalog) {
-                    cachedCatalog = cachedCatalog.copy(appsByPackage = updatedMap)
+                    cachedCatalog = CatalogSnapshot.fromKeyedApps(
+                        appsByKey = updatedMap,
+                        isAuthoritative = cachedCatalog.isAuthoritative,
+                    )
                 }
             }
-            pendingPreHydrationEntries.removeAll { it.packageName in removed }
-            if (currentExternalForegroundPackage in removed) {
+            pendingPreHydrationEntries.removeAll { it.profileKey in removedKeys }
+            if (currentExternalForegroundPackage != null &&
+                AppProfileKey(currentExternalForegroundPackage!!, currentExternalForegroundUserId) in removedKeys
+            ) {
                 currentExternalForegroundPackage = null
+                currentExternalForegroundUserId = AppProfileKey.PERSONAL_USER_ID
             }
-            if (pendingLastValidForegroundPackage in removed) {
-                pendingLastValidForegroundPackage = null
+            if (pendingLastValidForegroundApp in removedKeys) {
+                pendingLastValidForegroundApp = null
             }
-            if (pendingPreHydrationHomePackage in removed) {
+            if (userId == AppProfileKey.PERSONAL_USER_ID && pendingPreHydrationHomePackage in removed) {
                 pendingPreHydrationHomePackage = null
             }
-            if (cachedAccentColorsByPackage.isNotEmpty()) {
+            if (cachedAccentColorsByApp.isNotEmpty()) {
+                val remainingAccentsByApp = LinkedHashMap(cachedAccentColorsByApp)
+                var removedAppAccent = false
+                for (key in removedKeys) {
+                    if (remainingAccentsByApp.remove(key) != null) {
+                        removedAppAccent = true
+                    }
+                }
+                if (removedAppAccent) {
+                    cachedAccentColorsByApp = java.util.Map.copyOf(remainingAccentsByApp)
+                }
+            }
+            if (userId == AppProfileKey.PERSONAL_USER_ID && cachedAccentColorsByPackage.isNotEmpty()) {
                 val remainingAccents = LinkedHashMap(cachedAccentColorsByPackage)
                 var removedAccent = false
                 for (pkg in removed) {
@@ -826,10 +1074,46 @@ class MruEngine(
                     cachedAccentColorsByPackage = java.util.Map.copyOf(remainingAccents)
                 }
             }
+            if (cachedRunningApps.isNotEmpty()) {
+                val remainingRunning = cachedRunningApps - removedKeys
+                if (remainingRunning.size != cachedRunningApps.size) {
+                    cachedRunningApps = java.util.Set.copyOf(remainingRunning)
+                }
+            }
+            if (userId == AppProfileKey.PERSONAL_USER_ID && cachedRunningPackages.isNotEmpty()) {
+                val remainingPkgs = cachedRunningPackages - removed
+                if (remainingPkgs.size != cachedRunningPackages.size) {
+                    cachedRunningPackages = java.util.Set.copyOf(remainingPkgs)
+                }
+            }
+            if (cachedTaskIdsByApp.isNotEmpty()) {
+                val remainingAppTasks = LinkedHashMap(cachedTaskIdsByApp)
+                var changedAppTasks = false
+                for (key in removedKeys) {
+                    if (remainingAppTasks.remove(key) != null) {
+                        changedAppTasks = true
+                    }
+                }
+                if (changedAppTasks) {
+                    cachedTaskIdsByApp = java.util.Map.copyOf(remainingAppTasks)
+                }
+            }
+            if (userId == AppProfileKey.PERSONAL_USER_ID && cachedTaskIdsByPackage.isNotEmpty()) {
+                val remainingPkgTasks = LinkedHashMap(cachedTaskIdsByPackage)
+                var changedPkgTasks = false
+                for (pkg in removed) {
+                    if (remainingPkgTasks.remove(pkg) != null) {
+                        changedPkgTasks = true
+                    }
+                }
+                if (changedPkgTasks) {
+                    cachedTaskIdsByPackage = java.util.Map.copyOf(remainingPkgTasks)
+                }
+            }
 
             val prunedState = committedState.copy(
-                mruEntries = committedState.mruEntries.filterNot { it.packageName in removed },
-                pinnedApps = committedState.pinnedApps.withoutPackages(removed),
+                mruEntries = committedState.mruEntries.filterNot { it.profileKey in removedKeys },
+                pinnedApps = committedState.pinnedApps.withoutApps(removedKeys),
             )
 
             if (!hydrated) {
@@ -861,17 +1145,24 @@ class MruEngine(
         }
     }
 
-    suspend fun onPackageAdded(packageName: String) {
+    suspend fun onPackageAdded(
+        packageName: String,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
+    ) {
         refreshCatalogAfterPackageChange()
     }
 
-    suspend fun onPackageChanged(packageName: String) {
+    suspend fun onPackageChanged(
+        packageName: String,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
+    ) {
         refreshCatalogAfterPackageChange()
     }
 
     suspend fun onPackagesAvailable(
         packageNames: List<String>,
         replacing: Boolean,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
     ) {
         refreshCatalogAfterPackageChange()
     }
@@ -891,7 +1182,7 @@ class MruEngine(
                 val excluded = activeHome + ownPackageName
                 val filteredMru = committedState.mruEntries.filter { entry ->
                     entry.packageName !in excluded &&
-                        (!queriedCatalog.isAuthoritative || entry.packageName in queriedCatalog.appsByPackage)
+                        (!queriedCatalog.isAuthoritative || queriedCatalog.find(entry.profileKey) != null)
                 }
                 val filteredPinned = committedState.pinnedApps.withoutPackages(excluded)
                 if (filteredMru != committedState.mruEntries || filteredPinned != committedState.pinnedApps) {
@@ -1008,17 +1299,19 @@ class MruEngine(
                 val pendingHome = pendingPreHydrationHomePackage
                 if (pendingHome != null && (pendingHome in activeHome || activeHome.isEmpty())) {
                     currentExternalForegroundPackage = pendingHome
+                    currentExternalForegroundUserId = AppProfileKey.PERSONAL_USER_ID
                 } else if (pendingPreHydrationHomeClearedToNull) {
                     currentExternalForegroundPackage = null
+                    currentExternalForegroundUserId = AppProfileKey.PERSONAL_USER_ID
                 } else {
                     val survivingPendingFg = pendingPreHydrationEntries
                         .asReversed()
                         .firstOrNull { pending ->
-                            candidateState.mruEntries.any { it.packageName == pending.packageName }
+                            candidateState.mruEntries.any { it.profileKey == pending.profileKey }
                         }
-                        ?.packageName
                     if (survivingPendingFg != null) {
-                        currentExternalForegroundPackage = survivingPendingFg
+                        currentExternalForegroundPackage = survivingPendingFg.packageName
+                        currentExternalForegroundUserId = survivingPendingFg.userId
                     } else if (usageEvents.isNotEmpty()) {
                         val newestMruTs = candidateState.mruEntries.firstOrNull()?.lastActiveEpochMs ?: 0L
                         val safeNow = nowMs.coerceAtLeast(0L)
@@ -1034,7 +1327,9 @@ class MruEngine(
                                 clampedTs >= newestMruTs
                             } else {
                                 evPkg !in nonAppPackages &&
-                                    candidateState.mruEntries.any { it.packageName == evPkg } &&
+                                    candidateState.mruEntries.any {
+                                        it.packageName == evPkg && it.userId == AppProfileKey.PERSONAL_USER_ID
+                                    } &&
                                     clampedTs >= newestMruTs
                             }
                             if (eligible && clampedTs >= bestUsageTs) {
@@ -1044,6 +1339,7 @@ class MruEngine(
                         }
                         if (bestUsagePkg != null) {
                             currentExternalForegroundPackage = bestUsagePkg
+                            currentExternalForegroundUserId = AppProfileKey.PERSONAL_USER_ID
                         }
                     }
                 }
@@ -1053,7 +1349,7 @@ class MruEngine(
             fastExclusionsMap = candidateState.edgeExclusions
         }
         pendingPreHydrationEntries.clear()
-        pendingLastValidForegroundPackage = null
+        pendingLastValidForegroundApp = null
         pendingPreHydrationHomePackage = null
         pendingPreHydrationHomeClearedToNull = false
 
@@ -1133,7 +1429,12 @@ class MruEngine(
     private suspend fun processWindowStateSignal(signal: WindowStateEventSignal) {
         if (signal.eventType != WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT) return
         val pkg = signal.eventPackageName?.trim().orEmpty()
-        if (pkg.isEmpty() || pkg == ownPackageName || pkg == WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE) {
+        if (pkg.isEmpty() ||
+            pkg.contains('@') ||
+            pkg.any { it.isWhitespace() } ||
+            pkg == ownPackageName ||
+            pkg == WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE
+        ) {
             return
         }
 
@@ -1143,6 +1444,9 @@ class MruEngine(
                 return
             }
         }
+
+        val eventUserId = signal.eventUserId
+        val eventKey = AppProfileKey(pkg, eventUserId)
 
         mutex.withLock {
             if (cachedImePackages.isEmpty()) {
@@ -1170,12 +1474,15 @@ class MruEngine(
                 if (!isHydrated) {
                     pendingPreHydrationHomePackage = pkg
                     pendingPreHydrationHomeClearedToNull = false
-                    pendingLastValidForegroundPackage = null
+                    pendingLastValidForegroundApp = null
                     return@withLock
                 }
-                val foregroundChanged = currentExternalForegroundPackage != pkg
+                val foregroundChanged =
+                    currentExternalForegroundPackage != pkg ||
+                        currentExternalForegroundUserId != AppProfileKey.PERSONAL_USER_ID
                 if (foregroundChanged || prunedByHotHomeRecovery) {
                     currentExternalForegroundPackage = pkg
+                    currentExternalForegroundUserId = AppProfileKey.PERSONAL_USER_ID
                     publishSnapshotLocked()
                 }
                 return@withLock
@@ -1184,28 +1491,31 @@ class MruEngine(
             val entryTs = signal.capturedAtEpochMs.coerceAtLeast(0L)
 
             if (!isHydrated) {
-                if (cachedCatalog.isAuthoritative && pkg !in cachedCatalog.appsByPackage) {
+                val catalogApp = cachedCatalog.find(eventKey)
+                if (cachedCatalog.isAuthoritative && catalogApp == null) {
                     return@withLock
                 }
-                val resolvedActivity = cachedCatalog.appsByPackage[pkg]?.activityName
+                val resolvedActivity = catalogApp?.activityName
                 pendingPreHydrationEntries += MruEntry(
                     packageName = pkg,
                     activityName = resolvedActivity,
                     lastActiveEpochMs = entryTs,
+                    userId = eventUserId,
                 )
                 if (pendingPreHydrationEntries.size > MAX_PENDING_PRE_HYDRATION) {
                     pendingPreHydrationEntries.removeAt(0)
                 }
-                pendingLastValidForegroundPackage = pkg
+                pendingLastValidForegroundApp = eventKey
                 pendingPreHydrationHomePackage = null
                 pendingPreHydrationHomeClearedToNull = false
                 return@withLock
             }
 
+            val catalogApp = cachedCatalog.find(eventKey)
             val isKnownLaunchable = if (cachedCatalog.isAuthoritative) {
-                pkg in cachedCatalog.appsByPackage
+                catalogApp != null
             } else {
-                pkg in cachedCatalog.appsByPackage || committedState.mruEntries.any { it.packageName == pkg }
+                catalogApp != null || committedState.mruEntries.any { it.profileKey == eventKey }
             }
             if (!isKnownLaunchable) {
                 if (prunedByHotHomeRecovery) {
@@ -1214,9 +1524,9 @@ class MruEngine(
                 return@withLock
             }
 
-            val resolvedActivity = cachedCatalog.appsByPackage[pkg]?.activityName
-                ?: committedState.mruEntries.firstOrNull { it.packageName == pkg }?.activityName
-            val remaining = committedState.mruEntries.filterNot { it.packageName == pkg }
+            val resolvedActivity = catalogApp?.activityName
+                ?: committedState.mruEntries.firstOrNull { it.profileKey == eventKey }?.activityName
+            val remaining = committedState.mruEntries.filterNot { it.profileKey == eventKey }
             val monotonicEntryTs = maxOf(
                 entryTs,
                 remaining.maxOfOrNull { it.lastActiveEpochMs } ?: 0L,
@@ -1230,6 +1540,7 @@ class MruEngine(
                         packageName = pkg,
                         activityName = resolvedActivity,
                         lastActiveEpochMs = monotonicEntryTs,
+                        userId = eventUserId,
                     )
                 }
                 if (nextList.size < MAX_MRU_HISTORY_SIZE) {
@@ -1241,11 +1552,14 @@ class MruEngine(
                     packageName = pkg,
                     activityName = resolvedActivity,
                     lastActiveEpochMs = monotonicEntryTs,
+                    userId = eventUserId,
                 )
             }
             val normalizedEntries = java.util.List.copyOf(nextList)
             val prevForeground = currentExternalForegroundPackage
+            val prevUserId = currentExternalForegroundUserId
             currentExternalForegroundPackage = pkg
+            currentExternalForegroundUserId = eventUserId
 
             if (normalizedEntries != committedState.mruEntries || isPersistenceDegraded) {
                 val candidateState = committedState.copy(mruEntries = normalizedEntries)
@@ -1261,9 +1575,10 @@ class MruEngine(
                     lastPersistenceError = null
                 } catch (e: CancellationException) {
                     currentExternalForegroundPackage = prevForeground
+                    currentExternalForegroundUserId = prevUserId
                     throw e
                 } catch (e: Exception) {
-                    onErrorLogger("Failed to persist live MRU transition for $pkg", e)
+                    onErrorLogger("Failed to persist live MRU transition for ${eventKey.toDiagnosticToken()}", e)
                     lastPersistenceError = e.message ?: e.javaClass.simpleName
                     committedState = candidateState
                     mruDirty = true
@@ -1275,8 +1590,35 @@ class MruEngine(
         }
     }
 
+    suspend fun resolveRecentWebApkFromUsageStats(maxLookbackMs: Long = 15_000L): AppProfileKey? {
+        if (maxLookbackMs <= 0L) return null
+        if (safeCheckUsagePermission() != UsageStatsPermissionState.GRANTED) return null
+        val nowMs = clock.nowEpochMs().coerceAtLeast(0L)
+        val beginMs = (nowMs - maxLookbackMs).coerceAtLeast(0L)
+        val events = safeQueryResumeEvents(beginMs, nowMs)
+        if (events.isEmpty()) return null
+        val catalogSnapshot = mutex.withLock { cachedCatalog }
+        var bestKey: AppProfileKey? = null
+        var bestTs = Long.MIN_VALUE
+        for (i in events.lastIndex downTo 0) {
+            val ev = events[i]
+            if (ev.timestampEpochMs < 0L || ev.timestampEpochMs < beginMs) continue
+            val pkg = ev.packageName.trim()
+            if (!WebApkIdentityResolver.isWebApkPackage(pkg)) continue
+            val key = AppProfileKey(pkg, AppProfileKey.PERSONAL_USER_ID)
+            if (catalogSnapshot.find(key) == null) continue
+            val clampedTs = ev.timestampEpochMs.coerceAtMost(nowMs)
+            if (clampedTs > bestTs) {
+                bestTs = clampedTs
+                bestKey = key
+            }
+        }
+        return bestKey
+    }
+
     private fun publishSnapshotLocked() {
-        val catalogMap = cachedCatalog.appsByPackage
+        val catalogSnapshot = cachedCatalog
+        val catalogMap = catalogSnapshot.appsByPackage
         val leftSlot = when (committedState.pinnedSetBinding) {
             PinnedSetBinding.SHARED -> PinnedSetSlot.SHARED
             PinnedSetBinding.PER_EDGE -> PinnedSetSlot.LEFT
@@ -1298,6 +1640,11 @@ class MruEngine(
             currentExternalForegroundPackage = currentExternalForegroundPackage,
             runningPackages = cachedRunningPackages,
             taskIdsByPackage = cachedTaskIdsByPackage,
+            catalogSnapshot = catalogSnapshot,
+            currentExternalForegroundUserId = currentExternalForegroundUserId,
+            accentColorsByApp = cachedAccentColorsByApp,
+            runningApps = cachedRunningApps,
+            taskIdsByApp = cachedTaskIdsByApp,
         )
         val rightItems = MruListCombiner.buildItems(
             pinnedSlot = rightSlot,
@@ -1311,6 +1658,11 @@ class MruEngine(
             currentExternalForegroundPackage = currentExternalForegroundPackage,
             runningPackages = cachedRunningPackages,
             taskIdsByPackage = cachedTaskIdsByPackage,
+            catalogSnapshot = catalogSnapshot,
+            currentExternalForegroundUserId = currentExternalForegroundUserId,
+            accentColorsByApp = cachedAccentColorsByApp,
+            runningApps = cachedRunningApps,
+            taskIdsByApp = cachedTaskIdsByApp,
         )
         val quickTarget = MruListCombiner.resolveQuickSwitchTarget(
             mruEntries = committedState.mruEntries,
@@ -1322,11 +1674,17 @@ class MruEngine(
             accentColorsByPackage = cachedAccentColorsByPackage,
             runningPackages = cachedRunningPackages,
             taskIdsByPackage = cachedTaskIdsByPackage,
+            catalogSnapshot = catalogSnapshot,
+            currentExternalForegroundUserId = currentExternalForegroundUserId,
+            accentColorsByApp = cachedAccentColorsByApp,
+            runningApps = cachedRunningApps,
+            taskIdsByApp = cachedTaskIdsByApp,
         )
 
-        val sortedLaunchableApps = catalogMap.values.sortedWith(
+        val sortedLaunchableApps = catalogSnapshot.appsByKey.values.sortedWith(
             compareBy<LaunchableAppInfo> { it.label.lowercase(Locale.ROOT) }
-                .thenBy { it.packageName },
+                .thenBy { it.packageName }
+                .thenBy { it.userId },
         )
 
         val snapshot = MruRuntimeSnapshot(
@@ -1339,12 +1697,13 @@ class MruEngine(
             pinnedSetBinding = committedState.pinnedSetBinding,
             blacklistedPackages = committedState.blacklistedPackages,
             edgeExclusions = committedState.edgeExclusions,
-            installedLaunchableCount = catalogMap.size,
+            installedLaunchableCount = catalogSnapshot.appsByKey.size,
             usageStatsPermission = cachedPermissionState,
             lastBootstrapMergedCount = lastBootstrapMergedCount,
             leftSwitcherItems = leftItems,
             rightSwitcherItems = rightItems,
             launchableApps = sortedLaunchableApps,
+            currentExternalForegroundUserId = currentExternalForegroundUserId,
         )
         mutableState.value = snapshot
         onSnapshotPublished(snapshot)
@@ -1378,16 +1737,17 @@ class MruEngine(
         snapshot: CatalogSnapshot,
         homePackages: Set<String>,
     ): CatalogSnapshot {
-        val needsStrip = ownPackageName in snapshot.appsByPackage ||
-            homePackages.any { it in snapshot.appsByPackage }
+        val needsStrip = snapshot.appsByKey.keys.any {
+            it.packageName == ownPackageName || it.packageName in homePackages
+        }
         if (!needsStrip) return snapshot
-        val filtered = LinkedHashMap<String, LaunchableAppInfo>(snapshot.appsByPackage.size)
-        for ((pkg, info) in snapshot.appsByPackage) {
-            if (pkg != ownPackageName && pkg !in homePackages) {
-                filtered[pkg] = info
+        val filtered = LinkedHashMap<AppProfileKey, LaunchableAppInfo>(snapshot.appsByKey.size)
+        for ((key, info) in snapshot.appsByKey) {
+            if (key.packageName != ownPackageName && key.packageName !in homePackages) {
+                filtered[key] = info
             }
         }
-        return snapshot.copy(appsByPackage = filtered)
+        return snapshot.copy(appsByKey = filtered)
     }
 
     private suspend fun pruneExcludedHomeOnHotRecoveryLocked(recoveredHome: Set<String>): Boolean {
@@ -1471,13 +1831,13 @@ class MruEngine(
         ): MruMergeOutcome {
             val safeNowMs = nowMs.coerceAtLeast(0L)
             val nonAppPackages = knownNonAppPackages + ownPackageName + WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE
-            val catalogMap = catalogSnapshot.appsByPackage
+            val catalogByKey = catalogSnapshot.appsByKey
 
             var prunedInvalid = false
             val filteredInMemory = ArrayList<MruEntry>(inMemoryMru.size)
             for (entry in inMemoryMru) {
                 val valid = entry.packageName !in nonAppPackages &&
-                    (!catalogSnapshot.isAuthoritative || entry.packageName in catalogMap)
+                    (!catalogSnapshot.isAuthoritative || entry.profileKey in catalogByKey)
                 if (valid) {
                     filteredInMemory += entry
                 } else {
@@ -1488,7 +1848,7 @@ class MruEngine(
             val filteredDisk = ArrayList<MruEntry>(diskMru.size)
             for (entry in diskMru) {
                 val valid = entry.packageName !in nonAppPackages &&
-                    (!catalogSnapshot.isAuthoritative || entry.packageName in catalogMap)
+                    (!catalogSnapshot.isAuthoritative || entry.profileKey in catalogByKey)
                 if (valid) {
                     filteredDisk += entry
                 } else {
@@ -1496,104 +1856,112 @@ class MruEngine(
                 }
             }
 
-            val persistedActivityByPkg = LinkedHashMap<String, String?>(filteredInMemory.size + filteredDisk.size)
-            val persistedBasePackages = LinkedHashSet<String>(filteredInMemory.size + filteredDisk.size)
+            val persistedActivityByKey = LinkedHashMap<AppProfileKey, String?>(
+                filteredInMemory.size + filteredDisk.size,
+            )
+            val persistedBaseApps = LinkedHashSet<AppProfileKey>(filteredInMemory.size + filteredDisk.size)
             for (entry in filteredInMemory) {
-                persistedBasePackages.add(entry.packageName)
-                if (entry.packageName !in persistedActivityByPkg) {
-                    persistedActivityByPkg[entry.packageName] = entry.activityName
+                persistedBaseApps.add(entry.profileKey)
+                if (entry.profileKey !in persistedActivityByKey) {
+                    persistedActivityByKey[entry.profileKey] = entry.activityName
                 }
             }
             for (entry in filteredDisk) {
-                persistedBasePackages.add(entry.packageName)
-                if (entry.packageName !in persistedActivityByPkg) {
-                    persistedActivityByPkg[entry.packageName] = entry.activityName
+                persistedBaseApps.add(entry.profileKey)
+                if (entry.profileKey !in persistedActivityByKey) {
+                    persistedActivityByKey[entry.profileKey] = entry.activityName
                 }
             }
 
-            val allowedWhenNonAuthoritative = persistedBasePackages + catalogMap.keys
+            val allowedWhenNonAuthoritative = persistedBaseApps + catalogByKey.keys
 
-            fun resolveNormalizedActivity(pkg: String): String? =
-                catalogMap[pkg]?.activityName ?: persistedActivityByPkg[pkg]
+            fun resolveNormalizedActivity(key: AppProfileKey): String? =
+                catalogByKey[key]?.activityName ?: persistedActivityByKey[key]
 
-            val candidatesByPkg = LinkedHashMap<String, CandidateRank>()
+            val candidatesByKey = LinkedHashMap<AppProfileKey, CandidateRank>()
             var rankCounter = 0
 
             fun considerCandidate(entry: MruEntry) {
                 val rank = rankCounter++
-                val existing = candidatesByPkg[entry.packageName]
+                val existing = candidatesByKey[entry.profileKey]
                 if (existing == null ||
                     entry.lastActiveEpochMs > existing.entry.lastActiveEpochMs ||
                     (entry.lastActiveEpochMs == existing.entry.lastActiveEpochMs && rank < existing.priorityOrder)
                 ) {
-                    candidatesByPkg[entry.packageName] = CandidateRank(entry, rank)
+                    candidatesByKey[entry.profileKey] = CandidateRank(entry, rank)
                 }
             }
 
             for (i in pendingPreHydrationEntries.lastIndex downTo 0) {
                 val entry = pendingPreHydrationEntries[i]
                 val pkg = entry.packageName
+                val key = entry.profileKey
                 if (pkg in nonAppPackages) continue
                 val allowed = if (catalogSnapshot.isAuthoritative) {
-                    pkg in catalogMap
+                    key in catalogByKey
                 } else {
-                    pkg in allowedWhenNonAuthoritative
+                    key in allowedWhenNonAuthoritative
                 }
                 if (!allowed) continue
                 considerCandidate(
                     MruEntry(
                         packageName = pkg,
-                        activityName = resolveNormalizedActivity(pkg),
+                        activityName = resolveNormalizedActivity(key) ?: entry.activityName,
                         lastActiveEpochMs = entry.lastActiveEpochMs.coerceAtMost(safeNowMs),
+                        userId = entry.userId,
                     ),
                 )
             }
 
             for (entry in filteredInMemory) {
                 considerCandidate(
-                    entry.copy(activityName = resolveNormalizedActivity(entry.packageName)),
+                    entry.copy(activityName = resolveNormalizedActivity(entry.profileKey)),
                 )
             }
 
             for (entry in filteredDisk) {
                 considerCandidate(
-                    entry.copy(activityName = resolveNormalizedActivity(entry.packageName)),
+                    entry.copy(activityName = resolveNormalizedActivity(entry.profileKey)),
                 )
             }
 
-            val preUsageMaxByPkg = HashMap<String, Long>(candidatesByPkg.size)
-            for ((pkg, candidate) in candidatesByPkg) {
-                preUsageMaxByPkg[pkg] = candidate.entry.lastActiveEpochMs
+            val preUsageMaxByKey = HashMap<AppProfileKey, Long>(candidatesByKey.size)
+            for ((key, candidate) in candidatesByKey) {
+                preUsageMaxByKey[key] = candidate.entry.lastActiveEpochMs
             }
 
-            val updatedUsagePackages = HashSet<String>()
+            val updatedUsageApps = HashSet<AppProfileKey>()
             for (i in usageEvents.lastIndex downTo 0) {
                 val event = usageEvents[i]
                 if (event.timestampEpochMs < 0L) continue
                 val pkg = event.packageName.trim()
-                if (pkg.isEmpty() || pkg in nonAppPackages) continue
+                if (pkg.isEmpty() || pkg.contains('@') || pkg.any { it.isWhitespace() } || pkg in nonAppPackages) {
+                    continue
+                }
+                val key = AppProfileKey(pkg, AppProfileKey.PERSONAL_USER_ID)
                 val allowed = if (catalogSnapshot.isAuthoritative) {
-                    pkg in catalogMap
+                    key in catalogByKey
                 } else {
-                    pkg in allowedWhenNonAuthoritative
+                    key in allowedWhenNonAuthoritative
                 }
                 if (!allowed) continue
 
                 val clampedTs = event.timestampEpochMs.coerceAtMost(safeNowMs)
-                val prevTs = preUsageMaxByPkg[pkg]
+                val prevTs = preUsageMaxByKey[key]
                 if (prevTs == null || clampedTs > prevTs) {
-                    updatedUsagePackages.add(pkg)
+                    updatedUsageApps.add(key)
                 }
                 considerCandidate(
                     MruEntry(
                         packageName = pkg,
-                        activityName = resolveNormalizedActivity(pkg),
+                        activityName = resolveNormalizedActivity(key),
                         lastActiveEpochMs = clampedTs,
+                        userId = AppProfileKey.PERSONAL_USER_ID,
                     ),
                 )
             }
 
-            val sorted = candidatesByPkg.values.sortedWith(
+            val sorted = candidatesByKey.values.sortedWith(
                 compareByDescending<CandidateRank> { it.entry.lastActiveEpochMs }
                     .thenBy { it.priorityOrder },
             )
@@ -1605,7 +1973,7 @@ class MruEngine(
 
             return MruMergeOutcome(
                 mergedEntries = java.util.List.copyOf(result),
-                mergedUsageCount = updatedUsagePackages.size,
+                mergedUsageCount = updatedUsageApps.size,
                 prunedInvalidEntries = prunedInvalid,
             )
         }
@@ -1722,6 +2090,7 @@ object PrivilegedMruSyncCoordinator {
         diagnosticsFlow: StateFlow<ShizukuDiagnosticsSnapshot>,
         externalRefreshSignals: Flow<Unit> = emptyFlow(),
         isSessionValid: () -> Boolean = { true },
+        onRunningTasksObserved: (com.switchr.app.privileged.RunningTasksSnapshot) -> Unit = {},
     ): Job {
         val refreshChannel = Channel<Unit>(Channel.CONFLATED)
         return scope.launch(ioDispatcher) {
@@ -1743,7 +2112,7 @@ object PrivilegedMruSyncCoordinator {
                             refreshChannel.trySend(Unit)
                         } else if (wasReady || capability !is PrivilegedCapabilityState.ShizukuReady) {
                             wasReady = false
-                            mruEngine.updateRunningTasksSnapshot(emptySet(), emptyMap())
+                            mruEngine.updateRunningTasksSnapshotByApp(emptySet(), emptyMap())
                         }
                     }
             }
@@ -1770,12 +2139,31 @@ object PrivilegedMruSyncCoordinator {
                 }
                 if (!isSessionValid()) break
                 if (diagnosticsFlow.value.capabilityState is PrivilegedCapabilityState.ShizukuReady) {
-                    mruEngine.updateRunningTasksSnapshot(
-                        runningPackages = snap.runningPackages,
-                        taskIdsByPackage = snap.taskIdsByPackage,
+                    val runningApps = if (snap.runningApps.isNotEmpty() || snap.runningPackages.isEmpty()) {
+                        snap.runningApps
+                    } else {
+                        snap.runningPackages
+                            .filter { it.isNotBlank() && !it.contains('@') && it.none(Char::isWhitespace) }
+                            .mapTo(LinkedHashSet()) { AppProfileKey(it.trim(), AppProfileKey.PERSONAL_USER_ID) }
+                    }
+                    val taskIdsByApp = if (snap.taskIdsByApp.isNotEmpty() || snap.taskIdsByPackage.isEmpty()) {
+                        snap.taskIdsByApp
+                    } else {
+                        buildMap {
+                            for ((pkg, tid) in snap.taskIdsByPackage) {
+                                if (pkg.isNotBlank() && !pkg.contains('@') && pkg.none(Char::isWhitespace) && tid >= 0) {
+                                    put(AppProfileKey(pkg.trim(), AppProfileKey.PERSONAL_USER_ID), tid)
+                                }
+                            }
+                        }
+                    }
+                    mruEngine.updateRunningTasksSnapshotByApp(
+                        runningApps = runningApps,
+                        taskIdsByApp = taskIdsByApp,
                     )
+                    onRunningTasksObserved(snap)
                     if (diagnosticsFlow.value.capabilityState !is PrivilegedCapabilityState.ShizukuReady) {
-                        mruEngine.updateRunningTasksSnapshot(emptySet(), emptyMap())
+                        mruEngine.updateRunningTasksSnapshotByApp(emptySet(), emptyMap())
                     }
                 }
             }

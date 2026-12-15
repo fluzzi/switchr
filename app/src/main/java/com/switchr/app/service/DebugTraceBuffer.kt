@@ -376,8 +376,8 @@ internal class TracingPrivilegedController(
 ) : PrivilegedController by delegate {
 
     private data class Shizuku4bTraceKey(
-        val topTaskPackage: String?,
-        val runningPackages: Set<String>,
+        val topTaskApp: com.switchr.app.model.AppProfileKey?,
+        val runningApps: Set<com.switchr.app.model.AppProfileKey>,
         val activeBackend: ShizukuBackendKind,
     )
 
@@ -396,8 +396,8 @@ internal class TracingPrivilegedController(
         }
         val backend = activeBackendProvider()
         val key = Shizuku4bTraceKey(
-            topTaskPackage = snap.topTaskPackage,
-            runningPackages = snap.runningPackages,
+            topTaskApp = snap.topTaskApp,
+            runningApps = snap.runningApps,
             activeBackend = backend,
         )
         val shouldEmit = synchronized(traceKeyLock) {
@@ -410,8 +410,8 @@ internal class TracingPrivilegedController(
         }
         if (shouldEmit) {
             tracer.recordShizuku4b(
-                topTaskPackage = snap.topTaskPackage,
-                runningCount = snap.runningPackages.size,
+                topTaskPackage = snap.topTaskApp?.toDiagnosticToken(),
+                runningCount = snap.runningApps.size,
                 backend = backend,
             )
         }

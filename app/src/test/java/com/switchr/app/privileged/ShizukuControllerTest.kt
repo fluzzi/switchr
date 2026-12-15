@@ -2,6 +2,7 @@
 
 package com.switchr.app.privileged
 
+import com.switchr.app.model.AppProfileKey
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -2081,5 +2082,216 @@ class ShizukuControllerTest {
         assertFalse(explicitInvisible.isTopTaskVisible)
         assertFalse(explicitInvisible.copy(capturedAtUptimeMs = 50L).isTopTaskVisible)
         assertFalse(explicitInvisible.copy(topTaskPackage = null, isTopTaskVisible = true).isTopTaskVisible)
+    }
+
+    @Test
+    fun multiProfileMdmIsolationFallbackPropagationAndWebApkParsing4B() {
+        // 1. MDM cross-user SecurityException for userId=10 (binder+perm alive) keeps ShizukuReady for u0,
+        //    delegates launchApp to StandardController with userId=10 & activityName, and fails-safe closeApp
+        data class FallbackLaunch(val pkg: String, val userId: Int, val activityName: String?)
+        val fallbackLaunches = mutableListOf<FallbackLaunch>()
+        val fallbackCtrl = object : PrivilegedController {
+            override val capabilityState: PrivilegedCapabilityState = PrivilegedCapabilityState.StandardOnly
+            override val isForceCloseSupported: Boolean = false
+            override fun launchApp(packageName: String): LaunchAppResult =
+                launchApp(packageName, AppLaunchTransitionMode.SYSTEM_DEFAULT, AppProfileKey.PERSONAL_USER_ID, null)
+            override fun launchApp(
+                packageName: String,
+                transitionMode: AppLaunchTransitionMode,
+                userId: Int,
+                activityName: String?,
+            ): LaunchAppResult {
+                fallbackLaunches += FallbackLaunch(packageName, userId, activityName)
+                return LaunchAppResult.Launched(usedPrivilegedBypass = false)
+            }
+            override fun launchAppAdjacent(packageName: String): LaunchAppResult =
+                launchAppAdjacent(packageName, AppLaunchTransitionMode.SYSTEM_DEFAULT, AppProfileKey.PERSONAL_USER_ID, null)
+            override fun launchAppAdjacent(
+                packageName: String,
+                transitionMode: AppLaunchTransitionMode,
+                userId: Int,
+                activityName: String?,
+            ): LaunchAppResult = launchApp(packageName, transitionMode, userId, activityName)
+            override fun queryRunningPackages(): Set<String> = emptySet()
+            override fun closeApp(packageName: String, taskId: Int?): CloseAppResult =
+                closeApp(packageName, taskId, AppProfileKey.PERSONAL_USER_ID)
+            override fun closeApp(packageName: String, taskId: Int?, userId: Int): CloseAppResult =
+                CloseAppResult.UnsupportedInStandardMode(packageName)
+        }
+        val gateway = object : ShizukuRuntimeGateway {
+            override fun isShizukuInstalled(): Boolean = true
+            override fun pingBinder(): Boolean = true
+            override fun isPermissionGranted(): Boolean = true
+            override fun requestPermission(requestCode: Int): Boolean = true
+            override fun resolveLaunchComponent(packageName: String): ResolvedComponentTarget =
+                resolveLaunchComponent(packageName, AppProfileKey.PERSONAL_USER_ID, null)
+            override fun resolveLaunchComponent(
+                packageName: String,
+                userId: Int,
+                preferredActivityName: String?,
+            ): ResolvedComponentTarget = ResolvedComponentTarget(
+                packageName = packageName,
+                activityClassName = preferredActivityName ?: "$packageName.MainActivity",
+                userId = userId,
+            )
+        }
+        val binder = object : ShizukuBinderPort {
+            override fun startActivityPrivileged(target: ResolvedComponentTarget, adjacent: Boolean): Int {
+                if (target.userId == 10) {
+                    throw SecurityException("Permission Denial: INTERACT_ACROSS_USERS for user=10")
+                }
+                return 0
+            }
+            override fun getRunningTasks(maxTasks: Int): List<ObservedRunningTask> = listOf(
+                ObservedRunningTask(77, "com.slack", isVisible = true, userId = 10),
+                ObservedRunningTask(78, "com.slack", isVisible = false, userId = 0),
+            )
+            override fun forceStopPackage(packageName: String): Boolean =
+                forceStopPackage(packageName, AppProfileKey.PERSONAL_USER_ID)
+            override fun forceStopPackage(packageName: String, userId: Int): Boolean {
+                if (userId == 10) {
+                    throw SecurityException("Permission Denial: cannot forceStop user 10")
+                }
+                return true
+            }
+            override fun removeTask(taskId: Int): Boolean = true
+        }
+        val shell = FakeShellPort { argv, _ ->
+            if (argv.contains("--user") && argv.contains("10")) {
+                ShellCommandResult(
+                    exitCode = 255,
+                    stdout = "",
+                    stderr = "SecurityException: Permission Denial: does not have permission to access user 10",
+                )
+            } else {
+                ShellCommandResult(0, "")
+            }
+        }
+        val controller = ShizukuController(
+            standardFallback = fallbackCtrl,
+            gateway = gateway,
+            binderPort = binder,
+            shellPort = shell,
+        )
+        controller.setOptInEnabled(true)
+
+        val workLaunch = controller.launchApp("com.slack", AppLaunchTransitionMode.INSTANT_NONE, 10, "com.slack.WorkMain")
+        assertEquals(LaunchAppResult.Launched(usedPrivilegedBypass = false), workLaunch)
+        assertEquals(listOf(FallbackLaunch("com.slack", 10, "com.slack.WorkMain")), fallbackLaunches)
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
+        assertFalse(controller.diagnosticsSnapshot.isCircuitBreakerOpen)
+
+        val workClose = controller.closeApp("com.slack", taskId = 77, userId = 10)
+        assertEquals(CloseAppResult.FailedSafe("com.slack", ShizukuController.CROSS_PROFILE_RESTRICTED_REASON), workClose)
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
+
+        // Personal profile u0 keeps working via Shizuku after cross-user MDM denial and 4B tracks both profiles
+        assertEquals(
+            LaunchAppResult.Launched(usedPrivilegedBypass = true),
+            controller.launchApp("com.slack", AppLaunchTransitionMode.SYSTEM_DEFAULT, 0),
+        )
+        val multiSnap = controller.queryRunningTasksSnapshot()
+        assertEquals(AppProfileKey("com.slack", 10), multiSnap.topTaskApp)
+        assertEquals(
+            setOf(AppProfileKey("com.slack", 10), AppProfileKey("com.slack", 0)),
+            multiSnap.runningApps,
+        )
+        assertEquals(77, multiSnap.taskIdsByApp[AppProfileKey("com.slack", 10)])
+        assertEquals(78, multiSnap.taskIdsByApp[AppProfileKey("com.slack", 0)])
+
+        // Shell 4A & 4C pass --user 10 when binder falls back cleanly
+        val recordedShell = FakeShellPort { _, _ -> ShellCommandResult(0, "") }
+        val shellSuccessCtl = ShizukuController(
+            standardFallback = fallbackCtrl,
+            gateway = gateway,
+            binderPort = object : ShizukuBinderPort by binder {
+                override fun startActivityPrivileged(target: ResolvedComponentTarget, adjacent: Boolean): Int =
+                    throw ShizukuHiddenApiRestrictedException("hidden startActivityAsUser")
+                override fun startActivityPrivileged(
+                    target: ResolvedComponentTarget,
+                    adjacent: Boolean,
+                    transitionMode: AppLaunchTransitionMode,
+                ): Int = throw ShizukuHiddenApiRestrictedException("hidden startActivityAsUser")
+                override fun forceStopPackage(packageName: String, userId: Int): Boolean =
+                    throw ShizukuHiddenApiRestrictedException("hidden forceStopPackage")
+            },
+            shellPort = recordedShell,
+        )
+        shellSuccessCtl.setOptInEnabled(true)
+        assertEquals(
+            LaunchAppResult.Launched(usedPrivilegedBypass = true),
+            shellSuccessCtl.launchApp("com.slack", AppLaunchTransitionMode.SYSTEM_DEFAULT, 10),
+        )
+        assertEquals(CloseAppResult.Closed(removedFromRecents = true), shellSuccessCtl.closeApp("com.slack", 77, userId = 10))
+        assertTrue(
+            recordedShell.commands.any { (argv, _) ->
+                argv.contains("start-activity") && argv.contains("--user") && argv.contains("10")
+            },
+        )
+        assertTrue(
+            recordedShell.commands.any { (argv, _) ->
+                argv.contains("force-stop") && argv.contains("--user") && argv.contains("10")
+            },
+        )
+
+        // Counterexample: SecurityException on u0 OR DeadObjectException on u10 MUST trip global Circuit Breaker!
+        val personalSecController = ShizukuController(
+            standardFallback = fallbackCtrl,
+            gateway = gateway,
+            binderPort = object : ShizukuBinderPort by binder {
+                override fun forceStopPackage(packageName: String, userId: Int): Boolean =
+                    throw SecurityException("shizuku permission denied for u0")
+            },
+            shellPort = shell,
+        )
+        personalSecController.setOptInEnabled(true)
+        assertTrue(personalSecController.closeApp("com.slack", null, 0) is CloseAppResult.FailedSafe)
+        assertTrue(personalSecController.capabilityState is PrivilegedCapabilityState.Degraded)
+
+        val deadBinderController = ShizukuController(
+            standardFallback = fallbackCtrl,
+            gateway = gateway,
+            binderPort = object : ShizukuBinderPort by binder {
+                override fun forceStopPackage(packageName: String, userId: Int): Boolean =
+                    throw DeadObjectException("binder died on u10")
+            },
+            shellPort = shell,
+        )
+        deadBinderController.setOptInEnabled(true)
+        assertTrue(deadBinderController.closeApp("com.slack", null, 10) is CloseAppResult.FailedSafe)
+        assertTrue(deadBinderController.capabilityState is PrivilegedCapabilityState.Degraded)
+
+        // 2. parseShellStackList extracts U=10, inline userId=10, ignores RootTask, excludes mHiddenTasks, and preserves WebAPKs
+        val mixedDump = """
+            ACTIVITY MANAGER RECENT TASKS (dumpsys activity recents)
+              mHiddenTasks=[Task{hidden1 #900 type=standard A=10100:org.chromium.webapk.hidden U=0 visible=true sz=1}]
+              Recent tasks:
+              * Recent #0: Task{aa11 #41 type=standard A=10294:org.chromium.webapk.a1b2c3 I=com.android.chrome/org.chromium.chrome.browser.webapps.SameTaskWebApkActivity U=0 visible=true sz=1}
+              * Recent #1: Task{bb22 #42 type=standard A=10010:com.slack U=10 visible=false sz=1}
+              * Recent #2: Task{cc33 #43 type=standard A=com.android.chrome sz=1}
+                userId=10
+                intent={cmp=org.chromium.webapk.childpwa/.Main}
+        """.trimIndent()
+        assertEquals(
+            listOf(
+                ObservedRunningTask(41, "org.chromium.webapk.a1b2c3", isVisible = true, hasLiveActivities = true, userId = 0, topActivityIsWebApkHost = true),
+                ObservedRunningTask(42, "com.slack", isVisible = false, hasLiveActivities = true, userId = 10, topActivityIsWebApkHost = false),
+                ObservedRunningTask(43, "org.chromium.webapk.childpwa", isVisible = true, hasLiveActivities = true, userId = 10, topActivityIsWebApkHost = false),
+            ),
+            ShizukuController.parseShellStackList(mixedDump),
+        )
+
+        val stackListDump = """
+            RootTask id=1 bounds=[0,0][1080,2400] displayId=0 userId=0
+              taskId=77: com.slack/.Main userId=10 visible=true bounds=[0,0][1080,2400]
+              taskId=42: org.chromium.webapk.a1b2c3/.H2O topActivity=ComponentInfo{com.android.chrome/org.chromium.chrome.browser.webapps.SameTaskWebApkActivity} userId=0 visible=true
+        """.trimIndent()
+        assertEquals(
+            listOf(
+                ObservedRunningTask(77, "com.slack", isVisible = true, hasLiveActivities = true, userId = 10, topActivityIsWebApkHost = false),
+                ObservedRunningTask(42, "org.chromium.webapk.a1b2c3", isVisible = true, hasLiveActivities = true, userId = 0, topActivityIsWebApkHost = true),
+            ),
+            ShizukuController.parseShellStackList(stackListDump),
+        )
     }
 }

@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
+import com.switchr.app.model.AppProfileKey
 import com.switchr.app.trigger.EdgeExclusionMode
 import com.switchr.app.trigger.PinnedSetBinding
 import java.io.File
@@ -37,7 +38,7 @@ object MruPreferencesCodec {
 
     internal fun encodeMruEntries(entries: List<MruEntry>): String =
         MruPersistedState.normalizeMruEntries(entries).joinToString(separator = "\n") { entry ->
-            "${encodeB64(entry.packageName)}:${encodeB64(entry.activityName.orEmpty())}:${entry.lastActiveEpochMs}"
+            "${encodeB64(entry.packageName)}:${encodeB64(entry.activityName.orEmpty())}:${entry.lastActiveEpochMs}:${entry.userId}"
         }
 
     internal fun decodeMruEntries(raw: String?): List<MruEntry> {
@@ -45,16 +46,18 @@ object MruPreferencesCodec {
         val decoded = ArrayList<MruEntry>()
         for (line in raw.lineSequence()) {
             if (line.isBlank()) continue
-            val parts = line.split(':', limit = 4)
-            if (parts.size != 3) continue
+            val parts = line.split(':', limit = 5)
+            if (parts.size !in 3..4) continue
             runCatching {
                 val pkg = decodeB64(parts[0])
                 val act = decodeB64(parts[1]).ifEmpty { null }
                 val ts = parts[2].trim().toLong()
+                val userId = if (parts.size == 4) parts[3].trim().toInt() else AppProfileKey.PERSONAL_USER_ID
                 MruEntry(
                     packageName = pkg,
                     activityName = act,
                     lastActiveEpochMs = ts,
+                    userId = userId,
                 )
             }.getOrNull()?.let(decoded::add)
         }
@@ -63,7 +66,7 @@ object MruPreferencesCodec {
 
     internal fun encodePinnedList(items: List<PinnedItemSpec>): String =
         items.joinToString(separator = "\n") { item ->
-            "${encodeB64(item.packageName)}:${encodeB64(item.secondaryPackageName.orEmpty())}:${encodeB64(item.activityName.orEmpty())}"
+            "${encodeB64(item.packageName)}:${encodeB64(item.secondaryPackageName.orEmpty())}:${encodeB64(item.activityName.orEmpty())}:${item.userId}:${item.secondaryUserId}"
         }
 
     internal fun decodePinnedList(raw: String?): List<PinnedItemSpec> {
@@ -71,16 +74,27 @@ object MruPreferencesCodec {
         val decoded = ArrayList<PinnedItemSpec>()
         for (line in raw.lineSequence()) {
             if (line.isBlank()) continue
-            val parts = line.split(':', limit = 4)
-            if (parts.size != 3) continue
+            val parts = line.split(':', limit = 6)
+            if (parts.size !in 3..5) continue
             runCatching {
                 val pkg = decodeB64(parts[0])
                 val secondary = decodeB64(parts[1]).ifEmpty { null }
                 val act = decodeB64(parts[2]).ifEmpty { null }
+                val userId = if (parts.size >= 4) parts[3].trim().toInt() else AppProfileKey.PERSONAL_USER_ID
+                val rawSecondaryUserId =
+                    if (parts.size >= 5) parts[4].trim().toInt() else AppProfileKey.PERSONAL_USER_ID
+                require(userId >= 0 && rawSecondaryUserId >= 0)
+                val secondaryUserId = if (secondary == null) {
+                    AppProfileKey.PERSONAL_USER_ID
+                } else {
+                    rawSecondaryUserId
+                }
                 PinnedItemSpec(
                     packageName = pkg,
                     secondaryPackageName = secondary,
                     activityName = act,
+                    userId = userId,
+                    secondaryUserId = secondaryUserId,
                 )
             }.getOrNull()?.let(decoded::add)
         }
@@ -97,10 +111,11 @@ object MruPreferencesCodec {
     internal fun encodeBlacklist(packages: Set<String>): Set<String> {
         if (packages.isEmpty()) return emptySet()
         val normalized = LinkedHashSet<String>(packages.size)
-        for (pkg in packages) {
-            if (pkg.isNotBlank() && pkg == pkg.trim()) {
-                normalized.add(pkg)
-            }
+        for (rawKey in packages) {
+            AppProfileKey.fromStorageKeyOrNull(rawKey)
+                ?.takeIf { rawKey == rawKey.trim() }
+                ?.toStorageKey()
+                ?.let(normalized::add)
         }
         return java.util.Set.copyOf(normalized)
     }
@@ -108,10 +123,11 @@ object MruPreferencesCodec {
     internal fun decodeBlacklist(raw: Set<String>?): Set<String> {
         if (raw.isNullOrEmpty()) return emptySet()
         val decoded = LinkedHashSet<String>(raw.size)
-        for (pkg in raw) {
-            if (pkg.isNotBlank() && pkg == pkg.trim()) {
-                decoded.add(pkg)
-            }
+        for (rawKey in raw) {
+            AppProfileKey.fromStorageKeyOrNull(rawKey)
+                ?.takeIf { rawKey == rawKey.trim() }
+                ?.toStorageKey()
+                ?.let(decoded::add)
         }
         return java.util.Set.copyOf(decoded)
     }
@@ -119,11 +135,18 @@ object MruPreferencesCodec {
     internal fun encodeEdgeExclusions(exclusions: Map<String, EdgeExclusionMode>): String =
         exclusions.entries
             .asSequence()
-            .filter { (pkg, mode) ->
-                pkg.isNotBlank() && pkg == pkg.trim() && mode != EdgeExclusionMode.NONE
+            .mapNotNull { (rawKey, mode) ->
+                val canonical = AppProfileKey.fromStorageKeyOrNull(rawKey)
+                    ?.takeIf { rawKey == rawKey.trim() }
+                    ?.toStorageKey()
+                if (canonical != null && mode != EdgeExclusionMode.NONE) {
+                    canonical to mode
+                } else {
+                    null
+                }
             }
-            .joinToString(separator = "\n") { (pkg, mode) ->
-                "${encodeB64(pkg)}:${mode.name}"
+            .joinToString(separator = "\n") { (key, mode) ->
+                "${encodeB64(key)}:${mode.name}"
             }
 
     internal fun decodeEdgeExclusions(raw: String?): Map<String, EdgeExclusionMode> {
@@ -134,17 +157,20 @@ object MruPreferencesCodec {
             val parts = line.split(':', limit = 3)
             if (parts.size != 2) continue
             runCatching {
-                val pkg = decodeB64(parts[0])
-                require(pkg.isNotBlank() && pkg == pkg.trim())
+                val decodedRawKey = decodeB64(parts[0])
+                val canonical = AppProfileKey.fromStorageKeyOrNull(decodedRawKey)
+                    ?.takeIf { decodedRawKey == decodedRawKey.trim() }
+                    ?.toStorageKey()
+                    ?: return@runCatching null
                 val modeName = parts[1].trim()
                 val mode = EdgeExclusionMode.entries.first { it.name == modeName }
                 if (mode != EdgeExclusionMode.NONE) {
-                    pkg to mode
+                    canonical to mode
                 } else {
                     null
                 }
-            }.getOrNull()?.let { (pkg, mode) ->
-                decoded[pkg] = mode
+            }.getOrNull()?.let { (key, mode) ->
+                decoded[key] = mode
             }
         }
         return java.util.Map.copyOf(decoded)

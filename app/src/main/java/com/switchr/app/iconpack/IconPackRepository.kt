@@ -1,5 +1,6 @@
 package com.switchr.app.iconpack
 
+import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.mru.MruEngine
 import com.switchr.app.mru.MruRuntimeSnapshot
@@ -58,12 +59,14 @@ internal object IconPackMruPrewarmCoordinator {
             targets += IconResolveRequest(
                 packageName = item.packageName,
                 activityName = item.activityName,
+                userId = item.userId,
             )
             val secondary = item.secondaryPackageName
             if (secondary != null) {
                 targets += IconResolveRequest(
                     packageName = secondary,
                     activityName = null,
+                    userId = item.secondaryUserId,
                 )
             }
         }
@@ -83,6 +86,7 @@ internal object IconPackMruPrewarmCoordinator {
             iconPackRepo.state.collect { iconSnap ->
                 if (isSessionValid() && iconSnap.isHydrated) {
                     mruEngine.updateAccentColors(iconSnap.resolvedAccentsByPackage)
+                    mruEngine.updateAccentColorsByApp(iconSnap.resolvedAccentsByApp)
                 }
             }
         }
@@ -167,11 +171,14 @@ class IconPackRepository<TBitmap>(
         onEvict = { evictedKey, _ ->
             if (evictedKey.activityName.isNotEmpty()) {
                 latestRamKeyByComponent.remove(
-                    "${evictedKey.packageName}/${evictedKey.activityName}",
+                    ramComponentKey(evictedKey.packageName, evictedKey.activityName, evictedKey.userId),
                     evictedKey,
                 )
             }
-            latestRamKeyByPackage.remove(evictedKey.packageName, evictedKey)
+            latestRamKeyByPackage.remove(
+                ramPackageKey(evictedKey.packageName, evictedKey.userId),
+                evictedKey,
+            )
         },
     )
 
@@ -187,8 +194,10 @@ class IconPackRepository<TBitmap>(
     private var activeFilter: AppFilterDefinition = AppFilterDefinition.EMPTY
     private var searchableDrawables: Set<String> = emptySet()
     private val resolvedAccentsByPackage = LinkedHashMap<String, Int>()
+    private val resolvedAccentsByApp = LinkedHashMap<AppProfileKey, Int>()
     private var globalGeneration: Long = 0L
-    private val packageEpochs = HashMap<String, Long>()
+    private val packageEpochs = HashMap<AppProfileKey, Long>()
+    private val knownUserIdsByPackage = HashMap<String, MutableSet<Int>>()
     private var lastObservedCalendarTag: String = calendarDayProvider.currentCalendarTag()
     private var snapshotGeneration: Long = 0L
 
@@ -201,15 +210,18 @@ class IconPackRepository<TBitmap>(
     fun peekMemoryIcon(
         packageName: String,
         activityName: String? = null,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
     ): CachedAppIcon<TBitmap>? {
+        if (userId < 0) return null
         val pkg = packageName.trim()
         if (pkg.isEmpty()) return null
 
         val normAct = ComponentInfoParser.normalizeComponentOrNull(pkg, activityName)?.className
         val candidateKey = if (normAct != null) {
-            latestRamKeyByComponent["$pkg/$normAct"] ?: latestRamKeyByPackage[pkg]
+            latestRamKeyByComponent[ramComponentKey(pkg, normAct, userId)]
+                ?: latestRamKeyByPackage[ramPackageKey(pkg, userId)]
         } else {
-            latestRamKeyByPackage[pkg]
+            latestRamKeyByPackage[ramPackageKey(pkg, userId)]
         } ?: return null
 
         if (candidateKey.calendarTag != IconCacheKey.STATIC_CALENDAR_TAG &&
@@ -520,8 +532,10 @@ class IconPackRepository<TBitmap>(
 
                 committedConfig = candidate
                 isPersistenceDegraded = false
-                invalidatePackageLocked(component.packageName)
-                diskCache.invalidateByPackagePrefix(component.packageName)
+                val invalidatedProfiles = invalidateAllProfilesForPackageLocked(component.packageName)
+                for (uid in invalidatedProfiles) {
+                    diskCache.invalidateByPackagePrefix(component.packageName, uid)
+                }
                 publishSnapshotLocked()
                 IconPackMutationResult.Committed
             }
@@ -556,8 +570,10 @@ class IconPackRepository<TBitmap>(
 
                 committedConfig = candidate
                 isPersistenceDegraded = false
-                invalidatePackageLocked(component.packageName)
-                diskCache.invalidateByPackagePrefix(component.packageName)
+                val invalidatedProfiles = invalidateAllProfilesForPackageLocked(component.packageName)
+                for (uid in invalidatedProfiles) {
+                    diskCache.invalidateByPackagePrefix(component.packageName, uid)
+                }
                 publishSnapshotLocked()
                 IconPackMutationResult.Committed
             }
@@ -676,11 +692,19 @@ class IconPackRepository<TBitmap>(
     suspend fun resolveAppIcon(
         packageName: String,
         activityName: String? = null,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
     ): CachedAppIcon<TBitmap>? {
+        if (userId < 0) return null
         val pkg = packageName.trim()
-        if (pkg.isEmpty() || pkg == ownPackageName || pkg in safeHomePackages()) {
+        if (pkg.isEmpty() ||
+            pkg.contains('@') ||
+            pkg.any(Char::isWhitespace) ||
+            pkg == ownPackageName ||
+            pkg in safeHomePackages()
+        ) {
             return null
         }
+        val appKey = AppProfileKey(pkg, userId)
         val normComponent = ComponentInfoParser.normalizeComponentOrNull(pkg, activityName)
         val normActivity = normComponent?.className.orEmpty()
 
@@ -694,6 +718,7 @@ class IconPackRepository<TBitmap>(
 
             stateMutex.withLock {
                 ensureHydratedLocked()
+                recordKnownUserIdLocked(pkg, userId)
 
                 val todayTag = calendarDayProvider.currentCalendarTag()
                 if (todayTag != lastObservedCalendarTag) {
@@ -754,13 +779,13 @@ class IconPackRepository<TBitmap>(
                     overrideIdentity = overrideIdentity,
                     calendarTag = calendarTag,
                     targetSizePx = targetIconSizePx,
+                    userId = userId,
                 )
 
                 val ramHit = memoryCache.get(cacheKey)
                 if (ramHit != null) {
                     syncRamIndexesLocked(cacheKey)
-                    if (resolvedAccentsByPackage[pkg] != ramHit.accentColorArgb) {
-                        resolvedAccentsByPackage[pkg] = ramHit.accentColorArgb
+                    if (recordResolvedAccentLocked(appKey, ramHit.accentColorArgb)) {
                         publishSnapshotLocked()
                     }
                     immediateHit = ramHit.copy(cacheTier = CacheHitTier.RAM_HIT)
@@ -768,7 +793,7 @@ class IconPackRepository<TBitmap>(
                 }
 
                 val capturedGlobalGen = globalGeneration
-                val capturedPkgEpoch = packageEpochLocked(pkg)
+                val capturedPkgEpoch = packageEpochLocked(appKey)
                 val token = InFlightCacheToken(
                     cacheKey = cacheKey,
                     globalGeneration = capturedGlobalGen,
@@ -784,7 +809,7 @@ class IconPackRepository<TBitmap>(
                         try {
                             resolveDiskOrCold(
                                 token = token,
-                                pkg = pkg,
+                                appKey = appKey,
                                 normActivity = normActivity.ifEmpty { null },
                                 activePack = activePack,
                                 capturedFilter = capturedFilter,
@@ -819,9 +844,16 @@ class IconPackRepository<TBitmap>(
         val unique = LinkedHashSet<IconResolveRequest>(requests.size)
         for (req in requests) {
             val pkg = req.packageName.trim()
-            if (pkg.isEmpty() || pkg == ownPackageName || pkg in homePkgs) continue
+            if (pkg.isEmpty() ||
+                pkg.contains('@') ||
+                pkg.any(Char::isWhitespace) ||
+                pkg == ownPackageName ||
+                pkg in homePkgs
+            ) {
+                continue
+            }
             val normAct = ComponentInfoParser.normalizeComponentOrNull(pkg, req.activityName)?.className
-            unique += IconResolveRequest(pkg, normAct)
+            unique += IconResolveRequest(pkg, normAct, req.userId)
         }
         if (unique.isEmpty()) return
 
@@ -833,11 +865,11 @@ class IconPackRepository<TBitmap>(
                     async {
                         semaphore.withPermit {
                             try {
-                                resolveAppIcon(req.packageName, req.activityName)
+                                resolveAppIcon(req.packageName, req.activityName, req.userId)
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Exception) {
-                                onErrorLogger("Prewarm failed for ${req.packageName}", e)
+                                onErrorLogger("Prewarm failed for ${req.packageName}@u${req.userId}", e)
                             }
                         }
                     }
@@ -846,19 +878,34 @@ class IconPackRepository<TBitmap>(
         }
     }
 
-    suspend fun onPackageRemoved(packageName: String) {
-        onPackagesUnavailable(listOf(packageName), replacing = false)
+    suspend fun onPackageRemoved(
+        packageName: String,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
+        retainOverrides: Boolean = false,
+    ) {
+        onPackagesUnavailable(
+            packageNames = listOf(packageName),
+            replacing = false,
+            userId = userId,
+            retainOverrides = retainOverrides,
+        )
     }
 
     suspend fun onPackagesUnavailable(
         packageNames: List<String>,
         replacing: Boolean,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
+        retainOverrides: Boolean = false,
     ) {
-        if (replacing) return
+        if (replacing || userId < 0) return
         val removed = LinkedHashSet<String>(packageNames.size)
         for (raw in packageNames) {
             val trimmed = raw.trim()
-            if (trimmed.isNotEmpty() && trimmed != ownPackageName) {
+            if (trimmed.isNotEmpty() &&
+                !trimmed.contains('@') &&
+                trimmed.none(Char::isWhitespace) &&
+                trimmed != ownPackageName
+            ) {
                 removed += trimmed
             }
         }
@@ -871,7 +918,8 @@ class IconPackRepository<TBitmap>(
                 installedPacks = discoverInstalledPacksFiltered()
 
                 var nextConfig = committedConfig
-                val activePackRemoved = nextConfig.activePackPackageName in removed
+                val activePackRemoved =
+                    userId == AppProfileKey.PERSONAL_USER_ID && nextConfig.activePackPackageName in removed
                 if (activePackRemoved) {
                     nextConfig = nextConfig.copy(activePackPackageName = null)
                     activeFilter = AppFilterDefinition.EMPTY
@@ -880,9 +928,11 @@ class IconPackRepository<TBitmap>(
 
                 if (nextConfig.overrides.isNotEmpty()) {
                     val prunedOverrides = nextConfig.overrides.filter { (comp, override) ->
-                        comp.packageName !in removed &&
-                            (override !is AppIconOverride.CustomPackDrawable ||
-                                override.packPackageName !in removed)
+                        val keepByComponent = retainOverrides || comp.packageName !in removed
+                        val keepByPack = override !is AppIconOverride.CustomPackDrawable ||
+                            override.packPackageName !in removed ||
+                            userId != AppProfileKey.PERSONAL_USER_ID
+                        keepByComponent && keepByPack
                     }
                     if (prunedOverrides.size != nextConfig.overrides.size) {
                         nextConfig = nextConfig.copy(overrides = prunedOverrides)
@@ -910,8 +960,8 @@ class IconPackRepository<TBitmap>(
                     diskCache.invalidateAll()
                 } else {
                     for (pkg in removed) {
-                        invalidatePackageLocked(pkg)
-                        diskCache.invalidateByPackagePrefix(pkg)
+                        invalidateAppProfileLocked(pkg, userId)
+                        diskCache.invalidateByPackagePrefix(pkg, userId)
                     }
                 }
                 publishSnapshotLocked()
@@ -919,26 +969,41 @@ class IconPackRepository<TBitmap>(
         }
     }
 
-    suspend fun onPackageAdded(packageName: String) {
-        handlePackageAvailableOrChanged(listOf(packageName))
+    suspend fun onPackageAdded(
+        packageName: String,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
+    ) {
+        handlePackageAvailableOrChanged(listOf(packageName), userId)
     }
 
-    suspend fun onPackageChanged(packageName: String) {
-        handlePackageAvailableOrChanged(listOf(packageName))
+    suspend fun onPackageChanged(
+        packageName: String,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
+    ) {
+        handlePackageAvailableOrChanged(listOf(packageName), userId)
     }
 
     suspend fun onPackagesAvailable(
         packageNames: List<String>,
         @Suppress("UNUSED_PARAMETER") replacing: Boolean,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
     ) {
-        handlePackageAvailableOrChanged(packageNames)
+        handlePackageAvailableOrChanged(packageNames, userId)
     }
 
-    private suspend fun handlePackageAvailableOrChanged(packageNames: List<String>) {
+    private suspend fun handlePackageAvailableOrChanged(
+        packageNames: List<String>,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
+    ) {
+        if (userId < 0) return
         val changed = LinkedHashSet<String>(packageNames.size)
         for (raw in packageNames) {
             val trimmed = raw.trim()
-            if (trimmed.isNotEmpty() && trimmed != ownPackageName) {
+            if (trimmed.isNotEmpty() &&
+                !trimmed.contains('@') &&
+                trimmed.none(Char::isWhitespace) &&
+                trimmed != ownPackageName
+            ) {
                 changed += trimmed
             }
         }
@@ -952,7 +1017,7 @@ class IconPackRepository<TBitmap>(
                 val installedSet = installedPacks.mapTo(HashSet()) { it.packageName }
                 val activePack = committedConfig.activePackPackageName
 
-                if (activePack != null && activePack in changed) {
+                if (activePack != null && activePack in changed && userId == AppProfileKey.PERSONAL_USER_ID) {
                     if (activePack in installedSet) {
                         activeFilter = safeLoadAppFilter(activePack)
                         searchableDrawables = safeLoadSearchableDrawables(activePack, activeFilter)
@@ -982,8 +1047,9 @@ class IconPackRepository<TBitmap>(
                     diskCache.invalidateAll()
                 } else {
                     for (pkg in changed) {
-                        invalidatePackageLocked(pkg)
-                        diskCache.invalidateByPackagePrefix(pkg)
+                        recordKnownUserIdLocked(pkg, userId)
+                        invalidateAppProfileLocked(pkg, userId)
+                        diskCache.invalidateByPackagePrefix(pkg, userId)
                     }
                 }
                 publishSnapshotLocked()
@@ -993,7 +1059,7 @@ class IconPackRepository<TBitmap>(
 
     private suspend fun resolveDiskOrCold(
         token: InFlightCacheToken,
-        pkg: String,
+        appKey: AppProfileKey,
         normActivity: String?,
         activePack: String?,
         capturedFilter: AppFilterDefinition,
@@ -1003,6 +1069,7 @@ class IconPackRepository<TBitmap>(
         calendarRule: CalendarIconRule?,
     ): CachedAppIcon<TBitmap>? {
         val capturedKey = token.cacheKey
+        val pkg = appKey.packageName
 
         // Level 2: Disk cache lookup outside stateMutex
         val diskHit = try {
@@ -1010,26 +1077,27 @@ class IconPackRepository<TBitmap>(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            onErrorLogger("Disk cache read failed for $pkg", e)
+            onErrorLogger("Disk cache read failed for ${appKey.toDiagnosticToken()}", e)
             null
         }
 
         if (diskHit != null) {
             stateMutex.withLock {
                 val stillValid = globalGeneration == token.globalGeneration &&
-                    packageEpochLocked(pkg) == token.packageEpoch
+                    packageEpochLocked(appKey) == token.packageEpoch
                 if (stillValid) {
                     putMemoryCacheLocked(capturedKey, diskHit)
-                    resolvedAccentsByPackage[pkg] = diskHit.accentColorArgb
+                    recordResolvedAccentLocked(appKey, diskHit.accentColorArgb)
                     publishSnapshotLocked()
                 }
             }
             return diskHit.copy(cacheTier = CacheHitTier.DISK_HIT)
         }
 
-        // Level 3: Cold decode / PorterDuff composition / 2A accent extraction outside stateMutex
+        // Level 3: Cold decode / PorterDuff composition / badging / 2A accent extraction outside stateMutex
         val coldRaw = computeColdRawBitmap(
             pkg = pkg,
+            userId = appKey.userId,
             normActivity = normActivity,
             activePack = activePack,
             capturedFilter = capturedFilter,
@@ -1060,7 +1128,7 @@ class IconPackRepository<TBitmap>(
 
         val preWriteStillValid = stateMutex.withLock {
             globalGeneration == token.globalGeneration &&
-                packageEpochLocked(pkg) == token.packageEpoch
+                packageEpochLocked(appKey) == token.packageEpoch
         }
         if (!preWriteStillValid) {
             return coldEntry
@@ -1071,17 +1139,17 @@ class IconPackRepository<TBitmap>(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            onErrorLogger("Disk cache write failed for $pkg", e)
+            onErrorLogger("Disk cache write failed for ${appKey.toDiagnosticToken()}", e)
             false
         }
 
         var shouldDeleteStaleDisk = false
         stateMutex.withLock {
             val stillValid = globalGeneration == token.globalGeneration &&
-                packageEpochLocked(pkg) == token.packageEpoch
+                packageEpochLocked(appKey) == token.packageEpoch
             if (stillValid) {
                 putMemoryCacheLocked(capturedKey, coldEntry)
-                resolvedAccentsByPackage[pkg] = accentColorArgb
+                recordResolvedAccentLocked(appKey, accentColorArgb)
                 publishSnapshotLocked()
             } else if (wroteDisk) {
                 val activeSameKey = memoryCache.containsKey(capturedKey) ||
@@ -1089,7 +1157,7 @@ class IconPackRepository<TBitmap>(
                         other !== token &&
                             other.cacheKey == capturedKey &&
                             other.globalGeneration == globalGeneration &&
-                            other.packageEpoch == packageEpochLocked(pkg)
+                            other.packageEpoch == packageEpochLocked(appKey)
                     }
                 shouldDeleteStaleDisk = !activeSameKey
             }
@@ -1102,6 +1170,7 @@ class IconPackRepository<TBitmap>(
 
     private suspend fun computeColdRawBitmap(
         pkg: String,
+        userId: Int,
         normActivity: String?,
         activePack: String?,
         capturedFilter: AppFilterDefinition,
@@ -1119,6 +1188,7 @@ class IconPackRepository<TBitmap>(
                     activityName = normActivity,
                     preferMonochrome = themedMonochrome,
                     monochromePalette = capturedMonochromePalette,
+                    userId = userId,
                 ) ?: return null
                 return ColdRawResolution(
                     raw = sysRaw,
@@ -1134,7 +1204,7 @@ class IconPackRepository<TBitmap>(
                 )
                 if (ovrRaw != null) {
                     return ColdRawResolution(
-                        raw = ovrRaw,
+                        raw = safeApplyUserBadgeIfNeeded(ovrRaw, userId),
                         origin = IconResolutionOrigin.OVERRIDE_PACK_DRAWABLE,
                         overrideFallbackActive = false,
                     )
@@ -1156,7 +1226,7 @@ class IconPackRepository<TBitmap>(
                     }
                 if (calRaw != null) {
                     return ColdRawResolution(
-                        raw = calRaw,
+                        raw = safeApplyUserBadgeIfNeeded(calRaw, userId),
                         origin = IconResolutionOrigin.PACK_CALENDAR,
                         overrideFallbackActive = overrideFallbackActive,
                     )
@@ -1168,7 +1238,7 @@ class IconPackRepository<TBitmap>(
                 val dedicatedRaw = safeLoadPackDrawable(activePack, dedicatedName)
                 if (dedicatedRaw != null) {
                     return ColdRawResolution(
-                        raw = dedicatedRaw,
+                        raw = safeApplyUserBadgeIfNeeded(dedicatedRaw, userId),
                         origin = IconResolutionOrigin.PACK_DEDICATED,
                         overrideFallbackActive = overrideFallbackActive,
                     )
@@ -1180,6 +1250,7 @@ class IconPackRepository<TBitmap>(
                 activityName = normActivity,
                 preferMonochrome = themedMonochrome,
                 monochromePalette = capturedMonochromePalette,
+                userId = userId,
             ) ?: return null
             if (capturedFilter.hasCompositionLayers) {
                 val backName = IconCompositionPlanner.selectDeterministic(capturedFilter.iconBacks, pkg)
@@ -1225,7 +1296,7 @@ class IconPackRepository<TBitmap>(
                         )
                     }
                     return ColdRawResolution(
-                        raw = composed,
+                        raw = safeApplyUserBadgeIfNeeded(composed, userId),
                         origin = IconResolutionOrigin.PACK_MASK_COMPOSED,
                         overrideFallbackActive = overrideFallbackActive,
                     )
@@ -1244,6 +1315,7 @@ class IconPackRepository<TBitmap>(
             activityName = normActivity,
             preferMonochrome = themedMonochrome,
             monochromePalette = capturedMonochromePalette,
+            userId = userId,
         ) ?: return null
         return ColdRawResolution(
             raw = fallbackRaw,
@@ -1322,40 +1394,116 @@ class IconPackRepository<TBitmap>(
         globalGeneration++
         inFlightResolutions.clear()
         resolvedAccentsByPackage.clear()
+        resolvedAccentsByApp.clear()
+        latestRamKeyByComponent.clear()
+        latestRamKeyByPackage.clear()
         memoryCache.clear()
     }
 
-    private fun invalidatePackageLocked(packageName: String) {
-        packageEpochs[packageName] = (packageEpochs[packageName] ?: 0L) + 1L
+    private fun invalidateAppProfileLocked(
+        packageName: String,
+        userId: Int,
+    ) {
+        val appKey = AppProfileKey(packageName, userId)
+        packageEpochs[appKey] = (packageEpochs[appKey] ?: 0L) + 1L
         val iter = inFlightResolutions.keys.iterator()
         while (iter.hasNext()) {
-            if (iter.next().cacheKey.packageName == packageName) {
+            val cacheKey = iter.next().cacheKey
+            if (cacheKey.packageName == packageName && cacheKey.userId == userId) {
                 iter.remove()
             }
         }
-        resolvedAccentsByPackage.remove(packageName)
-        memoryCache.removeIf { it.packageName == packageName }
+        resolvedAccentsByApp.remove(appKey)
+        if (userId == AppProfileKey.PERSONAL_USER_ID) {
+            resolvedAccentsByPackage.remove(packageName)
+        }
+        val pkgPrefix = "$userId:$packageName/"
+        val compIter = latestRamKeyByComponent.keys.iterator()
+        while (compIter.hasNext()) {
+            if (compIter.next().startsWith(pkgPrefix)) {
+                compIter.remove()
+            }
+        }
+        latestRamKeyByPackage.remove(ramPackageKey(packageName, userId))
+        memoryCache.removeIf { it.packageName == packageName && it.userId == userId }
+    }
+
+    private fun invalidateAllProfilesForPackageLocked(packageName: String): Set<Int> {
+        val profilesToInvalidate = LinkedHashSet<Int>().apply {
+            add(AppProfileKey.PERSONAL_USER_ID)
+            knownUserIdsByPackage[packageName]?.let(::addAll)
+            memoryCache.snapshotKeys().forEach { cachedKey ->
+                if (cachedKey.packageName == packageName) {
+                    add(cachedKey.userId)
+                }
+            }
+        }
+        for (uid in profilesToInvalidate) {
+            invalidateAppProfileLocked(packageName, uid)
+        }
+        return profilesToInvalidate
     }
 
     private fun handleCalendarRolloverLocked(newCalendarTag: String) {
         globalGeneration++
-        val affectedPackages = HashSet<String>()
+        val affectedApps = HashSet<AppProfileKey>()
         memoryCache.removeIf { key ->
             val stale = key.calendarTag != IconCacheKey.STATIC_CALENDAR_TAG &&
                 key.calendarTag != newCalendarTag
             if (stale) {
-                affectedPackages.add(key.packageName)
+                affectedApps.add(AppProfileKey(key.packageName, key.userId))
             }
             stale
         }
-        for (pkg in affectedPackages) {
-            resolvedAccentsByPackage.remove(pkg)
-            packageEpochs[pkg] = (packageEpochs[pkg] ?: 0L) + 1L
+        for (appKey in affectedApps) {
+            resolvedAccentsByApp.remove(appKey)
+            if (appKey.userId == AppProfileKey.PERSONAL_USER_ID) {
+                resolvedAccentsByPackage.remove(appKey.packageName)
+            }
+            packageEpochs[appKey] = (packageEpochs[appKey] ?: 0L) + 1L
         }
     }
 
-    private fun packageEpochLocked(packageName: String): Long =
-        packageEpochs[packageName] ?: 0L
+    private fun packageEpochLocked(appKey: AppProfileKey): Long =
+        packageEpochs[appKey] ?: 0L
+
+    private fun recordKnownUserIdLocked(
+        packageName: String,
+        userId: Int,
+    ) {
+        val set = knownUserIdsByPackage.getOrPut(packageName) { LinkedHashSet() }
+        set.add(AppProfileKey.PERSONAL_USER_ID)
+        set.add(userId)
+    }
+
+    private fun recordResolvedAccentLocked(
+        appKey: AppProfileKey,
+        accentColorArgb: Int,
+    ): Boolean {
+        var changed = false
+        if (resolvedAccentsByApp[appKey] != accentColorArgb) {
+            resolvedAccentsByApp[appKey] = accentColorArgb
+            changed = true
+        }
+        if (appKey.userId == AppProfileKey.PERSONAL_USER_ID &&
+            resolvedAccentsByPackage[appKey.packageName] != accentColorArgb
+        ) {
+            resolvedAccentsByPackage[appKey.packageName] = accentColorArgb
+            changed = true
+        }
+        return changed
+    }
+
+    private fun ramComponentKey(
+        packageName: String,
+        activityName: String,
+        userId: Int,
+    ): String = "$userId:$packageName/$activityName"
+
+    private fun ramPackageKey(
+        packageName: String,
+        userId: Int,
+    ): String = "$userId:$packageName"
 
     private fun putMemoryCacheLocked(
         key: IconCacheKey,
@@ -1367,9 +1515,9 @@ class IconPackRepository<TBitmap>(
 
     private fun syncRamIndexesLocked(key: IconCacheKey) {
         if (key.activityName.isNotEmpty()) {
-            latestRamKeyByComponent["${key.packageName}/${key.activityName}"] = key
+            latestRamKeyByComponent[ramComponentKey(key.packageName, key.activityName, key.userId)] = key
         }
-        latestRamKeyByPackage[key.packageName] = key
+        latestRamKeyByPackage[ramPackageKey(key.packageName, key.userId)] = key
     }
 
     private fun findRawOverrideLocked(
@@ -1429,6 +1577,7 @@ class IconPackRepository<TBitmap>(
             } else {
                 null
             },
+            resolvedAccentsByApp = resolvedAccentsByApp,
         )
         mutableState.value = snapshot
         onSnapshotPublished(snapshot)
@@ -1519,6 +1668,7 @@ class IconPackRepository<TBitmap>(
         activityName: String?,
         preferMonochrome: Boolean,
         monochromePalette: MonochromePalette?,
+        userId: Int,
     ): RawBitmapData<TBitmap>? = try {
         systemGateway.loadSystemAppIcon(
             packageName = packageName,
@@ -1526,10 +1676,24 @@ class IconPackRepository<TBitmap>(
             targetSizePx = targetIconSizePx,
             preferMonochrome = preferMonochrome,
             monochromePalette = monochromePalette,
+            userId = userId,
         )
     } catch (e: Exception) {
-        onErrorLogger("Failed loading system icon for $packageName", e)
+        onErrorLogger("Failed loading system icon for $packageName@u$userId", e)
         null
+    }
+
+    private fun safeApplyUserBadgeIfNeeded(
+        raw: RawBitmapData<TBitmap>,
+        userId: Int,
+    ): RawBitmapData<TBitmap> {
+        if (userId <= AppProfileKey.PERSONAL_USER_ID) return raw
+        return try {
+            systemGateway.applyUserBadgeIfNeeded(raw, userId)
+        } catch (e: Exception) {
+            onErrorLogger("Failed applying user badge for u$userId", e)
+            raw
+        }
     }
 
     private fun recordIoThreadCheck() {

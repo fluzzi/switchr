@@ -216,7 +216,10 @@ fun SwitcherSettingsScreen(
                                     R.string.switcher_preview_sim_up,
                                     previewState.swipeUpThresholdDp.roundToInt(),
                                 ),
-                                SlidePreviewZone.BOTTOM_DOWN to stringResource(R.string.switcher_preview_sim_down),
+                                SlidePreviewZone.BOTTOM_DOWN to stringResource(
+                                    R.string.switcher_preview_sim_down,
+                                    previewState.swipeDownThresholdDp.roundToInt(),
+                                ),
                                 SlidePreviewZone.OPPOSITE_CLOSE to stringResource(R.string.switcher_preview_sim_close),
                             )
                             zoneOptions.forEach { (zone, label) ->
@@ -469,6 +472,24 @@ fun SwitcherSettingsScreen(
                         onSelect = { action ->
                             commitDiscrete { it.copy(swipeDownAction = action) }
                         },
+                    )
+                    val swipeDownThresholdInt = effectiveConfig.swipeDownThresholdDp.roundToInt()
+                    Text(
+                        text = stringResource(R.string.switcher_slider_swipe_down_threshold, swipeDownThresholdInt),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Slider(
+                        value = effectiveConfig.swipeDownThresholdDp,
+                        onValueChange = { thresholdDp ->
+                            if (!thresholdDp.isFinite()) return@Slider
+                            val clamped = thresholdDp.coerceIn(
+                                SwitcherConfig.MIN_SWIPE_DOWN_THRESHOLD_DP,
+                                SwitcherConfig.MAX_SWIPE_DOWN_THRESHOLD_DP,
+                            )
+                            updateDraft { live -> live.copy(swipeDownThresholdDp = clamped) }
+                        },
+                        onValueChangeFinished = { commitActiveDraft() },
+                        valueRange = SwitcherConfig.MIN_SWIPE_DOWN_THRESHOLD_DP..SwitcherConfig.MAX_SWIPE_DOWN_THRESHOLD_DP,
                     )
 
                     HorizontalDivider()
@@ -857,7 +878,7 @@ private fun SlideLivePreviewCanvas(
                 }
             }
 
-            // Bottom 1/5 band
+            // Bottom swipe band
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -873,7 +894,12 @@ private fun SlideLivePreviewCanvas(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = "${stringResource(R.string.switcher_preview_sim_down)}: $downLabel",
+                    text = "${
+                        stringResource(
+                            R.string.switcher_preview_sim_down,
+                            previewState.swipeDownThresholdDp.roundToInt(),
+                        )
+                    }: $downLabel",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

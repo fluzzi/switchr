@@ -2,6 +2,7 @@
 
 package com.switchr.app.iconpack
 
+import com.switchr.app.model.AppProfileKey
 import com.switchr.app.mru.CatalogSnapshot
 import com.switchr.app.mru.ImePackageResolver
 import com.switchr.app.mru.LaunchableAppCatalog
@@ -1199,5 +1200,121 @@ class IconPackRepositoryTest {
         packGateway.packs = emptyList()
         packGateway.drawablesByKey.clear()
         assertNull(repo.loadActivePackDrawablePreview("ic_chrome"))
+    }
+
+    @Test
+    fun workProfileBadgingAnd2DOverrideInvalidatesAllProfilesWithSelectiveUninstall() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val pkg = "com.slack"
+        val act = "$pkg.MainActivity"
+        val comp = ComponentInfoParser.normalizeComponentOrNull(pkg, act)!!
+        val codec = FakeBitmapCodec()
+
+        val sysGateway = object : SystemAppIconGateway<FakeBitmap> {
+            override fun getInstalledAppVersionCode(packageName: String): Long? = 1L
+
+            override fun loadSystemAppIcon(
+                packageName: String,
+                activityName: String?,
+                targetSizePx: Int,
+                preferMonochrome: Boolean,
+                monochromePalette: MonochromePalette?,
+            ): RawBitmapData<FakeBitmap>? = loadSystemAppIcon(
+                packageName = packageName,
+                activityName = activityName,
+                targetSizePx = targetSizePx,
+                preferMonochrome = preferMonochrome,
+                monochromePalette = monochromePalette,
+                userId = AppProfileKey.PERSONAL_USER_ID,
+            )
+
+            override fun loadSystemAppIcon(
+                packageName: String,
+                activityName: String?,
+                targetSizePx: Int,
+                preferMonochrome: Boolean,
+                monochromePalette: MonochromePalette?,
+                userId: Int,
+            ): RawBitmapData<FakeBitmap>? {
+                val base = solidBitmapData("sys_${packageName}_u$userId", if (userId == 10) 0xFF00AAFF.toInt() else 0xFFFF5500.toInt())
+                return applyUserBadgeIfNeeded(base, userId)
+            }
+
+            override fun applyUserBadgeIfNeeded(
+                raw: RawBitmapData<FakeBitmap>,
+                userId: Int,
+            ): RawBitmapData<FakeBitmap> {
+                if (userId <= 0) return raw
+                val px = raw.argbPixels.copyOf()
+                px[0] = 0xFF123456.toInt()
+                return RawBitmapData(
+                    bitmap = FakeBitmap("badged_${raw.bitmap.label}_u$userId", raw.widthPx, raw.heightPx, px),
+                    widthPx = raw.widthPx,
+                    heightPx = raw.heightPx,
+                    argbPixels = px,
+                )
+            }
+        }
+        val packPkg = "com.pack.worktest"
+        val packGateway = FakePackGateway().apply {
+            packs = listOf(IconPackInfo(packPkg, "WorkPack", 2L))
+            filtersByPack[packPkg] = AppFilterDefinition(
+                xmlOrigin = AppFilterXmlOrigin.RES_XML,
+                exactItems = mapOf(comp to "ic_slack_pack"),
+                referencedDrawables = setOf("ic_slack_pack", "ic_slack_alt"),
+            )
+            drawablesByKey[packPkg to "ic_slack_pack"] = solidBitmapData("pack_slack", 0xFF22CC44.toInt())
+            drawablesByKey[packPkg to "ic_slack_alt"] = solidBitmapData("pack_slack_alt", 0xFFAA33DD.toInt())
+        }
+        val diskDir = File(tempFolder.root, "work_profile_2d")
+        val diskCache = FileIconDiskCache(diskDir, codec)
+        val persistence = FakePersistence(IconPackPersistedConfig(activePackPackageName = packPkg))
+        val repo = IconPackRepository(
+            packGateway = packGateway,
+            systemGateway = sysGateway,
+            bitmapCodec = codec,
+            iconCompositor = PureJvmArgbIconCompositor { w, h, px -> FakeBitmap("c", w, h, px) },
+            persistence = persistence,
+            diskCache = diskCache,
+            repositoryScope = backgroundScope,
+            ioDispatcher = dispatcher,
+            computeDispatcher = dispatcher,
+        )
+
+        val personalResolved = repo.resolveAppIcon(pkg, act, userId = 0)!!
+        val workResolved = repo.resolveAppIcon(pkg, act, userId = 10)!!
+        assertEquals("pack_slack", personalResolved.bitmap.label)
+        assertEquals("badged_pack_slack_u10", workResolved.bitmap.label)
+        assertEquals(personalResolved.accentColorArgb, repo.state.value.resolvedAccentsByApp[AppProfileKey(pkg, 0)])
+        assertEquals(workResolved.accentColorArgb, repo.state.value.resolvedAccentsByApp[AppProfileKey(pkg, 10)])
+
+        // Setting 2D override invalidates RAM + disk across BOTH u0 and u10
+        assertEquals(
+            IconPackMutationResult.Committed,
+            repo.setAppOverride(comp, AppIconOverride.CustomPackDrawable(packPkg, "ic_slack_alt")),
+        )
+        assertNull(repo.peekMemoryIcon(pkg, act, userId = 0))
+        assertNull(repo.peekMemoryIcon(pkg, act, userId = 10))
+        val icacheFilesAfterSet = diskDir.listFiles { _, name -> name.endsWith(".icache") }?.toList().orEmpty()
+        assertTrue(icacheFilesAfterSet.isEmpty())
+
+        assertEquals("pack_slack_alt", repo.resolveAppIcon(pkg, act, userId = 0)?.bitmap?.label)
+        assertEquals("badged_pack_slack_alt_u10", repo.resolveAppIcon(pkg, act, userId = 10)?.bitmap?.label)
+
+        // Uninstalling u10 with retainOverrides=true clears ONLY u10 RAM+disk while preserving u0 cache & 2D override!
+        repo.onPackageRemoved(pkg, userId = 10, retainOverrides = true)
+        assertNull(repo.peekMemoryIcon(pkg, act, userId = 10))
+        assertEquals("pack_slack_alt", repo.peekMemoryIcon(pkg, act, userId = 0)?.bitmap?.label)
+        assertTrue(comp in repo.state.value.overrides)
+        assertTrue(diskDir.listFiles { _, name -> name.startsWith(IconCacheFilenameEncoder.pkgPrefix(pkg, 10)) }.isNullOrEmpty())
+        assertFalse(diskDir.listFiles { _, name -> name.startsWith(IconCacheFilenameEncoder.pkgPrefix(pkg, 0)) }.isNullOrEmpty())
+
+        // Clearing 2D override invalidates both u0 and any known u10 caches cleanly
+        assertEquals(
+            IconPackMutationResult.Committed,
+            repo.clearAppOverride(comp),
+        )
+        assertNull(repo.peekMemoryIcon(pkg, act, userId = 0))
+        assertTrue(diskDir.listFiles { _, name -> name.endsWith(".icache") }.isNullOrEmpty())
     }
 }

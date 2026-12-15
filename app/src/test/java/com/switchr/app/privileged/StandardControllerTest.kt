@@ -336,4 +336,98 @@ class StandardControllerTest {
         )
         assertTrue(appController.launchApp("   ", AppLaunchTransitionMode.INSTANT_NONE) is LaunchAppResult.FailedSafe)
     }
+
+    @Test
+    fun launchAppPropagatesUserIdActivityAndRejectsInvalidOrMissingProfiles() {
+        data class Call(
+            val pkg: String,
+            val userId: Int,
+            val activityName: String?,
+            val flags: Int,
+            val mode: AppLaunchTransitionMode,
+        )
+
+        data class ResolvedTargetKey(
+            val pkg: String,
+            val userId: Int,
+            val activityName: String?,
+        )
+
+        val missingWorkProfile = "com.gone.work@10"
+        val calls = mutableListOf<Call>()
+        val strategy = object : AppLaunchStrategy {
+            override fun resolveLaunchTarget(packageName: String): Any? =
+                resolveLaunchTarget(packageName, 0, null)
+
+            override fun resolveLaunchTarget(
+                packageName: String,
+                userId: Int,
+                activityName: String?,
+            ): Any? {
+                if ("$packageName@$userId" == missingWorkProfile) return null
+                return ResolvedTargetKey(packageName, userId, activityName)
+            }
+
+            override fun startResolvedTarget(target: Any, flags: Int) {
+                val resolved = target as ResolvedTargetKey
+                calls += Call(resolved.pkg, resolved.userId, resolved.activityName, flags, AppLaunchTransitionMode.SYSTEM_DEFAULT)
+            }
+
+            override fun startResolvedTarget(
+                target: Any,
+                flags: Int,
+                transitionMode: AppLaunchTransitionMode,
+            ) {
+                val resolved = target as ResolvedTargetKey
+                calls += Call(resolved.pkg, resolved.userId, resolved.activityName, flags, transitionMode)
+            }
+        }
+        val controller = StandardController(strategy)
+
+        assertEquals(
+            LaunchAppResult.Launched(usedPrivilegedBypass = false),
+            controller.launchApp(
+                packageName = "com.corp.app",
+                transitionMode = AppLaunchTransitionMode.INSTANT_NONE,
+                userId = 10,
+                activityName = "com.corp.app.WorkMain",
+            ),
+        )
+        assertEquals(
+            LaunchAppResult.Launched(usedPrivilegedBypass = false),
+            controller.launchApp(
+                packageName = "org.chromium.webapk.a1",
+                transitionMode = AppLaunchTransitionMode.SYSTEM_DEFAULT,
+                userId = 0,
+                activityName = "org.chromium.webapk.shell_apk.h2o.H2OOpaqueMainActivity",
+            ),
+        )
+        assertEquals(
+            listOf(
+                Call(
+                    "com.corp.app",
+                    10,
+                    "com.corp.app.WorkMain",
+                    StandardController.LAUNCH_FLAGS or StandardController.NO_ANIMATION_FLAG,
+                    AppLaunchTransitionMode.INSTANT_NONE,
+                ),
+                Call(
+                    "org.chromium.webapk.a1",
+                    0,
+                    "org.chromium.webapk.shell_apk.h2o.H2OOpaqueMainActivity",
+                    StandardController.LAUNCH_FLAGS,
+                    AppLaunchTransitionMode.SYSTEM_DEFAULT,
+                ),
+            ),
+            calls,
+        )
+
+        val invalidUid = controller.launchApp("com.corp.app", AppLaunchTransitionMode.SYSTEM_DEFAULT, userId = -1)
+        assertEquals(LaunchAppResult.FailedSafe("com.corp.app", "invalid_user_id"), invalidUid)
+
+        assertEquals(
+            LaunchAppResult.NotFound("com.gone.work"),
+            controller.launchApp("com.gone.work", AppLaunchTransitionMode.SYSTEM_DEFAULT, userId = 10),
+        )
+    }
 }

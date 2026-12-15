@@ -1,5 +1,7 @@
 package com.switchr.app.privileged
 
+import com.switchr.app.model.AppProfileKey
+
 sealed interface PrivilegedCapabilityState {
     data object StandardOnly : PrivilegedCapabilityState
     data object ShizukuReady : PrivilegedCapabilityState
@@ -25,14 +27,27 @@ class RunningTasksSnapshot private constructor(
     val topTaskPackage: String?,
     val capturedAtUptimeMs: Long,
     val isTopTaskVisible: Boolean,
+    val runningApps: Set<AppProfileKey>,
+    val taskIdsByApp: Map<AppProfileKey, Int>,
+    val topTaskUserId: Int,
+    val topTaskIsWebApkHost: Boolean,
 ) {
+    val topTaskApp: AppProfileKey? =
+        topTaskPackage?.let { AppProfileKey(it, topTaskUserId) }
+
     init {
         require(capturedAtUptimeMs >= 0L) {
             "capturedAtUptimeMs ($capturedAtUptimeMs) must be >= 0"
         }
+        require(topTaskUserId >= 0) {
+            "topTaskUserId ($topTaskUserId) must be >= 0"
+        }
         for ((pkg, tid) in taskIdsByPackage) {
             require(pkg.isNotBlank()) { "taskIdsByPackage key must not be blank" }
             require(tid >= 0) { "taskId ($tid) for '$pkg' must be >= 0" }
+        }
+        for ((app, tid) in taskIdsByApp) {
+            require(tid >= 0) { "taskId ($tid) for '${app.toDiagnosticToken()}' must be >= 0" }
         }
     }
 
@@ -43,13 +58,47 @@ class RunningTasksSnapshot private constructor(
         capturedAtUptimeMs: Long = this.capturedAtUptimeMs,
         isTopTaskVisible: Boolean =
             if (topTaskPackage != null && this.topTaskPackage == null) true else this.isTopTaskVisible,
-    ): RunningTasksSnapshot = invoke(
-        runningPackages = runningPackages,
-        taskIdsByPackage = taskIdsByPackage,
-        topTaskPackage = topTaskPackage,
-        capturedAtUptimeMs = capturedAtUptimeMs,
-        isTopTaskVisible = isTopTaskVisible,
-    )
+        runningApps: Set<AppProfileKey> = this.runningApps,
+        taskIdsByApp: Map<AppProfileKey, Int> = this.taskIdsByApp,
+        topTaskUserId: Int = this.topTaskUserId,
+        topTaskIsWebApkHost: Boolean = this.topTaskIsWebApkHost,
+    ): RunningTasksSnapshot {
+        val nextRunningApps = if (runningApps == this.runningApps && runningPackages != this.runningPackages) {
+            runningPackages.mapNotNullTo(LinkedHashSet()) { raw ->
+                val t = raw.trim()
+                if (t.isNotEmpty() && !t.contains('@') && t.none(Char::isWhitespace)) {
+                    AppProfileKey(t, AppProfileKey.PERSONAL_USER_ID)
+                } else {
+                    null
+                }
+            }
+        } else {
+            runningApps
+        }
+        val nextTaskIdsByApp = if (taskIdsByApp == this.taskIdsByApp && taskIdsByPackage != this.taskIdsByPackage) {
+            buildMap {
+                for ((rawPkg, tid) in taskIdsByPackage) {
+                    val t = rawPkg.trim()
+                    if (t.isNotEmpty() && !t.contains('@') && t.none(Char::isWhitespace) && tid >= 0) {
+                        put(AppProfileKey(t, AppProfileKey.PERSONAL_USER_ID), tid)
+                    }
+                }
+            }
+        } else {
+            taskIdsByApp
+        }
+        return invoke(
+            runningPackages = if (runningApps != this.runningApps && runningPackages == this.runningPackages) emptySet() else runningPackages,
+            taskIdsByPackage = if (taskIdsByApp != this.taskIdsByApp && taskIdsByPackage == this.taskIdsByPackage) emptyMap() else taskIdsByPackage,
+            topTaskPackage = topTaskPackage,
+            capturedAtUptimeMs = capturedAtUptimeMs,
+            isTopTaskVisible = isTopTaskVisible,
+            runningApps = nextRunningApps,
+            taskIdsByApp = nextTaskIdsByApp,
+            topTaskUserId = topTaskUserId,
+            topTaskIsWebApkHost = topTaskIsWebApkHost,
+        )
+    }
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -58,7 +107,11 @@ class RunningTasksSnapshot private constructor(
             taskIdsByPackage == other.taskIdsByPackage &&
             topTaskPackage == other.topTaskPackage &&
             capturedAtUptimeMs == other.capturedAtUptimeMs &&
-            isTopTaskVisible == other.isTopTaskVisible
+            isTopTaskVisible == other.isTopTaskVisible &&
+            runningApps == other.runningApps &&
+            taskIdsByApp == other.taskIdsByApp &&
+            topTaskUserId == other.topTaskUserId &&
+            topTaskIsWebApkHost == other.topTaskIsWebApkHost
     }
 
     override fun hashCode(): Int {
@@ -67,13 +120,18 @@ class RunningTasksSnapshot private constructor(
         result = 31 * result + (topTaskPackage?.hashCode() ?: 0)
         result = 31 * result + capturedAtUptimeMs.hashCode()
         result = 31 * result + isTopTaskVisible.hashCode()
+        result = 31 * result + runningApps.hashCode()
+        result = 31 * result + taskIdsByApp.hashCode()
+        result = 31 * result + topTaskUserId
+        result = 31 * result + topTaskIsWebApkHost.hashCode()
         return result
     }
 
     override fun toString(): String =
         "RunningTasksSnapshot(runningPackages=$runningPackages, taskIdsByPackage=$taskIdsByPackage, " +
-            "topTaskPackage=$topTaskPackage, capturedAtUptimeMs=$capturedAtUptimeMs, " +
-            "isTopTaskVisible=$isTopTaskVisible)"
+            "topTaskPackage=$topTaskPackage, topTaskUserId=$topTaskUserId, " +
+            "topTaskIsWebApkHost=$topTaskIsWebApkHost, capturedAtUptimeMs=$capturedAtUptimeMs, " +
+            "isTopTaskVisible=$isTopTaskVisible, runningApps=$runningApps, taskIdsByApp=$taskIdsByApp)"
 
     companion object {
         operator fun invoke(
@@ -82,27 +140,59 @@ class RunningTasksSnapshot private constructor(
             topTaskPackage: String? = null,
             capturedAtUptimeMs: Long = 0L,
             isTopTaskVisible: Boolean = topTaskPackage?.trim()?.isNotEmpty() == true,
+            runningApps: Set<AppProfileKey> = emptySet(),
+            taskIdsByApp: Map<AppProfileKey, Int> = emptyMap(),
+            topTaskUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+            topTaskIsWebApkHost: Boolean = false,
         ): RunningTasksSnapshot {
-            val normalizedPkgs = LinkedHashSet<String>(runningPackages.size)
+            require(topTaskUserId >= 0) { "topTaskUserId ($topTaskUserId) must be >= 0" }
+            val normalizedPkgs = LinkedHashSet<String>(runningPackages.size + runningApps.size)
+            val normalizedApps = LinkedHashSet<AppProfileKey>(runningApps.size + runningPackages.size)
             for (raw in runningPackages) {
                 val t = raw.trim()
-                if (t.isNotEmpty()) normalizedPkgs.add(t)
+                if (t.isNotEmpty()) {
+                    normalizedPkgs.add(t)
+                    if (!t.contains('@') && t.none(Char::isWhitespace)) {
+                        normalizedApps.add(AppProfileKey(t, AppProfileKey.PERSONAL_USER_ID))
+                    }
+                }
             }
-            val normalizedTasks = LinkedHashMap<String, Int>(taskIdsByPackage.size)
+            for (app in runningApps) {
+                normalizedApps.add(app)
+                normalizedPkgs.add(app.packageName)
+            }
+
+            val normalizedTasks = LinkedHashMap<String, Int>(taskIdsByPackage.size + taskIdsByApp.size)
+            val normalizedAppTasks = LinkedHashMap<AppProfileKey, Int>(taskIdsByApp.size + taskIdsByPackage.size)
             for ((rawPkg, tid) in taskIdsByPackage) {
                 val t = rawPkg.trim()
                 require(t.isNotEmpty()) { "taskIdsByPackage key must not be blank" }
                 require(tid >= 0) { "taskId ($tid) must be >= 0" }
                 normalizedTasks[t] = tid
+                if (!t.contains('@') && t.none(Char::isWhitespace)) {
+                    normalizedAppTasks[AppProfileKey(t, AppProfileKey.PERSONAL_USER_ID)] = tid
+                }
+            }
+            for ((app, tid) in taskIdsByApp) {
+                require(tid >= 0) { "taskId ($tid) must be >= 0" }
+                normalizedAppTasks[app] = tid
+                if (app.userId == AppProfileKey.PERSONAL_USER_ID || app.packageName !in normalizedTasks) {
+                    normalizedTasks[app.packageName] = tid
+                }
             }
             val normalizedTop = topTaskPackage?.trim()?.takeIf { it.isNotEmpty() }
             val effectiveTopVisible = normalizedTop != null && isTopTaskVisible
+            val effectiveTopUid = if (normalizedTop != null) topTaskUserId else AppProfileKey.PERSONAL_USER_ID
             return RunningTasksSnapshot(
                 runningPackages = java.util.Set.copyOf(normalizedPkgs),
                 taskIdsByPackage = java.util.Map.copyOf(normalizedTasks),
                 topTaskPackage = normalizedTop,
                 capturedAtUptimeMs = capturedAtUptimeMs,
                 isTopTaskVisible = effectiveTopVisible,
+                runningApps = java.util.Set.copyOf(normalizedApps),
+                taskIdsByApp = java.util.Map.copyOf(normalizedAppTasks),
+                topTaskUserId = effectiveTopUid,
+                topTaskIsWebApkHost = normalizedTop != null && topTaskIsWebApkHost,
             )
         }
     }
@@ -214,12 +304,26 @@ interface PrivilegedController {
         transitionMode: AppLaunchTransitionMode,
     ): LaunchAppResult = launchApp(packageName)
 
+    fun launchApp(
+        packageName: String,
+        transitionMode: AppLaunchTransitionMode,
+        userId: Int,
+        activityName: String? = null,
+    ): LaunchAppResult = launchApp(packageName, transitionMode)
+
     fun launchAppAdjacent(packageName: String): LaunchAppResult
 
     fun launchAppAdjacent(
         packageName: String,
         transitionMode: AppLaunchTransitionMode,
     ): LaunchAppResult = launchAppAdjacent(packageName)
+
+    fun launchAppAdjacent(
+        packageName: String,
+        transitionMode: AppLaunchTransitionMode,
+        userId: Int,
+        activityName: String? = null,
+    ): LaunchAppResult = launchAppAdjacent(packageName, transitionMode)
 
     fun notifyForegroundIsHome(isHome: Boolean, uptimeMs: Long) {}
 
@@ -233,6 +337,12 @@ interface PrivilegedController {
     fun invalidateRunningTasksCache() {}
 
     fun closeApp(packageName: String, taskId: Int? = null): CloseAppResult
+
+    fun closeApp(
+        packageName: String,
+        taskId: Int? = null,
+        userId: Int,
+    ): CloseAppResult = closeApp(packageName, taskId)
 
     fun querySystemBackGestureState(): SystemBackGestureState = SystemBackGestureState()
 

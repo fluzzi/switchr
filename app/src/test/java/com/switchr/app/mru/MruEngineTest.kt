@@ -2,7 +2,9 @@
 
 package com.switchr.app.mru
 
+import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.EdgeSide
+import com.switchr.app.model.WebApkIdentityResolver
 import com.switchr.app.privileged.CloseAppResult
 import com.switchr.app.privileged.LaunchAppResult
 import com.switchr.app.privileged.PrivilegedCapabilityState
@@ -1632,6 +1634,155 @@ class MruEngineTest {
         assertNull(hydrated.currentExternalForegroundPackage)
         assertEquals(listOf(app0, app1), hydrated.leftSwitcherItems.map { it.packageName })
         preEngine.close()
+        engine.close()
+    }
+
+    @Test
+    fun multiProfileAndWebApkIsolationFailsafeCodecV1CompatAndIoRollback() = runTest {
+        val slack0 = LaunchableAppInfo(
+            packageName = "com.slack",
+            activityName = "com.slack.MainActivity",
+            label = "Slack",
+            userId = 0,
+            isWorkProfile = false,
+        )
+        val slack10 = LaunchableAppInfo(
+            packageName = "com.slack",
+            activityName = "com.slack.MainActivity",
+            label = "Slack (Work)",
+            userId = 10,
+            isWorkProfile = true,
+        )
+        val pwa = LaunchableAppInfo(
+            packageName = "org.chromium.webapk.a1b2c3",
+            activityName = "org.chromium.webapk.shell_apk.h2o.H2OOpaqueMainActivity",
+            label = "PWA Docs",
+            userId = 0,
+            isWorkProfile = false,
+        )
+        val chrome = appInfo("com.android.chrome", "Chrome")
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val multiCatalog = CatalogSnapshot.fromApps(listOf(slack0, slack10, pwa, chrome), isAuthoritative = true)
+        assertEquals(slack10, multiCatalog.find(AppProfileKey("com.slack", 10)))
+        assertNull(multiCatalog.findUniqueForPackageOrNull("com.slack"))
+        assertEquals(pwa, multiCatalog.uniqueInstalledWebApkOrNull())
+
+        // 1. Legacy v1 3-field MRU & 3/4-field Pinned decode cleanly as userId = 0, while v2 round-trips u10
+        val v1MruRaw = "Y29tLnNsYWNr:Y29tLnNsYWNrLk1haW5BY3Rpdml0eQ:1500"
+        assertEquals(
+            listOf(MruEntry("com.slack", "com.slack.MainActivity", 1500L, userId = 0)),
+            MruPreferencesCodec.decodeMruEntries(v1MruRaw),
+        )
+        val v2Entries = listOf(
+            MruEntry("com.slack", "com.slack.MainActivity", 3000L, userId = 10),
+            MruEntry("com.slack", "com.slack.MainActivity", 2000L, userId = 0),
+        )
+        assertEquals(v2Entries, MruPreferencesCodec.decodeMruEntries(MruPreferencesCodec.encodeMruEntries(v2Entries)))
+
+        val crossPin = PinnedItemSpec(
+            packageName = "com.slack",
+            secondaryPackageName = "com.slack",
+            activityName = "com.slack.MainActivity",
+            userId = 0,
+            secondaryUserId = 10,
+        )
+        assertEquals(
+            listOf(crossPin),
+            MruPreferencesCodec.decodePinnedList(MruPreferencesCodec.encodePinnedList(listOf(crossPin))),
+        )
+        assertEquals(
+            listOf(PinnedItemSpec("com.slack", activityName = "com.slack.MainActivity", userId = 10)),
+            MruPreferencesCodec.decodePinnedList("Y29tLnNsYWNr::Y29tLnNsYWNrLk1haW5BY3Rpdml0eQ:10"),
+        )
+
+        // 2. Blacklist/5A/Failsafe MRU/ForceClose/Uninstall isolation between (com.slack, 0) and (com.slack, 10)
+        var nowEpoch = 10_000L
+        val store = FakePersistenceStore(
+            MruPersistedState(
+                mruEntries = listOf(
+                    MruEntry("com.slack", "com.slack.MainActivity", 9_000L, userId = 10),
+                    MruEntry("com.slack", "com.slack.MainActivity", 8_000L, userId = 0),
+                ),
+            ),
+        )
+        val usageGateway = FakeUsageStatsGateway(
+            permissionState = UsageStatsPermissionState.GRANTED,
+            events = listOf(
+                UsageResumeEvent("com.slack", timestampEpochMs = 8_500L),
+                UsageResumeEvent(pwa.packageName, timestampEpochMs = 9_500L),
+            ),
+        )
+        val engine = MruEngine(
+            ownPackageName = "com.switchr.app",
+            catalog = FakeCatalog(multiCatalog),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(packages = setOf(homePkg)),
+            usageStatsGateway = usageGateway,
+            persistence = store,
+            clock = MruClock { nowEpoch },
+            engineScope = backgroundScope,
+        )
+        engine.hydrate()
+        // Bootstrap UsageStats did not wipe existing u10 entry, preserved chronological order, and attributed WebAPK foreground
+        assertEquals(
+            listOf(
+                AppProfileKey(pwa.packageName, 0),
+                AppProfileKey("com.slack", 10),
+                AppProfileKey("com.slack", 0),
+            ),
+            engine.state.value.mruHistory.map { it.profileKey },
+        )
+        assertEquals(AppProfileKey(pwa.packageName, 0), engine.state.value.currentExternalForegroundApp)
+        assertEquals(AppProfileKey(pwa.packageName, 0), engine.resolveRecentWebApkFromUsageStats())
+
+        // Blacklisting com.slack@10 blocks only u10 and preserves u0 + PWA (with active foreground PWA demoted to end by failsafe)
+        assertEquals(MruMutationResult.Committed, engine.setPackageBlacklisted("com.slack", true, userId = 10))
+        assertEquals(
+            listOf(AppProfileKey("com.slack", 0), AppProfileKey(pwa.packageName, 0)),
+            engine.state.value.leftSwitcherItems.map { it.primaryProfileKey },
+        )
+        assertEquals(MruMutationResult.Committed, engine.setPackageBlacklisted("com.slack", false, userId = 10))
+
+        // 5A exclusion is isolated by userId
+        assertEquals(
+            MruMutationResult.Committed,
+            engine.setEdgeExclusion("com.slack", EdgeExclusionMode.LEFT_ONLY, userId = 10),
+        )
+        assertEquals(EdgeExclusionMode.LEFT_ONLY, engine.exclusionForApp("com.slack", 10))
+        assertEquals(EdgeExclusionMode.NONE, engine.exclusionForApp("com.slack", 0))
+        assertEquals(EdgeExclusionMode.LEFT_ONLY, engine.state.value.edgeExclusions["com.slack@10"])
+
+        // Failsafe MRU when (com.slack, 0) is active in foreground keeps (com.slack, 10) first!
+        nowEpoch = 10_500L
+        engine.recordWindowStateChanged(
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 4,
+            eventPackageName = "com.slack",
+            eventUserId = 10,
+        )
+        nowEpoch = 11_000L
+        engine.recordWindowStateChanged(
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 5,
+            eventPackageName = "com.slack",
+            eventUserId = 0,
+        )
+        assertEquals(AppProfileKey("com.slack", 10), engine.state.value.quickSwitchTarget?.primaryProfileKey)
+
+        // IOException rollback leaves memory/StateFlow unchanged
+        store.writeStateError = IOException("disk_full")
+        val failedPin = engine.pinApp(PinnedSetSlot.SHARED, "com.slack", userId = 10)
+        assertTrue(failedPin is MruMutationResult.PersistenceFailed)
+        assertTrue(engine.state.value.pinnedApps.sharedPinned.isEmpty())
+        store.writeStateError = null
+
+        // onAppForceClosed and onPackageRemoved for u10 preserve (com.slack, 0)
+        assertEquals(MruMutationResult.Committed, engine.pinApp(PinnedSetSlot.SHARED, "com.slack", userId = 0))
+        assertEquals(MruMutationResult.Committed, engine.pinApp(PinnedSetSlot.SHARED, "com.slack", userId = 10))
+        engine.onAppForceClosed("com.slack", userId = 10)
+        assertTrue(engine.state.value.pinnedApps.sharedPinned.any { it.primaryProfileKey == AppProfileKey("com.slack", 10) })
+        engine.onPackageRemoved("com.slack", userId = 10)
+        assertEquals(listOf(AppProfileKey("com.slack", 0)), engine.state.value.pinnedApps.sharedPinned.map { it.primaryProfileKey })
         engine.close()
     }
 }

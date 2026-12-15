@@ -1,5 +1,7 @@
 package com.switchr.app.iconpack
 
+import com.switchr.app.model.AppProfileKey
+
 val ICON_PACK_QUERY_TOKENS: List<String> = java.util.List.of(
     "org.adw.launcher.THEMES",
     "com.novalauncher.THEME",
@@ -466,7 +468,12 @@ data class MonochromePalette(
 data class IconResolveRequest(
     val packageName: String,
     val activityName: String? = null,
-)
+    val userId: Int = AppProfileKey.PERSONAL_USER_ID,
+) {
+    init {
+        require(userId >= 0) { "userId must be >= 0" }
+    }
+}
 
 class PrewarmStructuralKey private constructor(
     val targets: Set<IconResolveRequest>,
@@ -577,6 +584,7 @@ class IconPackRuntimeSnapshot private constructor(
     val cacheMetrics: IconCacheMetrics,
     val generation: Long,
     val activeMonochromePalette: MonochromePalette?,
+    val resolvedAccentsByApp: Map<AppProfileKey, Int>,
 ) {
     fun copy(
         isHydrated: Boolean = this.isHydrated,
@@ -598,6 +606,7 @@ class IconPackRuntimeSnapshot private constructor(
         cacheMetrics: IconCacheMetrics = this.cacheMetrics,
         generation: Long = this.generation,
         activeMonochromePalette: MonochromePalette? = this.activeMonochromePalette,
+        resolvedAccentsByApp: Map<AppProfileKey, Int> = this.resolvedAccentsByApp,
     ): IconPackRuntimeSnapshot = invoke(
         isHydrated = isHydrated,
         isPersistenceDegraded = isPersistenceDegraded,
@@ -618,6 +627,7 @@ class IconPackRuntimeSnapshot private constructor(
         cacheMetrics = cacheMetrics,
         generation = generation,
         activeMonochromePalette = activeMonochromePalette,
+        resolvedAccentsByApp = resolvedAccentsByApp,
     )
 
     override fun equals(other: Any?): Boolean {
@@ -639,6 +649,7 @@ class IconPackRuntimeSnapshot private constructor(
             searchableDrawableCount == other.searchableDrawableCount &&
             overrides == other.overrides &&
             resolvedAccentsByPackage == other.resolvedAccentsByPackage &&
+            resolvedAccentsByApp == other.resolvedAccentsByApp &&
             cacheMetrics == other.cacheMetrics &&
             generation == other.generation &&
             activeMonochromePalette == other.activeMonochromePalette
@@ -661,6 +672,7 @@ class IconPackRuntimeSnapshot private constructor(
         result = 31 * result + searchableDrawableCount
         result = 31 * result + overrides.hashCode()
         result = 31 * result + resolvedAccentsByPackage.hashCode()
+        result = 31 * result + resolvedAccentsByApp.hashCode()
         result = 31 * result + cacheMetrics.hashCode()
         result = 31 * result + generation.hashCode()
         result = 31 * result + (activeMonochromePalette?.hashCode() ?: 0)
@@ -670,7 +682,7 @@ class IconPackRuntimeSnapshot private constructor(
     override fun toString(): String =
         "IconPackRuntimeSnapshot(isHydrated=$isHydrated, activePack=$activePackPackageName, " +
             "installedPacks=${installedPacks.size}, overrides=${overrides.size}, " +
-            "accents=${resolvedAccentsByPackage.size}, palette=${activeMonochromePalette?.cacheToken}, " +
+            "accents=${resolvedAccentsByApp.size}, palette=${activeMonochromePalette?.cacheToken}, " +
             "generation=$generation)"
 
     companion object {
@@ -694,6 +706,7 @@ class IconPackRuntimeSnapshot private constructor(
             cacheMetrics: IconCacheMetrics = IconCacheMetrics(),
             generation: Long = 0L,
             activeMonochromePalette: MonochromePalette? = null,
+            resolvedAccentsByApp: Map<AppProfileKey, Int> = emptyMap(),
         ): IconPackRuntimeSnapshot = IconPackRuntimeSnapshot(
             isHydrated = isHydrated,
             isPersistenceDegraded = isPersistenceDegraded,
@@ -714,6 +727,7 @@ class IconPackRuntimeSnapshot private constructor(
             cacheMetrics = cacheMetrics,
             generation = generation,
             activeMonochromePalette = activeMonochromePalette,
+            resolvedAccentsByApp = java.util.Map.copyOf(resolvedAccentsByApp),
         )
     }
 }

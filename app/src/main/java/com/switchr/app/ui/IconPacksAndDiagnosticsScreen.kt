@@ -29,6 +29,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
 import androidx.compose.material3.Card
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -276,7 +277,7 @@ fun IconPacksAndDiagnosticsScreen(
                 }
             }
         } else {
-            items(filteredApps, key = { it.packageName }) { app ->
+            items(filteredApps, key = { it.profileKey.toStorageKey() }) { app ->
                 val resolvedComponent = remember(app, iconPackState.overrides) {
                     resolveComponentForApp(app, iconPackState.overrides)
                 }
@@ -546,6 +547,7 @@ fun IconPacksAndDiagnosticsScreen(
                                         if (iconPackRepository.peekMemoryIcon(
                                                 app.packageName,
                                                 app.activityName,
+                                                app.userId,
                                             ) != null
                                         ) {
                                             ramHits++
@@ -903,20 +905,32 @@ private fun OverrideAppRowCard(
     onForceSystem: (NormalizedComponent) -> Unit,
     onClear: (NormalizedComponent) -> Unit,
 ) {
-    val cachedInitial = remember(app.packageName, app.activityName, iconPackState.generation, cacheNonce) {
-        iconPackRepository.peekMemoryIcon(app.packageName, app.activityName)
+    val cachedInitial = remember(
+        app.packageName,
+        app.activityName,
+        app.userId,
+        iconPackState.generation,
+        cacheNonce,
+    ) {
+        iconPackRepository.peekMemoryIcon(app.packageName, app.activityName, app.userId)
     }
     val resolvedIcon by produceState<CachedAppIcon<Bitmap>?>(
         initialValue = cachedInitial,
         app.packageName,
         app.activityName,
+        app.userId,
         iconPackState.generation,
         cacheNonce,
     ) {
-        value = cachedInitial ?: iconPackRepository.resolveAppIcon(app.packageName, app.activityName)
+        value = cachedInitial ?: iconPackRepository.resolveAppIcon(
+            app.packageName,
+            app.activityName,
+            app.userId,
+        )
     }
 
     val accentArgb = resolvedIcon?.accentColorArgb
+        ?: iconPackState.resolvedAccentsByApp[app.profileKey]
         ?: iconPackState.resolvedAccentsByPackage[app.packageName]
     val accentHex = accentArgb?.let { String.format(Locale.US, "#%08X", it) } ?: noneLabel
     val originLabel = resolvedIcon?.resolutionOrigin?.name ?: noneLabel
@@ -970,13 +984,30 @@ private fun OverrideAppRowCard(
                 }
                 Spacer(modifier = Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = app.label,
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = app.label,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (app.isWorkProfile) {
+                            Badge(
+                                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.apps_work_profile_badge),
+                                    modifier = Modifier.padding(horizontal = 4.dp),
+                                )
+                            }
+                        }
+                    }
                     Text(
                         text = statusText,
                         style = MaterialTheme.typography.labelSmall,

@@ -1,5 +1,7 @@
 package com.switchr.app.iconpack
 
+import com.switchr.app.model.AppProfileKey
+
 import java.time.LocalDate
 import java.util.Locale
 
@@ -103,6 +105,24 @@ interface SystemAppIconGateway<TBitmap> {
         preferMonochrome: Boolean,
         monochromePalette: MonochromePalette? = null,
     ): RawBitmapData<TBitmap>?
+
+    fun loadSystemAppIcon(
+        packageName: String,
+        activityName: String?,
+        targetSizePx: Int,
+        preferMonochrome: Boolean,
+        monochromePalette: MonochromePalette? = null,
+        userId: Int,
+    ): RawBitmapData<TBitmap>? = if (userId == AppProfileKey.PERSONAL_USER_ID) {
+        loadSystemAppIcon(packageName, activityName, targetSizePx, preferMonochrome, monochromePalette)
+    } else {
+        null
+    }
+
+    fun applyUserBadgeIfNeeded(
+        raw: RawBitmapData<TBitmap>,
+        userId: Int,
+    ): RawBitmapData<TBitmap> = raw
 }
 
 interface IconPackPersistenceStore {
@@ -126,6 +146,15 @@ interface IconDiskCachePort<TBitmap> {
     fun remove(key: IconCacheKey)
 
     fun invalidateByPackagePrefix(packageName: String)
+
+    fun invalidateByPackagePrefix(
+        packageName: String,
+        userId: Int,
+    ) {
+        if (userId == AppProfileKey.PERSONAL_USER_ID) {
+            invalidateByPackagePrefix(packageName)
+        }
+    }
 
     fun invalidateAll()
 

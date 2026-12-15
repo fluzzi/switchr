@@ -598,4 +598,43 @@ class SettingsModelsAndLogicTest {
             ),
         )
     }
+
+    @Test
+    fun appsCatalogFilterAndPreviewPropagateWorkProfileStorageKeysAndSwipeDownThreshold() {
+        val slack0 = LaunchableAppInfo(packageName = "com.slack", label = "Slack", userId = 0, isWorkProfile = false)
+        val slack10 = LaunchableAppInfo(packageName = "com.slack", label = "Slack", userId = 10, isWorkProfile = true)
+
+        val rows = AppsCatalogFilter.buildExclusionAndBlacklistRows(
+            launchableApps = listOf(slack0, slack10),
+            blacklistedPackages = setOf("com.slack@10", "com.deleted@10"),
+            edgeExclusions = mapOf("com.slack" to EdgeExclusionMode.LEFT_ONLY),
+        )
+        assertEquals(3, rows.size)
+        val personalRow = rows.first { it.packageName == "com.slack" && it.userId == 0 }
+        val workRow = rows.first { it.packageName == "com.slack" && it.userId == 10 }
+        val orphanWorkRow = rows.first { it.packageName == "com.deleted" }
+
+        assertFalse(personalRow.isWorkProfile)
+        assertFalse(personalRow.isBlacklisted)
+        assertEquals(EdgeExclusionMode.LEFT_ONLY, personalRow.edgeExclusion)
+        assertEquals("com.slack", personalRow.storageKey)
+
+        assertTrue(workRow.isWorkProfile)
+        assertTrue(workRow.isBlacklisted)
+        assertEquals(EdgeExclusionMode.NONE, workRow.edgeExclusion)
+        assertEquals("com.slack@10", workRow.storageKey)
+
+        assertFalse(orphanWorkRow.isInstalled)
+        assertTrue(orphanWorkRow.isWorkProfile)
+        assertTrue(orphanWorkRow.isBlacklisted)
+        assertEquals(10, orphanWorkRow.userId)
+
+        val customDownCfg = SwitcherConfig(swipeDownThresholdDp = 188f)
+        val preview = SwitcherLivePreviewModel.build(
+            config = customDownCfg,
+            capability = PrivilegedCapabilityState.StandardOnly,
+            mruSnapshot = MruRuntimeSnapshot(),
+        )
+        assertEquals(188f, preview.swipeDownThresholdDp, 0.0001f)
+    }
 }

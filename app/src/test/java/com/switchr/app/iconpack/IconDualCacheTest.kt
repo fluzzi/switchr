@@ -334,4 +334,44 @@ class IconDualCacheTest {
         assertEquals("light", diskCache.read(lightKey)?.bitmap?.id)
         assertEquals("dark", diskCache.read(darkKey)?.bitmap?.id)
     }
+
+    @Test
+    fun workProfileKeysAndSha256PrefixesAreDisjointAndIsolateDiskInvalidation() {
+        val personal = sampleKey(pkg = "com.foo", act = "com.foo.Main").copy(userId = 0)
+        val work = personal.copy(userId = 10)
+        val underscorePkg = sampleKey(pkg = "com.foo_bar", act = "com.foo_bar.Main").copy(userId = 0)
+
+        assertFalse(personal.canonicalString().contains("4:u="))
+        assertTrue(work.canonicalString().endsWith("|4:u=10|"))
+        assertNotEquals(personal.canonicalString(), work.canonicalString())
+
+        val prefixPersonal = IconCacheFilenameEncoder.pkgPrefix("com.foo", 0)
+        val prefixWork = IconCacheFilenameEncoder.pkgPrefix("com.foo", 10)
+        val prefixUnderscore = IconCacheFilenameEncoder.pkgPrefix("com.foo_bar", 0)
+        assertTrue(prefixPersonal.endsWith("_") && prefixPersonal.length == 17)
+        assertEquals(3, setOf(prefixPersonal, prefixWork, prefixUnderscore).size)
+        assertTrue(IconCacheFilenameEncoder.encodeFilename(personal).startsWith(prefixPersonal))
+        assertTrue(IconCacheFilenameEncoder.encodeFilename(work).startsWith(prefixWork))
+        assertTrue(IconCacheFilenameEncoder.encodeFilename(underscorePkg).startsWith(prefixUnderscore))
+
+        val cacheDir = File(tempFolder.root, "profile_disk_isolation")
+        val diskCache = FileIconDiskCache(cacheDir, StubCodec())
+        diskCache.write(
+            personal,
+            CachedAppIcon(StubBitmap("foo_u0"), 0xFF111111.toInt(), IconResolutionOrigin.SYSTEM_FALLBACK, CacheHitTier.COLD_COMPUTED, false, 64, 64),
+        )
+        diskCache.write(
+            work,
+            CachedAppIcon(StubBitmap("foo_u10"), 0xFF222222.toInt(), IconResolutionOrigin.SYSTEM_FALLBACK, CacheHitTier.COLD_COMPUTED, false, 64, 64),
+        )
+        diskCache.write(
+            underscorePkg,
+            CachedAppIcon(StubBitmap("foobar_u0"), 0xFF333333.toInt(), IconResolutionOrigin.SYSTEM_FALLBACK, CacheHitTier.COLD_COMPUTED, false, 64, 64),
+        )
+
+        diskCache.invalidateByPackagePrefix("com.foo", userId = 0)
+        assertNull(diskCache.read(personal))
+        assertEquals("foo_u10", diskCache.read(work)?.bitmap?.id)
+        assertEquals("foobar_u0", diskCache.read(underscorePkg)?.bitmap?.id)
+    }
 }

@@ -67,6 +67,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.switchr.app.R
 import com.switchr.app.iconpack.IconPackRepository
+import com.switchr.app.model.AppProfileKey
 import com.switchr.app.mru.LaunchableAppInfo
 import com.switchr.app.mru.MruRuntimeSnapshot
 import com.switchr.app.mru.PinnedItemSpec
@@ -85,13 +86,13 @@ fun AppsManagementScreen(
     mruSnapshot: MruRuntimeSnapshot,
     iconPackRepository: IconPackRepository<Bitmap>,
     iconPackGeneration: Long,
-    onPinApp: (PinnedSetSlot, String, String?) -> Unit,
+    onPinApp: (PinnedSetSlot, String, String?, Int) -> Unit,
     onUnpinApp: (PinnedSetSlot, PinnedItemSpec) -> Unit,
     onReorderPinnedSlot: (PinnedSetSlot, Int, Int) -> Unit,
     onReplacePinnedSlot: suspend (PinnedSetSlot, List<PinnedItemSpec>) -> Boolean,
     onSetPinnedSetBinding: (PinnedSetBinding) -> Unit,
-    onSetBlacklisted: (String, Boolean) -> Unit,
-    onSetEdgeExclusion: (String, EdgeExclusionMode) -> Unit,
+    onSetBlacklisted: (String, Int, Boolean) -> Unit,
+    onSetEdgeExclusion: (String, Int, EdgeExclusionMode) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var activeSubTab by remember { mutableStateOf(AppsSubTab.PINNED) }
@@ -108,8 +109,8 @@ fun AppsManagementScreen(
     var exclusionsQuery by remember { mutableStateOf("") }
     var exclusionsFilter by remember { mutableStateOf(ExclusionFilterChip.ALL) }
 
-    val appsByPkg = remember(mruSnapshot.launchableApps) {
-        mruSnapshot.launchableApps.associateBy { it.packageName }
+    val appsByKey = remember(mruSnapshot.launchableApps) {
+        mruSnapshot.launchableApps.associateBy { it.profileKey }
     }
 
     val effectiveSlot = if (mruSnapshot.pinnedSetBinding == PinnedSetBinding.SHARED) {
@@ -320,8 +321,8 @@ fun AppsManagementScreen(
                         ) {
                             displayedPinned.forEachIndexed { idx, spec ->
                                 val isDragged = idx == draggedIndex
-                                val primaryInfo = appsByPkg[spec.packageName]
-                                val secondaryInfo = spec.secondaryPackageName?.let { appsByPkg[it] }
+                                val primaryInfo = appsByKey[spec.primaryProfileKey]
+                                val secondaryInfo = spec.secondaryProfileKey?.let { appsByKey[it] }
                                 val primaryLabel = primaryInfo?.label ?: spec.packageName
                                 val rowTitle = if (secondaryInfo != null) {
                                     "$primaryLabel + ${secondaryInfo.label}"
@@ -419,6 +420,7 @@ fun AppsManagementScreen(
                                             iconPackRepository = iconPackRepository,
                                             iconPackGeneration = iconPackGeneration,
                                             size = 38.dp,
+                                            userId = spec.userId,
                                         )
 
                                         Spacer(modifier = Modifier.width(10.dp))
@@ -436,6 +438,17 @@ fun AppsManagementScreen(
                                                     overflow = TextOverflow.Ellipsis,
                                                     modifier = Modifier.weight(1f, fill = false),
                                                 )
+                                                if (spec.userId != AppProfileKey.PERSONAL_USER_ID || primaryInfo?.isWorkProfile == true) {
+                                                    Badge(
+                                                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                    ) {
+                                                        Text(
+                                                            text = stringResource(R.string.apps_work_profile_badge),
+                                                            modifier = Modifier.padding(horizontal = 4.dp),
+                                                        )
+                                                    }
+                                                }
                                                 if (spec.isAppPair) {
                                                     Badge(
                                                         containerColor = MaterialTheme.colorScheme.tertiaryContainer,
@@ -449,7 +462,7 @@ fun AppsManagementScreen(
                                                 }
                                             }
                                             Text(
-                                                text = spec.packageName,
+                                                text = spec.primaryProfileKey.toDiagnosticToken(),
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 maxLines = 1,
@@ -549,8 +562,8 @@ fun AppsManagementScreen(
                         }
                     }
                 } else {
-                    items(exclusionRows, key = { it.packageName }) { row ->
-                        val appInfo = appsByPkg[row.packageName]
+                    items(exclusionRows, key = { it.storageKey }) { row ->
+                        val appInfo = appsByKey[row.profileKey]
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(14.dp),
@@ -572,6 +585,7 @@ fun AppsManagementScreen(
                                         iconPackRepository = iconPackRepository,
                                         iconPackGeneration = iconPackGeneration,
                                         size = 38.dp,
+                                        userId = row.userId,
                                     )
                                     Spacer(modifier = Modifier.width(10.dp))
                                     Column(modifier = Modifier.weight(1f)) {
@@ -587,6 +601,17 @@ fun AppsManagementScreen(
                                                 overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier.weight(1f, fill = false),
                                             )
+                                            if (row.isWorkProfile) {
+                                                Badge(
+                                                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                ) {
+                                                    Text(
+                                                        text = stringResource(R.string.apps_work_profile_badge),
+                                                        modifier = Modifier.padding(horizontal = 4.dp),
+                                                    )
+                                                }
+                                            }
                                             if (!row.isInstalled) {
                                                 Badge(
                                                     containerColor = MaterialTheme.colorScheme.errorContainer,
@@ -600,7 +625,7 @@ fun AppsManagementScreen(
                                             }
                                         }
                                         Text(
-                                            text = row.packageName,
+                                            text = row.profileKey.toDiagnosticToken(),
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             maxLines = 1,
@@ -621,7 +646,7 @@ fun AppsManagementScreen(
                                     Switch(
                                         checked = row.isBlacklisted,
                                         onCheckedChange = { blocked ->
-                                            onSetBlacklisted(row.packageName, blocked)
+                                            onSetBlacklisted(row.packageName, row.userId, blocked)
                                         },
                                     )
                                 }
@@ -640,7 +665,7 @@ fun AppsManagementScreen(
                                     modes.forEachIndexed { idx, (mode, label) ->
                                         SegmentedButton(
                                             selected = row.edgeExclusion == mode,
-                                            onClick = { onSetEdgeExclusion(row.packageName, mode) },
+                                            onClick = { onSetEdgeExclusion(row.packageName, row.userId, mode) },
                                             shape = SegmentedButtonDefaults.itemShape(
                                                 index = idx,
                                                 count = modes.size,
@@ -674,7 +699,7 @@ fun AppsManagementScreen(
             iconPackRepository = iconPackRepository,
             iconPackGeneration = iconPackGeneration,
             onSelect = { app ->
-                onPinApp(effectiveSlot, app.packageName, app.activityName)
+                onPinApp(effectiveSlot, app.packageName, app.activityName, app.userId)
                 showPinPicker = false
             },
             onDismiss = { showPinPicker = false },
@@ -693,12 +718,12 @@ private fun PinAppPickerDialog(
     onDismiss: () -> Unit,
 ) {
     var query by remember { mutableStateOf("") }
-    val pinnedSinglePackages = remember(alreadyPinned) {
-        alreadyPinned.filter { !it.isAppPair }.map { it.packageName }.toSet()
+    val pinnedSingleKeys = remember(alreadyPinned) {
+        alreadyPinned.filter { !it.isAppPair }.map { it.primaryProfileKey }.toSet()
     }
-    val filteredApps = remember(launchableApps, query, pinnedSinglePackages) {
+    val filteredApps = remember(launchableApps, query, pinnedSingleKeys) {
         AppsCatalogFilter.filterLaunchableApps(launchableApps, query)
-            .filter { it.packageName !in pinnedSinglePackages }
+            .filter { it.profileKey !in pinnedSingleKeys }
     }
     val slotLabel = when (slot) {
         PinnedSetSlot.SHARED -> stringResource(R.string.apps_pinned_binding_shared)
@@ -740,7 +765,7 @@ private fun PinAppPickerDialog(
                             .heightIn(max = 320.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        items(filteredApps, key = { it.packageName }) { app ->
+                        items(filteredApps, key = { it.profileKey.toStorageKey() }) { app ->
                             Surface(
                                 onClick = { onSelect(app) },
                                 shape = RoundedCornerShape(12.dp),
@@ -759,17 +784,35 @@ private fun PinAppPickerDialog(
                                         iconPackRepository = iconPackRepository,
                                         iconPackGeneration = iconPackGeneration,
                                         size = 36.dp,
+                                        userId = app.userId,
                                     )
                                     Spacer(modifier = Modifier.width(10.dp))
                                     Column(modifier = Modifier.weight(1f)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(
+                                                text = app.label,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                            )
+                                            if (app.isWorkProfile) {
+                                                Badge(
+                                                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                ) {
+                                                    Text(
+                                                        text = stringResource(R.string.apps_work_profile_badge),
+                                                        modifier = Modifier.padding(horizontal = 4.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
                                         Text(
-                                            text = app.label,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        Text(
-                                            text = app.packageName,
+                                            text = app.profileKey.toDiagnosticToken(),
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             maxLines = 1,
@@ -801,17 +844,19 @@ internal fun AppAsyncIcon(
     modifier: Modifier = Modifier,
     size: Dp = 40.dp,
     onAccentResolved: ((Int) -> Unit)? = null,
+    userId: Int = AppProfileKey.PERSONAL_USER_ID,
 ) {
-    val cached = remember(packageName, activityName, iconPackGeneration) {
-        iconPackRepository.peekMemoryIcon(packageName, activityName)
+    val cached = remember(packageName, activityName, userId, iconPackGeneration) {
+        iconPackRepository.peekMemoryIcon(packageName, activityName, userId)
     }
     val resolved by produceState(
         initialValue = cached,
         packageName,
         activityName,
+        userId,
         iconPackGeneration,
     ) {
-        value = cached ?: iconPackRepository.resolveAppIcon(packageName, activityName)
+        value = cached ?: iconPackRepository.resolveAppIcon(packageName, activityName, userId)
     }
     LaunchedEffect(resolved) {
         resolved?.accentColorArgb?.let { onAccentResolved?.invoke(it) }

@@ -1,9 +1,11 @@
 package com.switchr.app.render
 
+import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.EdgeSide
 import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.model.SwitcherMode
 import com.switchr.app.model.SwitcherRenderState
+import com.switchr.app.model.WebApkIdentityResolver
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -153,6 +155,92 @@ class SwitcherContractsTest {
         val copied = state.copy(items = copyBacking, selectedIndex = 0)
         copyBacking.clear()
         assertEquals(1, copied.items.size)
+    }
+
+    @Test
+    fun appProfileKeyWebApkResolverAndCrossProfileItemContractsHold() {
+        val personal = AppProfileKey("com.slack")
+        val work = AppProfileKey("com.slack", 10)
+        assertEquals("com.slack", personal.toStorageKey())
+        assertEquals("com.slack", personal.toDiagnosticToken())
+        assertEquals("com.slack@10", work.toStorageKey())
+        assertEquals("com.slack@u10", work.toDiagnosticToken())
+        assertEquals(personal, AppProfileKey.fromStorageKeyOrNull("com.slack"))
+        assertEquals(work, AppProfileKey.fromStorageKeyOrNull("com.slack@10"))
+        assertNull(AppProfileKey.fromStorageKeyOrNull("com.slack@-1"))
+        assertNull(AppProfileKey.fromStorageKeyOrNull("com.slack@abc"))
+        assertNull(AppProfileKey.fromStorageKeyOrNull("@10"))
+        assertNull(AppProfileKey.fromStorageKeyOrNull("a@b@10"))
+        assertNull(AppProfileKey.fromStorageKeyOrNull("   "))
+        assertThrowsIllegalArgument("AppProfileKey userId=-1") { AppProfileKey("com.slack", -1) }
+        assertThrowsIllegalArgument("AppProfileKey with @") { AppProfileKey("com.slack@10", 0) }
+
+        assertTrue(WebApkIdentityResolver.isWebApkPackage("org.chromium.webapk.a1b2c3"))
+        assertFalse(WebApkIdentityResolver.isWebApkPackage("org.chromium.webapk."))
+        assertFalse(WebApkIdentityResolver.isWebApkPackage("com.android.chrome"))
+        assertEquals(
+            "org.chromium.webapk.a1b2c3",
+            WebApkIdentityResolver.extractWebApkPackageFromAffinity("10294:org.chromium.webapk.a1b2c3"),
+        )
+        assertTrue(
+            WebApkIdentityResolver.isWebApkHostActivityClass(
+                "org.chromium.chrome.browser.webapps.SameTaskWebApkActivity",
+            ),
+        )
+        assertTrue(WebApkIdentityResolver.isWebApkHostActivityClass("WebappActivity0"))
+        assertFalse(
+            WebApkIdentityResolver.isWebApkHostActivityClass(
+                "org.chromium.chrome.browser.ChromeTabbedActivity",
+            ),
+        )
+        assertTrue(
+            WebApkIdentityResolver.isBrowserOrCustomTabActivityClass(
+                "org.chromium.chrome.browser.ChromeTabbedActivity",
+            ),
+        )
+        assertFalse(WebApkIdentityResolver.isBrowserOrCustomTabActivityClass("android.app.Dialog"))
+        assertFalse(
+            WebApkIdentityResolver.isBrowserOrCustomTabActivityClass(
+                "org.chromium.chrome.browser.webapps.SameTaskWebApkActivity",
+            ),
+        )
+
+        val crossProfilePair = SwitcherItemModel(
+            packageName = "com.slack",
+            label = "Slack Dual",
+            secondaryPackageName = "com.slack",
+            userId = 0,
+            secondaryUserId = 10,
+            isWorkProfile = false,
+            isSecondaryWorkProfile = true,
+        )
+        assertTrue(crossProfilePair.isAppPair)
+        assertEquals(AppProfileKey("com.slack", 0), crossProfilePair.primaryProfileKey)
+        assertEquals(AppProfileKey("com.slack", 10), crossProfilePair.secondaryProfileKey)
+
+        assertThrowsIllegalArgument("degenerate same-user AppPair") {
+            SwitcherItemModel(
+                packageName = "com.slack",
+                label = "Dup",
+                secondaryPackageName = "com.slack",
+                userId = 10,
+                secondaryUserId = 10,
+            )
+        }
+        assertThrowsIllegalArgument("secondaryUserId without secondaryPackageName") {
+            SwitcherItemModel(
+                packageName = "com.slack",
+                label = "InvalidSecUid",
+                secondaryUserId = 10,
+            )
+        }
+        assertThrowsIllegalArgument("isSecondaryWorkProfile without secondaryPackageName") {
+            SwitcherItemModel(
+                packageName = "com.slack",
+                label = "InvalidSecWork",
+                isSecondaryWorkProfile = true,
+            )
+        }
     }
 
     private fun assertThrowsIllegalArgument(caseName: String, block: () -> Unit) {

@@ -1,5 +1,6 @@
 package com.switchr.app.trigger
 
+import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.EdgeSide
 
 /**
@@ -240,7 +241,17 @@ class EdgeTriggerConfig private constructor(
         if (orientation == ScreenOrientation.PORTRAIT) portraitProfile else landscapeProfile
 
     fun exclusionForPackage(packageName: String?): EdgeExclusionMode =
-        if (packageName.isNullOrEmpty()) EdgeExclusionMode.NONE else appExclusions[packageName] ?: EdgeExclusionMode.NONE
+        exclusionForApp(packageName, AppProfileKey.PERSONAL_USER_ID)
+
+    fun exclusionForApp(
+        packageName: String?,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
+    ): EdgeExclusionMode {
+        if (packageName.isNullOrBlank() || userId < 0) return EdgeExclusionMode.NONE
+        val trimmed = packageName.trim()
+        val key = if (userId == AppProfileKey.PERSONAL_USER_ID) trimmed else "$trimmed@$userId"
+        return appExclusions[key] ?: EdgeExclusionMode.NONE
+    }
 
     fun copy(
         leftEdge: EdgeBehaviorConfig = this.leftEdge,

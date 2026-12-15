@@ -3,6 +3,7 @@ package com.switchr.app.iconpack
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.LauncherApps
 import android.content.pm.PackageManager
 import android.content.pm.ResolveInfo
 import android.content.res.Configuration
@@ -16,6 +17,7 @@ import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.drawable.AdaptiveIconDrawable
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.os.Build
@@ -24,7 +26,9 @@ import android.util.DisplayMetrics
 import android.util.Log
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import com.switchr.app.model.AppProfileKey
 import com.switchr.app.mru.AndroidHomePackageResolver
+import com.switchr.app.mru.AndroidUserHandleBridge
 import com.switchr.app.service.SwitchrAccessibilityService
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -553,9 +557,54 @@ internal class AndroidSystemAppIconGateway(
         targetSizePx: Int,
         preferMonochrome: Boolean,
         monochromePalette: MonochromePalette?,
+    ): RawBitmapData<Bitmap>? = loadSystemAppIcon(
+        packageName = packageName,
+        activityName = activityName,
+        targetSizePx = targetSizePx,
+        preferMonochrome = preferMonochrome,
+        monochromePalette = monochromePalette,
+        userId = AndroidUserHandleBridge.myUserId(),
+    )
+
+    override fun loadSystemAppIcon(
+        packageName: String,
+        activityName: String?,
+        targetSizePx: Int,
+        preferMonochrome: Boolean,
+        monochromePalette: MonochromePalette?,
+        userId: Int,
     ): RawBitmapData<Bitmap>? {
         val pm = runCatching { appContext.packageManager }.getOrNull() ?: return null
         val normComp = ComponentInfoParser.normalizeComponentOrNull(packageName, activityName)
+        val myUserId = AndroidUserHandleBridge.myUserId()
+
+        if (userId != myUserId) {
+            val targetHandle = AndroidUserHandleBridge.findUserHandle(appContext, userId) ?: return null
+            val launcherApps = runCatching {
+                appContext.getSystemService(LauncherApps::class.java)
+            }.getOrNull() ?: return null
+            val activities = runCatching {
+                launcherApps.getActivityList(packageName, targetHandle)
+            }.getOrNull().orEmpty()
+            val chosen = if (normComp != null) {
+                activities.firstOrNull { it.componentName.className == normComp.className }
+                    ?: activities.firstOrNull()
+            } else {
+                activities.firstOrNull()
+            } ?: return null
+
+            val unbadged = runCatching { chosen.getIcon(DisplayMetrics.DENSITY_XXXHIGH) }.getOrNull()
+            val drawable = if (unbadged != null) {
+                val styled = maybeApplyMonochrome(unbadged, preferMonochrome, monochromePalette)
+                runCatching { pm.getUserBadgedIcon(styled, targetHandle) }.getOrNull()
+                    ?: runCatching { chosen.getBadgedIcon(DisplayMetrics.DENSITY_XXXHIGH) }.getOrNull()
+                    ?: styled
+            } else {
+                runCatching { chosen.getBadgedIcon(DisplayMetrics.DENSITY_XXXHIGH) }.getOrNull() ?: return null
+            }
+            return AndroidDrawableRasterizer.rasterize(drawable, targetSizePx)
+        }
+
         val rawDrawable: Drawable = runCatching {
             if (normComp != null) {
                 pm.getActivityIcon(ComponentName(normComp.packageName, normComp.className))
@@ -566,24 +615,48 @@ internal class AndroidSystemAppIconGateway(
             runCatching { pm.getApplicationIcon(packageName) }.getOrNull()
         } ?: return null
 
-        val themedOrBaseDrawable = if (preferMonochrome &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            rawDrawable is AdaptiveIconDrawable
-        ) {
-            val mono = rawDrawable.monochrome
-            if (mono != null) {
-                val palette = monochromePalette ?: resolveMonochromePalette()
-                val tintedFg = mono.constantState?.newDrawable()?.mutate() ?: mono.mutate()
-                tintedFg.setTint(palette.foregroundArgb)
-                AdaptiveIconDrawable(ColorDrawable(palette.backgroundArgb), tintedFg)
-            } else {
-                rawDrawable
-            }
+        val themedOrBaseDrawable = maybeApplyMonochrome(rawDrawable, preferMonochrome, monochromePalette)
+        return AndroidDrawableRasterizer.rasterize(themedOrBaseDrawable, targetSizePx)
+    }
+
+    override fun applyUserBadgeIfNeeded(
+        raw: RawBitmapData<Bitmap>,
+        userId: Int,
+    ): RawBitmapData<Bitmap> {
+        val myUserId = AndroidUserHandleBridge.myUserId()
+        if (userId < 0 || userId == AppProfileKey.PERSONAL_USER_ID || userId == myUserId) {
+            return raw
+        }
+        val targetHandle = AndroidUserHandleBridge.findUserHandle(appContext, userId) ?: return raw
+        val pm = runCatching { appContext.packageManager }.getOrNull() ?: return raw
+        val baseDrawable = BitmapDrawable(appContext.resources, raw.bitmap)
+        val badgedDrawable = runCatching { pm.getUserBadgedIcon(baseDrawable, targetHandle) }.getOrNull()
+            ?: return raw
+        return AndroidDrawableRasterizer.rasterize(
+            badgedDrawable,
+            raw.widthPx.coerceAtLeast(raw.heightPx),
+        ) ?: raw
+    }
+
+    private fun maybeApplyMonochrome(
+        rawDrawable: Drawable,
+        preferMonochrome: Boolean,
+        monochromePalette: MonochromePalette?,
+    ): Drawable = if (preferMonochrome &&
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        rawDrawable is AdaptiveIconDrawable
+    ) {
+        val mono = rawDrawable.monochrome
+        if (mono != null) {
+            val palette = monochromePalette ?: resolveMonochromePalette()
+            val tintedFg = mono.constantState?.newDrawable()?.mutate() ?: mono.mutate()
+            tintedFg.setTint(palette.foregroundArgb)
+            AdaptiveIconDrawable(ColorDrawable(palette.backgroundArgb), tintedFg)
         } else {
             rawDrawable
         }
-
-        return AndroidDrawableRasterizer.rasterize(themedOrBaseDrawable, targetSizePx)
+    } else {
+        rawDrawable
     }
 
     private fun isSystemInNightMode(): Boolean {

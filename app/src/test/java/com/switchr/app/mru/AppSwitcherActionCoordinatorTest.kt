@@ -1,5 +1,6 @@
 package com.switchr.app.mru
 
+import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.privileged.AppLaunchStrategy
 import com.switchr.app.privileged.AppLaunchTransitionMode
@@ -450,5 +451,106 @@ class AppSwitcherActionCoordinatorTest {
             ),
             privCalls,
         )
+    }
+
+    @Test
+    fun coordinatorPropagatesUserIdActivityAndNotFoundOnlyForMissingProfile() {
+        data class PrivCall(
+            val kind: String,
+            val pkg: String,
+            val userId: Int,
+            val activityName: String?,
+            val taskId: Int?,
+        )
+
+        val calls = mutableListOf<PrivCall>()
+        val notFoundLegacy = mutableListOf<String>()
+        val notFoundApps = mutableListOf<AppProfileKey>()
+        val fakePriv = object : PrivilegedController {
+            override val capabilityState: PrivilegedCapabilityState = PrivilegedCapabilityState.ShizukuReady
+            override val isForceCloseSupported: Boolean = true
+
+            override fun launchApp(packageName: String): LaunchAppResult =
+                launchApp(packageName, AppLaunchTransitionMode.SYSTEM_DEFAULT, AppProfileKey.PERSONAL_USER_ID, null)
+
+            override fun launchApp(
+                packageName: String,
+                transitionMode: AppLaunchTransitionMode,
+                userId: Int,
+                activityName: String?,
+            ): LaunchAppResult {
+                calls += PrivCall("SINGLE", packageName, userId, activityName, null)
+                return if (packageName == "com.missing.work" && userId == 10) {
+                    LaunchAppResult.NotFound(packageName)
+                } else {
+                    LaunchAppResult.Launched(usedPrivilegedBypass = true)
+                }
+            }
+
+            override fun launchAppAdjacent(packageName: String): LaunchAppResult =
+                launchAppAdjacent(packageName, AppLaunchTransitionMode.SYSTEM_DEFAULT, AppProfileKey.PERSONAL_USER_ID, null)
+
+            override fun launchAppAdjacent(
+                packageName: String,
+                transitionMode: AppLaunchTransitionMode,
+                userId: Int,
+                activityName: String?,
+            ): LaunchAppResult {
+                calls += PrivCall("ADJACENT", packageName, userId, activityName, null)
+                return LaunchAppResult.Launched(usedPrivilegedBypass = true)
+            }
+
+            override fun closeApp(packageName: String, taskId: Int?): com.switchr.app.privileged.CloseAppResult =
+                closeApp(packageName, taskId, AppProfileKey.PERSONAL_USER_ID)
+
+            override fun closeApp(
+                packageName: String,
+                taskId: Int?,
+                userId: Int,
+            ): com.switchr.app.privileged.CloseAppResult {
+                calls += PrivCall("CLOSE", packageName, userId, null, taskId)
+                return com.switchr.app.privileged.CloseAppResult.Closed(removedFromRecents = taskId != null)
+            }
+
+            override fun queryRunningPackages(): Set<String> = emptySet()
+        }
+
+        val coord = AppSwitcherActionCoordinator(
+            sessionId = 9L,
+            isSessionActive = { true },
+            globalActionPerformer = { true },
+            privilegedController = fakePriv,
+            onPackageNotFound = { notFoundLegacy += it },
+            onAppNotFound = { notFoundApps += it },
+        )
+
+        val crossProfilePair = SwitcherItemModel(
+            packageName = "com.slack",
+            activityName = "com.slack.PersonalMain",
+            label = "Slack Dual",
+            secondaryPackageName = "com.slack",
+            userId = 0,
+            secondaryUserId = 10,
+            isSecondaryWorkProfile = true,
+            taskId = 55,
+        )
+        assertTrue(coord.switchToItem(crossProfilePair, AppLaunchTransitionMode.INSTANT_NONE) is LaunchAppResult.Launched)
+        coord.closeItem(crossProfilePair)
+        assertTrue(
+            coord.switchToApp("com.missing.work", userId = 10) is LaunchAppResult.NotFound,
+        )
+
+        assertEquals(
+            listOf(
+                PrivCall("SINGLE", "com.slack", 0, "com.slack.PersonalMain", null),
+                PrivCall("ADJACENT", "com.slack", 10, null, null),
+                PrivCall("CLOSE", "com.slack", 0, null, 55),
+                PrivCall("CLOSE", "com.slack", 10, null, null),
+                PrivCall("SINGLE", "com.missing.work", 10, null, null),
+            ),
+            calls,
+        )
+        assertTrue("onPackageNotFound must not fire for work profile u10", notFoundLegacy.isEmpty())
+        assertEquals(listOf(AppProfileKey("com.missing.work", 10)), notFoundApps)
     }
 }

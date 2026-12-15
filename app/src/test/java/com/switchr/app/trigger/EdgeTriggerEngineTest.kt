@@ -1,6 +1,8 @@
 package com.switchr.app.trigger
 
+import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.EdgeSide
+import com.switchr.app.model.WebApkIdentityResolver
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
@@ -19,6 +21,7 @@ class EdgeTriggerEngineTest {
         screenBounds: ScreenRect = pixel9Portrait,
         density: Float = pixel9Density,
         foregroundAppPackage: String? = "org.telegram.messenger",
+        foregroundUserId: Int = 0,
         isImeVisible: Boolean = false,
         imeBounds: ScreenRect? = null,
         isFullscreen: Boolean = false,
@@ -29,6 +32,7 @@ class EdgeTriggerEngineTest {
         isImeVisible = isImeVisible,
         imeBounds = imeBounds,
         isFullscreen = isFullscreen,
+        foregroundUserId = foregroundUserId,
     )
 
     private fun assertThrowsIllegalArgument(caseName: String, block: () -> Unit) {
@@ -2071,5 +2075,232 @@ class EdgeTriggerEngineTest {
             knownValidForegroundPackages = knownValid,
         )
         assertNull(coord.state.pendingLaunch)
+    }
+
+    @Test
+    fun workProfileAndWebApkForegroundDisambiguationInternalDialogsAnd5aIsolation() {
+        val ownPkg = "com.switchr.app"
+        val homePkgs = setOf("com.google.android.apps.nexuslauncher")
+        val nonApps = WindowSnapshotAnalyzer.DEFAULT_NON_APP_PACKAGES
+        val pwaA = "org.chromium.webapk.a1b2c3"
+        val pwaB = "org.chromium.webapk.d4e5f6"
+        val chromePkg = WebApkIdentityResolver.CHROME_PACKAGE
+        val workPortal = "com.corp.portal"
+        val slackPkg = "com.slack"
+        val validPkgs = setOf(workPortal, slackPkg, pwaA, pwaB, chromePkg)
+
+        // 1. 5A EdgeExclusionConfig isolates (com.slack, 0) from (com.slack, 10)
+        val envWork = env(
+            foregroundAppPackage = slackPkg,
+            foregroundUserId = 10,
+        )
+        val trigCfg = EdgeTriggerConfig(
+            appExclusions = mapOf("com.slack@10" to EdgeExclusionMode.LEFT_ONLY),
+        )
+        assertEquals(EdgeExclusionMode.LEFT_ONLY, trigCfg.exclusionForApp(slackPkg, 10))
+        assertEquals(EdgeExclusionMode.NONE, trigCfg.exclusionForApp(slackPkg, 0))
+        val trigEval = EdgeTriggerGeometryCalculator.evaluate(trigCfg, envWork)
+        assertFalse(trigEval.leftStrip.isVisible)
+        assertTrue(trigEval.rightStrip.isVisible)
+
+        // 2. Work-only app attribution without Shizuku via uniqueProfileUserIdResolver
+        val coord = ForegroundResolutionCoordinator()
+        val portalWin = ObservedWindow(601, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+        val workOutcome = coord.onWindowStateChanged(
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 601,
+            eventPackageName = workPortal,
+            windows = listOf(portalWin),
+            knownNonAppPackages = nonApps,
+            ownPackageName = ownPkg,
+            knownValidForegroundPackages = validPkgs,
+            homePackages = homePkgs,
+            nowUptimeMs = 1_000L,
+            uniqueProfileUserIdResolver = { pkg -> if (pkg == workPortal) 10 else null },
+        )
+        assertEquals(workPortal, workOutcome.packageName)
+        assertEquals(10, workOutcome.userId)
+        assertEquals(AppProfileKey(workPortal, 10), coord.state.currentForegroundApp)
+
+        // 3. Cross-profile interleaving (com.slack, 0) -> (com.slack, 10):
+        //    origin window of (com.slack, 0) is suppressed even though originPackage == targetPackage!
+        val slack0Win = ObservedWindow(602, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+        val slack10Win = ObservedWindow(603, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+        coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            602,
+            slackPkg,
+            listOf(slack0Win),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 2_000L,
+            uniqueProfileUserIdResolver = { null },
+        )
+        coord.onLaunchConfirmed(
+            primaryPackage = slackPkg,
+            secondaryPackage = null,
+            launchStartedAtUptimeMs = 2_100L,
+            confirmedAtUptimeMs = 2_100L,
+            currentWindows = listOf(slack0Win),
+            ownPackageName = ownPkg,
+            primaryUserId = 10,
+        )
+        val suppressedOrigin = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            602,
+            slackPkg,
+            listOf(slack0Win, slack10Win),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 2_150L,
+        )
+        assertEquals(WindowSnapshotAnalyzer.REASON_SUPPRESSED_PENDING_LAUNCH_ORIGIN, suppressedOrigin.reason)
+        assertEquals(10, coord.state.currentForegroundUserId)
+        val acceptedWork = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            603,
+            slackPkg,
+            listOf(slack10Win),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 2_180L,
+        )
+        assertEquals(AppProfileKey(slackPkg, 10), acceptedWork.foregroundApp)
+        assertNull(coord.state.pendingLaunch)
+
+        // 4. WebAPK trampoline + SameTaskWebApkActivity disambiguation + internal Dialog + ChromeTabbedActivity
+        val webWin = ObservedWindow(610, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+        val trampoline = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            -1,
+            pwaA,
+            listOf(webWin),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 3_000L,
+        )
+        assertEquals(pwaA, trampoline.packageName)
+
+        val hostRes = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            610,
+            chromePkg,
+            listOf(webWin),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 3_080L,
+            eventClassName = "org.chromium.chrome.browser.webapps.SameTaskWebApkActivity",
+        )
+        assertEquals(pwaA, hostRes.packageName)
+
+        // Internal dialog on PWA window preserves pwaA instead of overwriting MRU with com.android.chrome
+        val pwaDialogRes = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            610,
+            chromePkg,
+            listOf(webWin),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 3_200L,
+            eventClassName = "android.app.Dialog",
+        )
+        assertEquals(pwaA, pwaDialogRes.packageName)
+
+        // 5. Multiple WebAPKs with no hint -> REASON_DEFERRED_WEBAPK_DISAMBIGUATION, internal dialog stays deferred,
+        //    and both onPrivilegedTopTaskObserved + onExternalWebApkResolved wake it up cleanly!
+        coord.clear()
+        val deferredWin = ObservedWindow(620, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+        val deferredRes = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            620,
+            chromePkg,
+            listOf(deferredWin),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 10_000L,
+            eventClassName = "org.chromium.chrome.browser.webapps.SameTaskWebApkActivity",
+            uniqueInstalledWebApkResolver = { null },
+        )
+        assertEquals(WindowSnapshotAnalyzer.REASON_DEFERRED_WEBAPK_DISAMBIGUATION, deferredRes.reason)
+        assertFalse(deferredRes.shouldPropagateToMru)
+        assertTrue(deferredRes.requiresAsyncWebApkRefresh)
+        assertNull(coord.state.currentForegroundPackage)
+
+        val deferredDialogRes = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            620,
+            chromePkg,
+            listOf(deferredWin),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 10_100L,
+            eventClassName = "android.widget.PopupWindow",
+            uniqueInstalledWebApkResolver = { null },
+        )
+        assertEquals(WindowSnapshotAnalyzer.REASON_DEFERRED_WEBAPK_DISAMBIGUATION, deferredDialogRes.reason)
+        assertFalse(deferredDialogRes.shouldPropagateToMru)
+
+        val wokePriv = coord.onPrivilegedTopTaskObserved(
+            topPackageName = pwaB,
+            topUserId = 0,
+            isVisible = true,
+            topActivityIsWebApkHost = true,
+            nowUptimeMs = 10_150L,
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+        )
+        assertEquals(AppProfileKey(pwaB, 0), wokePriv.deferredResolvedApp)
+        assertEquals(pwaB, coord.state.currentForegroundPackage)
+
+        // Fallback wakeup via UsageStats resolver on a second deferred window
+        coord.clear()
+        val deferredWin2 = ObservedWindow(621, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+        coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            621,
+            chromePkg,
+            listOf(deferredWin2),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 20_000L,
+            eventClassName = "org.chromium.chrome.browser.webapps.WebappActivity0",
+            uniqueInstalledWebApkResolver = { null },
+        )
+        assertEquals(AppProfileKey(pwaA, 0), coord.onExternalWebApkResolved(AppProfileKey(pwaA, 0), 20_200L))
+        assertEquals(pwaA, coord.state.currentForegroundPackage)
+
+        // Explicit browser activity (ChromeTabbedActivity) transitions cleanly to Chrome
+        val chromeTabRes = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            622,
+            chromePkg,
+            listOf(ObservedWindow(622, WindowKind.APPLICATION, pixel9Portrait, isActive = true)),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 21_000L,
+            eventClassName = "org.chromium.chrome.browser.ChromeTabbedActivity",
+        )
+        assertEquals(chromePkg, chromeTabRes.packageName)
+        assertEquals(WindowSnapshotAnalyzer.REASON_ACCEPTED_APP, chromeTabRes.reason)
     }
 }

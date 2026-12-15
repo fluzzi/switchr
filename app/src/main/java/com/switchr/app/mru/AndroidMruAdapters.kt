@@ -6,14 +6,19 @@ import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.LauncherApps
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Parcel
 import android.os.Process
+import android.os.UserHandle
+import android.os.UserManager
 import android.provider.Settings
 import android.util.Log
 import android.view.inputmethod.InputMethodManager
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import com.switchr.app.model.AppProfileKey
 import com.switchr.app.service.SwitchrAccessibilityService
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
@@ -127,6 +132,95 @@ internal class AndroidHomePackageResolver(
     }
 }
 
+object AndroidUserHandleBridge {
+    private const val USER_TYPE_PROFILE_MANAGED = "android.os.usertype.profile.MANAGED"
+    private const val PER_USER_RANGE = 100_000
+    private val USER_HANDLE_STRING_REGEX = Regex("""UserHandle\{(\d+)\}""")
+
+    fun myUserId(): Int = (Process.myUid() / PER_USER_RANGE).coerceAtLeast(AppProfileKey.PERSONAL_USER_ID)
+
+    fun extractUserId(userHandle: UserHandle): Int {
+        runCatching {
+            val parcel = Parcel.obtain()
+            try {
+                userHandle.writeToParcel(parcel, 0)
+                parcel.setDataPosition(0)
+                val uid = parcel.readInt()
+                if (uid >= 0) return uid
+            } finally {
+                parcel.recycle()
+            }
+        }
+        USER_HANDLE_STRING_REGEX.find(userHandle.toString())
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.toIntOrNull()
+            ?.takeIf { it >= 0 }
+            ?.let { return it }
+        return myUserId()
+    }
+
+    fun listAccessibleProfiles(context: Context): List<UserHandle> {
+        val myUid = myUserId()
+        val collected = ArrayList<UserHandle>()
+        runCatching {
+            context.getSystemService(LauncherApps::class.java)?.profiles?.let(collected::addAll)
+        }
+        if (collected.isEmpty()) {
+            runCatching {
+                context.getSystemService(UserManager::class.java)?.userProfiles?.let(collected::addAll)
+            }
+        }
+        val myHandle = runCatching { Process.myUserHandle() }.getOrNull()
+        val byUserId = LinkedHashMap<Int, UserHandle>()
+        if (myHandle != null) {
+            byUserId[myUid] = myHandle
+        }
+        for (handle in collected) {
+            val uid = extractUserId(handle)
+            if (uid !in byUserId) {
+                byUserId[uid] = handle
+            }
+        }
+        if (byUserId.isEmpty() && myHandle != null) {
+            byUserId[myUid] = myHandle
+        }
+        return java.util.List.copyOf(byUserId.values)
+    }
+
+    fun findUserHandle(context: Context, targetUserId: Int): UserHandle? {
+        if (targetUserId < 0) return null
+        if (targetUserId == myUserId()) {
+            return runCatching { Process.myUserHandle() }.getOrNull()
+        }
+        return listAccessibleProfiles(context).firstOrNull { extractUserId(it) == targetUserId }
+    }
+
+    fun isManagedWorkProfile(
+        context: Context,
+        userHandle: UserHandle,
+        userId: Int = extractUserId(userHandle),
+    ): Boolean {
+        if (userId == myUserId()) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            val launcherApps = runCatching {
+                context.getSystemService(LauncherApps::class.java)
+            }.getOrNull()
+            val userInfo = runCatching {
+                launcherApps?.getLauncherUserInfo(userHandle)
+            }.getOrNull()
+            if (userInfo != null) {
+                return userInfo.userType == USER_TYPE_PROFILE_MANAGED
+            }
+        }
+        val badgedCheck = runCatching {
+            val pm = context.packageManager
+            pm.getUserBadgedLabel("App", userHandle).toString() != "App"
+        }.getOrNull()
+        return badgedCheck ?: (userId != myUserId())
+    }
+}
+
 internal class AndroidLaunchableAppCatalog(
     private val appContext: Context,
     private val homeResolver: HomePackageResolver = AndroidHomePackageResolver(appContext),
@@ -134,38 +228,85 @@ internal class AndroidLaunchableAppCatalog(
         .getOrDefault(MruEngine.DEFAULT_OWN_PACKAGE_NAME),
 ) : LaunchableAppCatalog {
     override fun queryLaunchableApps(): CatalogSnapshot = runCatching {
-        val pm = appContext.packageManager ?: return@runCatching CatalogSnapshot(isAuthoritative = false)
         val excludedHomePackages = runCatching { homeResolver.queryHomePackages() }.getOrDefault(emptySet())
-        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val resolveInfos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.queryIntentActivities(launcherIntent, PackageManager.ResolveInfoFlags.of(0L))
-        } else {
-            @Suppress("DEPRECATION")
-            pm.queryIntentActivities(launcherIntent, 0)
+        val appsByKey = LinkedHashMap<AppProfileKey, LaunchableAppInfo>()
+        val launcherApps = runCatching {
+            appContext.getSystemService(LauncherApps::class.java)
+        }.getOrNull()
+
+        var anyProfileQueried = false
+        if (launcherApps != null) {
+            val profiles = AndroidUserHandleBridge.listAccessibleProfiles(appContext)
+            for (profile in profiles) {
+                val profileApps = runCatching { launcherApps.getActivityList(null, profile) }.getOrNull()
+                    ?: continue
+                anyProfileQueried = true
+                val uid = AndroidUserHandleBridge.extractUserId(profile)
+                val isWork = AndroidUserHandleBridge.isManagedWorkProfile(appContext, profile, uid)
+                for (info in profileApps) {
+                    val component = info.componentName ?: continue
+                    val pkg = component.packageName.trim().takeIf {
+                        it.isNotEmpty() && !it.contains('@') && it.none(Char::isWhitespace)
+                    } ?: continue
+                    if (pkg == ownPackageName || pkg in excludedHomePackages) continue
+                    val key = AppProfileKey(pkg, uid)
+                    if (key in appsByKey) continue
+                    val act = component.className.trim().takeIf { it.isNotEmpty() }
+                    val label = runCatching { info.label?.toString()?.trim() }
+                        .getOrNull()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: pkg
+                    appsByKey[key] = LaunchableAppInfo(
+                        packageName = pkg,
+                        activityName = act,
+                        label = label,
+                        userId = uid,
+                        isWorkProfile = isWork,
+                    )
+                }
+            }
         }
-        if (resolveInfos.isEmpty()) {
-            return@runCatching CatalogSnapshot(isAuthoritative = false)
+
+        if (!anyProfileQueried) {
+            val pm = appContext.packageManager ?: return@runCatching CatalogSnapshot(isAuthoritative = false)
+            val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val resolveInfos = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(launcherIntent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(launcherIntent, 0)
+            }
+            if (resolveInfos.isEmpty()) {
+                return@runCatching CatalogSnapshot(isAuthoritative = false)
+            }
+            val uid = AndroidUserHandleBridge.myUserId()
+            for (info in resolveInfos) {
+                val activityInfo = info.activityInfo ?: continue
+                val pkg = activityInfo.packageName?.trim()?.takeIf {
+                    it.isNotEmpty() && !it.contains('@') && it.none(Char::isWhitespace)
+                } ?: continue
+                if (pkg == ownPackageName || pkg in excludedHomePackages) continue
+                val key = AppProfileKey(pkg, uid)
+                if (key in appsByKey) continue
+                val act = activityInfo.name?.trim()?.takeIf { it.isNotEmpty() }
+                val label = runCatching { info.loadLabel(pm)?.toString()?.trim() }
+                    .getOrNull()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: pkg
+                appsByKey[key] = LaunchableAppInfo(
+                    packageName = pkg,
+                    activityName = act,
+                    label = label,
+                    userId = uid,
+                    isWorkProfile = false,
+                )
+            }
         }
-        val apps = LinkedHashMap<String, LaunchableAppInfo>(resolveInfos.size)
-        for (info in resolveInfos) {
-            val activityInfo = info.activityInfo ?: continue
-            val pkg = activityInfo.packageName?.trim()?.takeIf { it.isNotEmpty() } ?: continue
-            if (pkg == ownPackageName || pkg in excludedHomePackages || pkg in apps) continue
-            val act = activityInfo.name?.trim()?.takeIf { it.isNotEmpty() }
-            val label = runCatching { info.loadLabel(pm)?.toString()?.trim() }
-                .getOrNull()
-                ?.takeIf { it.isNotEmpty() }
-                ?: pkg
-            apps[pkg] = LaunchableAppInfo(
-                packageName = pkg,
-                activityName = act,
-                label = label,
-            )
-        }
-        if (apps.isEmpty()) {
+
+        if (appsByKey.isEmpty()) {
             CatalogSnapshot(isAuthoritative = false)
         } else {
-            CatalogSnapshot(appsByPackage = apps, isAuthoritative = true)
+            CatalogSnapshot.fromKeyedApps(appsByKey = appsByKey, isAuthoritative = true)
         }
     }.getOrDefault(CatalogSnapshot(isAuthoritative = false))
 }

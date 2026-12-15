@@ -1,5 +1,6 @@
 package com.switchr.app.iconpack
 
+import com.switchr.app.model.AppProfileKey
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -18,6 +19,7 @@ data class IconCacheKey(
     val overrideIdentity: String,
     val calendarTag: String = STATIC_CALENDAR_TAG,
     val targetSizePx: Int,
+    val userId: Int = AppProfileKey.PERSONAL_USER_ID,
 ) {
     init {
         require(packageName.isNotBlank()) { "packageName must not be blank" }
@@ -26,6 +28,7 @@ data class IconCacheKey(
         require(overrideIdentity.isNotBlank()) { "overrideIdentity must not be blank" }
         require(calendarTag.isNotBlank()) { "calendarTag must not be blank" }
         require(targetSizePx > 0) { "targetSizePx must be > 0" }
+        require(userId >= 0) { "userId must be >= 0" }
     }
 
     fun canonicalString(): String = buildString(128) {
@@ -36,6 +39,9 @@ data class IconCacheKey(
         appendSegment(overrideIdentity)
         appendSegment(calendarTag)
         appendSegment(targetSizePx.toString())
+        if (userId > AppProfileKey.PERSONAL_USER_ID) {
+            appendSegment("u=$userId")
+        }
     }
 
     private fun StringBuilder.appendSegment(segment: String) {
@@ -136,11 +142,22 @@ object IconCacheFilenameEncoder {
         return cleaned.ifEmpty { IconCacheKey.STATIC_CALENDAR_TAG }
     }
 
-    fun pkgPrefix(packageName: String): String =
-        "${sha256Hex(packageName).substring(0, 16)}_"
+    fun pkgIdentity(
+        packageName: String,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
+    ): String = if (userId == AppProfileKey.PERSONAL_USER_ID) {
+        packageName
+    } else {
+        "$packageName@$userId"
+    }
+
+    fun pkgPrefix(
+        packageName: String,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
+    ): String = "${sha256Hex(pkgIdentity(packageName, userId)).substring(0, 16)}_"
 
     fun encodeFilename(key: IconCacheKey): String {
-        val pkgSha16 = sha256Hex(key.packageName).substring(0, 16)
+        val pkgSha16 = sha256Hex(pkgIdentity(key.packageName, key.userId)).substring(0, 16)
         val packSha12 = sha256Hex(key.packIdentity).substring(0, 12)
         val calTag = sanitizeCalendarTag(key.calendarTag)
         val fullKeySha32 = sha256Hex(key.canonicalString()).substring(0, 32)
@@ -192,6 +209,10 @@ class IconMemoryLruCache<K : Any, V : Any>(
 
     fun containsKey(key: K): Boolean = synchronized(lock) {
         map.containsKey(key)
+    }
+
+    fun snapshotKeys(): List<K> = synchronized(lock) {
+        java.util.List.copyOf(map.keys)
     }
 
     fun put(key: K, value: V) {
@@ -470,11 +491,15 @@ class FileIconDiskCache<TBitmap>(
     }
 
     override fun invalidateByPackagePrefix(packageName: String) {
-        if (!cacheBaseDir.isDirectory) return
-        val prefix = IconCacheFilenameEncoder.pkgPrefix(packageName)
+        invalidateByPackagePrefix(packageName, AppProfileKey.PERSONAL_USER_ID)
+    }
+
+    override fun invalidateByPackagePrefix(packageName: String, userId: Int) {
+        if (!cacheBaseDir.isDirectory || userId < 0) return
+        val prefix = IconCacheFilenameEncoder.pkgPrefix(packageName, userId)
         val files = cacheBaseDir.listFiles() ?: return
         for (file in files) {
-            if (file.isFile && file.name.startsWith(prefix)) {
+            if (file.isFile && file.name.endsWith(".icache") && file.name.startsWith(prefix)) {
                 runCatching { file.delete() }
             }
         }

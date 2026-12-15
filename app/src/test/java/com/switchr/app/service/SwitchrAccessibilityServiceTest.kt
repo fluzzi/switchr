@@ -16,7 +16,9 @@ import com.switchr.app.iconpack.IconPackInfo
 import com.switchr.app.iconpack.IconPackRepository
 import com.switchr.app.iconpack.IconPackRuntimeSnapshot
 import com.switchr.app.iconpack.NormalizedComponent
+import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.EdgeSide
+import com.switchr.app.model.WebApkIdentityResolver
 import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.model.SwitcherRenderState
 import com.switchr.app.mru.CatalogSnapshot
@@ -2434,5 +2436,77 @@ class SwitchrAccessibilityServiceTest {
 
         coord.teardown()
         engine.close()
+    }
+
+    @Test
+    fun resolveLiveExternalForegroundAppBlocksChromeMaskingWebApkWhilePreservingCrossProfileAndRealChrome() {
+        val webApk = AppProfileKey("org.chromium.webapk.a1b2c3", 0)
+        val chrome = AppProfileKey(WebApkIdentityResolver.CHROME_PACKAGE, 0)
+        val slackWork = AppProfileKey("com.slack", 10)
+        val nonApps = WindowSnapshotAnalyzer.DEFAULT_NON_APP_PACKAGES
+
+        // Anti-masking guard: newer Shizuku Chrome task MUST NOT mask visible WebAPK window or active WebAPK host
+        assertEquals(
+            webApk,
+            resolveLiveExternalForegroundApp(
+                currentForegroundApp = webApk,
+                shizukuTopTaskApp = chrome,
+                mruExternalForegroundApp = chrome,
+                ownPackageName = "com.switchr.app",
+                knownNonAppPackages = nonApps,
+                tier1UpdatedAtUptimeMs = 1_000L,
+                shizukuCapturedAtUptimeMs = 1_500L,
+                shizukuTopTaskIsVisible = true,
+                tier1TrackedWebApkWindowPresent = true,
+                shizukuTopTaskIsWebApkHost = false,
+            ),
+        )
+        assertEquals(
+            webApk,
+            resolveLiveExternalForegroundApp(
+                currentForegroundApp = webApk,
+                shizukuTopTaskApp = chrome,
+                mruExternalForegroundApp = null,
+                ownPackageName = "com.switchr.app",
+                knownNonAppPackages = nonApps,
+                tier1UpdatedAtUptimeMs = 1_000L,
+                shizukuCapturedAtUptimeMs = 1_500L,
+                shizukuTopTaskIsVisible = true,
+                tier1TrackedWebApkWindowPresent = false,
+                shizukuTopTaskIsWebApkHost = true,
+            ),
+        )
+
+        // Once WebAPK window is gone and Shizuku sees real Chrome (not WebAPK host), newer Tier 2 wins
+        assertEquals(
+            chrome,
+            resolveLiveExternalForegroundApp(
+                currentForegroundApp = webApk,
+                shizukuTopTaskApp = chrome,
+                mruExternalForegroundApp = null,
+                ownPackageName = "com.switchr.app",
+                knownNonAppPackages = nonApps,
+                tier1UpdatedAtUptimeMs = 1_000L,
+                shizukuCapturedAtUptimeMs = 1_500L,
+                shizukuTopTaskIsVisible = true,
+                tier1TrackedWebApkWindowPresent = false,
+                shizukuTopTaskIsWebApkHost = false,
+            ),
+        )
+
+        // Preserves userId = 10 across Tier 1 vs Tier 2 arbitration
+        assertEquals(
+            slackWork,
+            resolveLiveExternalForegroundApp(
+                currentForegroundApp = AppProfileKey("com.slack", 0),
+                shizukuTopTaskApp = slackWork,
+                mruExternalForegroundApp = null,
+                ownPackageName = "com.switchr.app",
+                knownNonAppPackages = nonApps,
+                tier1UpdatedAtUptimeMs = 2_000L,
+                shizukuCapturedAtUptimeMs = 2_300L,
+                shizukuTopTaskIsVisible = true,
+            ),
+        )
     }
 }

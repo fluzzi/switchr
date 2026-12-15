@@ -63,6 +63,7 @@ class SwitcherConfig private constructor(
     val swipeUpThresholdDp: Float,
     val appLaunchTransitionMode: AppLaunchTransitionMode,
     val debugTracingEnabled: Boolean,
+    val swipeDownThresholdDp: Float,
 ) {
     init {
         require(overlayOpacity.isFinite() && overlayOpacity in MIN_OVERLAY_OPACITY..MAX_OVERLAY_OPACITY) {
@@ -100,6 +101,10 @@ class SwitcherConfig private constructor(
             "swipeUpThresholdDp ($swipeUpThresholdDp) must be finite and in " +
                 "$MIN_SWIPE_UP_THRESHOLD_DP..$MAX_SWIPE_UP_THRESHOLD_DP"
         }
+        require(swipeDownThresholdDp.isFinite() && swipeDownThresholdDp in MIN_SWIPE_DOWN_THRESHOLD_DP..MAX_SWIPE_DOWN_THRESHOLD_DP) {
+            "swipeDownThresholdDp ($swipeDownThresholdDp) must be finite and in " +
+                "$MIN_SWIPE_DOWN_THRESHOLD_DP..$MAX_SWIPE_DOWN_THRESHOLD_DP"
+        }
     }
 
     fun copy(
@@ -125,6 +130,7 @@ class SwitcherConfig private constructor(
         swipeUpThresholdDp: Float = this.swipeUpThresholdDp,
         appLaunchTransitionMode: AppLaunchTransitionMode = this.appLaunchTransitionMode,
         debugTracingEnabled: Boolean = this.debugTracingEnabled,
+        swipeDownThresholdDp: Float = this.swipeDownThresholdDp,
     ): SwitcherConfig = invoke(
         slidePreset = slidePreset,
         swipeDownAction = swipeDownAction,
@@ -148,6 +154,7 @@ class SwitcherConfig private constructor(
         swipeUpThresholdDp = swipeUpThresholdDp,
         appLaunchTransitionMode = appLaunchTransitionMode,
         debugTracingEnabled = debugTracingEnabled,
+        swipeDownThresholdDp = swipeDownThresholdDp,
     )
 
     override fun equals(other: Any?): Boolean {
@@ -174,7 +181,8 @@ class SwitcherConfig private constructor(
             slidebarTextScale == other.slidebarTextScale &&
             swipeUpThresholdDp == other.swipeUpThresholdDp &&
             appLaunchTransitionMode == other.appLaunchTransitionMode &&
-            debugTracingEnabled == other.debugTracingEnabled
+            debugTracingEnabled == other.debugTracingEnabled &&
+            swipeDownThresholdDp == other.swipeDownThresholdDp
     }
 
     override fun hashCode(): Int {
@@ -200,6 +208,7 @@ class SwitcherConfig private constructor(
         result = 31 * result + swipeUpThresholdDp.hashCode()
         result = 31 * result + appLaunchTransitionMode.hashCode()
         result = 31 * result + debugTracingEnabled.hashCode()
+        result = 31 * result + swipeDownThresholdDp.hashCode()
         return result
     }
 
@@ -218,7 +227,8 @@ class SwitcherConfig private constructor(
             "slidebarItemScale=$slidebarItemScale, slidebarTextScale=$slidebarTextScale, " +
             "swipeUpThresholdDp=$swipeUpThresholdDp, " +
             "appLaunchTransitionMode=$appLaunchTransitionMode, " +
-            "debugTracingEnabled=$debugTracingEnabled)"
+            "debugTracingEnabled=$debugTracingEnabled, " +
+            "swipeDownThresholdDp=$swipeDownThresholdDp)"
 
     companion object {
         const val MIN_OVERLAY_OPACITY: Float = 0.40f
@@ -260,6 +270,10 @@ class SwitcherConfig private constructor(
         const val MAX_SWIPE_UP_THRESHOLD_DP: Float = 160f
         const val DEFAULT_SWIPE_UP_THRESHOLD_DP: Float = 96f
 
+        const val MIN_SWIPE_DOWN_THRESHOLD_DP: Float = 120f
+        const val MAX_SWIPE_DOWN_THRESHOLD_DP: Float = 220f
+        const val DEFAULT_SWIPE_DOWN_THRESHOLD_DP: Float = 152f
+
         operator fun invoke(
             slidePreset: SlideVisualPreset = SlideVisualPreset.MATERIAL_YOU_TONAL,
             swipeDownAction: SlideVerticalAction = SlideVerticalAction.HOME,
@@ -283,6 +297,7 @@ class SwitcherConfig private constructor(
             swipeUpThresholdDp: Float = DEFAULT_SWIPE_UP_THRESHOLD_DP,
             appLaunchTransitionMode: AppLaunchTransitionMode = AppLaunchTransitionMode.SYSTEM_DEFAULT,
             debugTracingEnabled: Boolean = false,
+            swipeDownThresholdDp: Float = DEFAULT_SWIPE_DOWN_THRESHOLD_DP,
         ): SwitcherConfig = SwitcherConfig(
             slidePreset = slidePreset,
             swipeDownAction = swipeDownAction,
@@ -306,6 +321,7 @@ class SwitcherConfig private constructor(
             swipeUpThresholdDp = swipeUpThresholdDp,
             appLaunchTransitionMode = appLaunchTransitionMode,
             debugTracingEnabled = debugTracingEnabled,
+            swipeDownThresholdDp = swipeDownThresholdDp,
         )
     }
 }

@@ -1,5 +1,6 @@
 package com.switchr.app.ui
 
+import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.mru.LaunchableAppInfo
 import com.switchr.app.mru.MruRuntimeSnapshot
@@ -402,7 +403,12 @@ data class ExclusionAppRow(
     val isInstalled: Boolean,
     val isBlacklisted: Boolean,
     val edgeExclusion: EdgeExclusionMode,
-)
+    val userId: Int = AppProfileKey.PERSONAL_USER_ID,
+    val isWorkProfile: Boolean = userId != AppProfileKey.PERSONAL_USER_ID,
+) {
+    val profileKey: AppProfileKey = AppProfileKey(packageName, userId)
+    val storageKey: String = profileKey.toStorageKey()
+}
 
 object AppsCatalogFilter {
     fun filterLaunchableApps(
@@ -429,31 +435,39 @@ object AppsCatalogFilter {
         query: String = "",
         filterChip: ExclusionFilterChip = ExclusionFilterChip.ALL,
     ): List<ExclusionAppRow> {
-        val installedByPkg = HashMap<String, LaunchableAppInfo>(launchableApps.size)
+        val installedStorageKeys = HashSet<String>(launchableApps.size)
         val rows = ArrayList<ExclusionAppRow>(launchableApps.size + blacklistedPackages.size + edgeExclusions.size)
         for (app in launchableApps) {
-            installedByPkg[app.packageName] = app
+            val storageKey = app.profileKey.toStorageKey()
+            installedStorageKeys += storageKey
             rows += ExclusionAppRow(
                 packageName = app.packageName,
                 label = app.label,
                 isInstalled = true,
-                isBlacklisted = app.packageName in blacklistedPackages,
-                edgeExclusion = edgeExclusions[app.packageName] ?: EdgeExclusionMode.NONE,
+                isBlacklisted = storageKey in blacklistedPackages,
+                edgeExclusion = edgeExclusions[storageKey] ?: EdgeExclusionMode.NONE,
+                userId = app.userId,
+                isWorkProfile = app.isWorkProfile,
             )
         }
 
-        val orphanPackages = (blacklistedPackages + edgeExclusions.keys)
+        val orphanKeys = (blacklistedPackages + edgeExclusions.keys)
             .asSequence()
-            .filter { it !in installedByPkg }
-            .sorted()
+            .mapNotNull { raw -> AppProfileKey.fromStorageKeyOrNull(raw) }
+            .distinct()
+            .filter { key -> key.toStorageKey() !in installedStorageKeys }
+            .sortedWith(compareBy<AppProfileKey> { it.packageName }.thenBy { it.userId })
             .toList()
-        for (pkg in orphanPackages) {
+        for (key in orphanKeys) {
+            val storageKey = key.toStorageKey()
             rows += ExclusionAppRow(
-                packageName = pkg,
-                label = pkg,
+                packageName = key.packageName,
+                label = key.packageName,
                 isInstalled = false,
-                isBlacklisted = pkg in blacklistedPackages,
-                edgeExclusion = edgeExclusions[pkg] ?: EdgeExclusionMode.NONE,
+                isBlacklisted = storageKey in blacklistedPackages,
+                edgeExclusion = edgeExclusions[storageKey] ?: EdgeExclusionMode.NONE,
+                userId = key.userId,
+                isWorkProfile = key.userId != AppProfileKey.PERSONAL_USER_ID,
             )
         }
 
@@ -462,7 +476,8 @@ object AppsCatalogFilter {
         for (row in rows) {
             val matchesQuery = trimmed.isEmpty() ||
                 row.label.lowercase(Locale.ROOT).contains(trimmed) ||
-                row.packageName.lowercase(Locale.ROOT).contains(trimmed)
+                row.packageName.lowercase(Locale.ROOT).contains(trimmed) ||
+                row.storageKey.lowercase(Locale.ROOT).contains(trimmed)
             if (!matchesQuery) continue
             val matchesChip = when (filterChip) {
                 ExclusionFilterChip.ALL -> true
@@ -511,6 +526,7 @@ object SwitcherLivePreviewModel {
         val slidebarItemScale: Float = SwitcherConfig.DEFAULT_SLIDEBAR_ITEM_SCALE,
         val slidebarTextScale: Float = SwitcherConfig.DEFAULT_SLIDEBAR_TEXT_SCALE,
         val swipeUpThresholdDp: Float = SwitcherConfig.DEFAULT_SWIPE_UP_THRESHOLD_DP,
+        val swipeDownThresholdDp: Float = SwitcherConfig.DEFAULT_SWIPE_DOWN_THRESHOLD_DP,
         val appLaunchTransitionMode: AppLaunchTransitionMode = AppLaunchTransitionMode.SYSTEM_DEFAULT,
     )
 
@@ -624,6 +640,7 @@ object SwitcherLivePreviewModel {
             slidebarItemScale = config.slidebarItemScale,
             slidebarTextScale = config.slidebarTextScale,
             swipeUpThresholdDp = config.swipeUpThresholdDp,
+            swipeDownThresholdDp = config.swipeDownThresholdDp,
             appLaunchTransitionMode = config.appLaunchTransitionMode,
         )
     }

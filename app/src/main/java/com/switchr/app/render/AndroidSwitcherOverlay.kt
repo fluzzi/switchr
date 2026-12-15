@@ -47,6 +47,7 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.switchr.app.iconpack.IconPackRepository
+import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.EdgeSide
 import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.model.SwitcherMode
@@ -282,6 +283,8 @@ object SwitcherPreferencesCodec {
     val KEY_SLIDEBAR_ITEM_SCALE: Preferences.Key<Float> = floatPreferencesKey("slidebar_item_scale_v1")
     val KEY_SLIDEBAR_TEXT_SCALE: Preferences.Key<Float> = floatPreferencesKey("slidebar_text_scale_v1")
     val KEY_SWIPE_UP_THRESHOLD_DP: Preferences.Key<Float> = floatPreferencesKey("swipe_up_threshold_dp_v1")
+    val KEY_SWIPE_DOWN_THRESHOLD_DP: Preferences.Key<Float> =
+        floatPreferencesKey("swipe_down_threshold_dp_v1")
     val KEY_APP_LAUNCH_TRANSITION_MODE: Preferences.Key<String> =
         stringPreferencesKey("app_launch_transition_mode_v1")
     val KEY_DEBUG_TRACING_ENABLED: Preferences.Key<Boolean> =
@@ -396,6 +399,13 @@ object SwitcherPreferencesCodec {
             ),
             appLaunchTransitionMode = transitionMode,
             debugTracingEnabled = prefs[KEY_DEBUG_TRACING_ENABLED] ?: false,
+            swipeDownThresholdDp = decodeBoundedFloat(
+                prefs,
+                KEY_SWIPE_DOWN_THRESHOLD_DP,
+                SwitcherConfig.MIN_SWIPE_DOWN_THRESHOLD_DP,
+                SwitcherConfig.MAX_SWIPE_DOWN_THRESHOLD_DP,
+                SwitcherConfig.DEFAULT_SWIPE_DOWN_THRESHOLD_DP,
+            ),
         )
     }
 
@@ -420,6 +430,7 @@ object SwitcherPreferencesCodec {
         prefs[KEY_SLIDEBAR_ITEM_SCALE] = config.slidebarItemScale
         prefs[KEY_SLIDEBAR_TEXT_SCALE] = config.slidebarTextScale
         prefs[KEY_SWIPE_UP_THRESHOLD_DP] = config.swipeUpThresholdDp
+        prefs[KEY_SWIPE_DOWN_THRESHOLD_DP] = config.swipeDownThresholdDp
         prefs[KEY_APP_LAUNCH_TRANSITION_MODE] = config.appLaunchTransitionMode.name
         prefs[KEY_DEBUG_TRACING_ENABLED] = config.debugTracingEnabled
     }
@@ -553,7 +564,7 @@ internal class SwitcherOverlayView(
         stiffness = SpringValue1D.STIFFNESS_SNAPPY,
         dampingRatio = SpringValue1D.DAMPING_CRITICAL,
     )
-    private val requestedPrewarmPackages = HashSet<String>(MAX_RENDER_ITEMS)
+    private val requestedPrewarmKeys = HashSet<AppProfileKey>(MAX_RENDER_ITEMS)
 
     // Pre-allocated geometry & paths
     private val cardRectF = RectF()
@@ -625,6 +636,7 @@ internal class SwitcherOverlayView(
     // Cached shaders & GPU Frosted RenderNode (never rebuilt inside onDraw)
     private val frostedHaloNode = RenderNode("SlideFrostedHalo")
     private var frostedHaloRecordedPkg: String? = null
+    private var frostedHaloRecordedUserId: Int = AppProfileKey.PERSONAL_USER_ID
     private var frostedHaloRecordedBitmap: Bitmap? = null
     private var frostedHaloRecordedAccent: Int = 0
     private var frostedHaloSizePx: Int = 0
@@ -1075,7 +1087,7 @@ internal class SwitcherOverlayView(
         quickFlipFlashAnchorY = if (height > 0) height * 0.45f else 900f
         quickFlipFlashAccent = if (visualConfig.dynamicAppAccentEnabled) {
             val cachedAccent = iconPackRepoProvider()
-                ?.peekMemoryIcon(targetItem.packageName, targetItem.activityName)
+                ?.peekMemoryIcon(targetItem.packageName, targetItem.activityName, targetItem.userId)
                 ?.accentColorArgb
             targetItem.accentColorArgb ?: cachedAccent ?: sysPrimary
         } else {
@@ -1095,7 +1107,7 @@ internal class SwitcherOverlayView(
     fun onIconPackGenerationChanged(generation: Long) {
         if (generation == lastIconPackGeneration) return
         lastIconPackGeneration = generation
-        requestedPrewarmPackages.clear()
+        requestedPrewarmKeys.clear()
         val items = renderState.items
         if (items.isNotEmpty()) {
             refreshMemoryIcons(items, minOf(items.size, MAX_RENDER_ITEMS))
@@ -1128,9 +1140,10 @@ internal class SwitcherOverlayView(
             itemZoomSprings[i].snapTo(1f)
         }
         latchedHomeLabel = LABEL_HOME
-        requestedPrewarmPackages.clear()
+        requestedPrewarmKeys.clear()
         frostedHaloRecordedBitmap = null
         frostedHaloRecordedPkg = null
+        frostedHaloRecordedUserId = AppProfileKey.PERSONAL_USER_ID
         frostedHaloIconScale = -1f
         lastMetricsEdge = null
         lastMetricsItems = null
@@ -2240,16 +2253,18 @@ internal class SwitcherOverlayView(
         val repo = iconPackRepoProvider()
         for (i in 0 until count) {
             val item = items[i]
-            val cachedPrimary = repo?.peekMemoryIcon(item.packageName, item.activityName)
+            val cachedPrimary = repo?.peekMemoryIcon(item.packageName, item.activityName, item.userId)
             primaryBitmaps[i] = cachedPrimary?.bitmap
             itemAccentColors[i] = if (visualConfig.dynamicAppAccentEnabled) {
                 item.accentColorArgb ?: cachedPrimary?.accentColorArgb ?: sysPrimary
             } else {
                 sysPrimary
             }
-            if (cachedPrimary == null && repo != null && requestedPrewarmPackages.add(item.packageName)) {
+            if (cachedPrimary == null && repo != null && requestedPrewarmKeys.add(item.primaryProfileKey)) {
                 coroutineScope.launch {
-                    val resolved = runCatching { repo.resolveAppIcon(item.packageName, item.activityName) }.getOrNull()
+                    val resolved = runCatching {
+                        repo.resolveAppIcon(item.packageName, item.activityName, item.userId)
+                    }.getOrNull()
                     if (resolved != null) {
                         refreshMemoryIcons(renderState.items, minOf(renderState.items.size, MAX_RENDER_ITEMS))
                         syncFrostedHaloNodeIfNeeded()
@@ -2259,13 +2274,15 @@ internal class SwitcherOverlayView(
                 }
             }
 
-            val secPkg = item.secondaryPackageName
-            if (secPkg != null) {
-                val cachedSec = repo?.peekMemoryIcon(secPkg, null)
+            val secKey = item.secondaryProfileKey
+            if (secKey != null) {
+                val cachedSec = repo?.peekMemoryIcon(secKey.packageName, null, secKey.userId)
                 secondaryBitmaps[i] = cachedSec?.bitmap
-                if (cachedSec == null && repo != null && requestedPrewarmPackages.add(secPkg)) {
+                if (cachedSec == null && repo != null && requestedPrewarmKeys.add(secKey)) {
                     coroutineScope.launch {
-                        val resolved = runCatching { repo.resolveAppIcon(secPkg, null) }.getOrNull()
+                        val resolved = runCatching {
+                            repo.resolveAppIcon(secKey.packageName, null, secKey.userId)
+                        }.getOrNull()
                         if (resolved != null) {
                             refreshMemoryIcons(renderState.items, minOf(renderState.items.size, MAX_RENDER_ITEMS))
                             invalidate()
@@ -2302,6 +2319,7 @@ internal class SwitcherOverlayView(
         val iconScale = visualConfig.slideIconScale
 
         if (frostedHaloRecordedPkg == item.packageName &&
+            frostedHaloRecordedUserId == item.userId &&
             frostedHaloRecordedBitmap === bmp &&
             frostedHaloRecordedAccent == accent &&
             frostedHaloSizePx == sizePx &&
@@ -2311,6 +2329,7 @@ internal class SwitcherOverlayView(
             return
         }
         frostedHaloRecordedPkg = item.packageName
+        frostedHaloRecordedUserId = item.userId
         frostedHaloRecordedBitmap = bmp
         frostedHaloRecordedAccent = accent
         frostedHaloSizePx = sizePx

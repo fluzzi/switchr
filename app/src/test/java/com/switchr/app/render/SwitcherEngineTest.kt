@@ -5,6 +5,7 @@ package com.switchr.app.render
 import android.view.Choreographer
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.mutablePreferencesOf
+import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.EdgeSide
 import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.model.SwitcherMode
@@ -149,11 +150,13 @@ class SwitcherEngineTest {
         val triggerHub = EdgeTriggerRuntimeHub().apply { onSessionConnected(1L) }
         val switcherHub = SwitcherRuntimeHub()
         val launchedApps = mutableListOf<String>()
+        val launchedAppsWithUser = mutableListOf<AppProfileKey>()
         val launchedTransitions = mutableListOf<Pair<String, AppLaunchTransitionMode>>()
         val adjacentApps = mutableListOf<String>()
         val globalActions = mutableListOf<SystemGlobalAction>()
         val closedCalls = mutableListOf<Pair<String, Int?>>()
         var isSessionActiveFlag = true
+        var liveForegroundAppOverride: AppProfileKey? = null
 
         private val privController = object : PrivilegedController {
             override val capabilityState: PrivilegedCapabilityState =
@@ -164,8 +167,15 @@ class SwitcherEngineTest {
             override fun launchApp(
                 packageName: String,
                 transitionMode: AppLaunchTransitionMode,
+            ): LaunchAppResult = launchApp(packageName, transitionMode, AppProfileKey.PERSONAL_USER_ID, null)
+            override fun launchApp(
+                packageName: String,
+                transitionMode: AppLaunchTransitionMode,
+                userId: Int,
+                activityName: String?,
             ): LaunchAppResult {
                 launchedApps += packageName
+                launchedAppsWithUser += AppProfileKey(packageName, userId)
                 launchedTransitions += packageName to transitionMode
                 return LaunchAppResult.Launched(usedPrivilegedBypass = forceCloseSupported)
             }
@@ -174,6 +184,12 @@ class SwitcherEngineTest {
             override fun launchAppAdjacent(
                 packageName: String,
                 transitionMode: AppLaunchTransitionMode,
+            ): LaunchAppResult = launchAppAdjacent(packageName, transitionMode, AppProfileKey.PERSONAL_USER_ID, null)
+            override fun launchAppAdjacent(
+                packageName: String,
+                transitionMode: AppLaunchTransitionMode,
+                userId: Int,
+                activityName: String?,
             ): LaunchAppResult {
                 adjacentApps += packageName
                 launchedTransitions += packageName to transitionMode
@@ -251,6 +267,7 @@ class SwitcherEngineTest {
             onTelemetryChanged = { _, _, _, kind ->
                 if (kind != null) telemetryEvents += kind
             },
+            liveForegroundAppProvider = { liveForegroundAppOverride },
         )
 
         fun advanceTo(targetMs: Long) {
@@ -1723,9 +1740,8 @@ class SwitcherEngineTest {
         val swipeUpDisarmY = 1200f - dp(
             SwitcherConfig.DEFAULT_SWIPE_UP_THRESHOLD_DP - SwitcherStateMachine.SWIPE_UP_DISARM_HYSTERESIS_DP,
         )
-        val bottomZoneTop = pixel9Screen.bottom - pixel9Screen.height * SwitcherStateMachine.VERTICAL_DOWN_SCREEN_FRACTION
 
-        // 1. Inside central neutral region (upDelta < 96 dp and Y <= bottomZoneTop) -> NONE and release commits App_1
+        // 1. Inside central neutral region (upDelta < 96 dp and downDelta < 152 dp) -> NONE and release commits App_1
         h.stateMachine.onEdgeTouchDown(
             EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 1000L, pixel9Screen, pixel9Density, snap, emptySet(), liveDefaultCfg,
         )
@@ -1738,9 +1754,9 @@ class SwitcherEngineTest {
 
         h.stateMachine.onEdgeTouchMove(dp(120f), swipeUpArmY + dp(2f), 1030L)
         assertEquals(SlideVerticalAction.NONE, h.viewportHistory.last().activeVerticalActionPreview)
-        h.stateMachine.onEdgeTouchMove(dp(120f), bottomZoneTop - dp(2f), 1040L)
+        h.stateMachine.onEdgeTouchMove(dp(120f), 1200f + dp(150f), 1040L)
         assertEquals(SlideVerticalAction.NONE, h.viewportHistory.last().activeVerticalActionPreview)
-        h.stateMachine.onEdgeTouchUp(dp(120f), bottomZoneTop - dp(2f), 1050L)
+        h.stateMachine.onEdgeTouchUp(dp(120f), 1200f + dp(150f), 1050L)
         assertEquals(listOf("com.app.item1"), h.launchedApps)
 
         // 2. Relative upDelta >= 96 dp arms CANCEL, cancels LIVE_SWITCH_DEBOUNCE, respects 16 dp disarm hysteresis, and rolls back on release
@@ -1771,15 +1787,15 @@ class SwitcherEngineTest {
         h.stateMachine.onEdgeTouchUp(dp(120f), swipeUpArmY - dp(5f), 2180L)
         assertEquals(listOf("com.app.item1", "com.app.item0"), h.launchedApps)
 
-        // 3. Below bottom 1/5 boundary (> bottomZoneTop) arms HOME and commits SystemGlobalAction.HOME on release
+        // 3. Relative downDelta >= 152 dp arms HOME and commits SystemGlobalAction.HOME on release
         h.globalActions.clear()
         h.stateMachine.onEdgeTouchDown(
             EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 3000L, pixel9Screen, pixel9Density, snap, emptySet(), SwitcherConfig(),
         )
         h.stateMachine.onEdgeTouchMove(dp(120f), 1200f, 3020L)
-        h.stateMachine.onEdgeTouchMove(dp(120f), bottomZoneTop + dp(5f), 3040L)
+        h.stateMachine.onEdgeTouchMove(dp(120f), 1200f + dp(152f), 3040L)
         assertEquals(SlideVerticalAction.HOME, h.viewportHistory.last().activeVerticalActionPreview)
-        h.stateMachine.onEdgeTouchUp(dp(120f), bottomZoneTop + dp(5f), 3060L)
+        h.stateMachine.onEdgeTouchUp(dp(120f), 1200f + dp(152f), 3060L)
         assertEquals(listOf(SystemGlobalAction.HOME), h.globalActions)
     }
 
@@ -2423,7 +2439,7 @@ class SwitcherEngineTest {
         hTopCenter.stateMachine.onEdgeTouchMove(dp(120f), 450f - dp(96f), 1040L)
         assertEquals(SlideVerticalAction.CANCEL, hTopCenter.viewportHistory.last().activeVerticalActionPreview)
         assertFalse(hTopCenter.timers.isScheduled(TimerToken.LIVE_SWITCH_DEBOUNCE))
-        hTopCenter.stateMachine.onEdgeTouchMove(dp(120f), 1200f, 1080L) // returns to center -> reschedules Live Switching
+        hTopCenter.stateMachine.onEdgeTouchMove(dp(120f), 450f, 1080L) // returns to verticalAnchorY (450f) -> reschedules Live Switching
         assertEquals(SlideVerticalAction.NONE, hTopCenter.viewportHistory.last().activeVerticalActionPreview)
         assertEquals(
             1080L + SwitcherStateMachine.LIVE_SWITCH_DEBOUNCE_MS,
@@ -2449,13 +2465,13 @@ class SwitcherEngineTest {
         hAltTabTop.stateMachine.onEdgeTouchUp(dp(120f), 450f, 1080L)
         assertEquals(listOf("com.app.item2"), hAltTabTop.launchedApps)
 
-        // 5. Symmetrically for bottom 1/5 (1950f > 1939.2f): < 48 dp push commits App_1; >= 48 dp push arms and commits HOME
+        // 5. Bottom 1/5 start (1950f > 1939.2f): < 48 dp & < 152 dp commit App_1; pushing +152 dp unlocks & commits HOME
         val hBottom = Harness()
         hBottom.stateMachine.onEdgeTouchDown(
             EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1950f, 1000L, pixel9Screen, pixel9Density, snap, emptySet(), liveCfg,
         )
         hBottom.stateMachine.onEdgeTouchMove(dp(120f), 1950f, 1020L)
-        hBottom.stateMachine.onEdgeTouchMove(dp(120f), 1950f + dp(40f), 1040L) // < 48 dp push
+        hBottom.stateMachine.onEdgeTouchMove(dp(120f), 1950f + dp(40f), 1040L) // < 48 dp & < 152 dp
         assertEquals(SlideVerticalAction.NONE, hBottom.viewportHistory.last().activeVerticalActionPreview)
         hBottom.stateMachine.onEdgeTouchUp(dp(120f), 1950f + dp(40f), 1060L)
         assertEquals(listOf("com.app.item1"), hBottom.launchedApps)
@@ -2466,10 +2482,10 @@ class SwitcherEngineTest {
             EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1950f, 2000L, pixel9Screen, pixel9Density, snap, emptySet(), liveCfg,
         )
         hBottomPush.stateMachine.onEdgeTouchMove(dp(120f), 1950f, 2020L)
-        hBottomPush.stateMachine.onEdgeTouchMove(dp(120f), 1950f + dp(48f), 2040L)
+        hBottomPush.stateMachine.onEdgeTouchMove(dp(120f), 1950f + dp(152f), 2040L)
         assertEquals(SlideVerticalAction.HOME, hBottomPush.viewportHistory.last().activeVerticalActionPreview)
         assertFalse(hBottomPush.timers.isScheduled(TimerToken.LIVE_SWITCH_DEBOUNCE))
-        hBottomPush.stateMachine.onEdgeTouchUp(dp(120f), 1950f + dp(48f), 2060L)
+        hBottomPush.stateMachine.onEdgeTouchUp(dp(120f), 1950f + dp(152f), 2060L)
         assertEquals(listOf(SystemGlobalAction.HOME), hBottomPush.globalActions)
     }
 
@@ -2526,9 +2542,8 @@ class SwitcherEngineTest {
         val items = sampleItems(4)
         val snap = mruSnapshot(items, foreground = "com.app.item0", quickSwitchTarget = items[1])
         val liveCfg = SwitcherConfig(liveSwitchingEnabled = true, quickFlipEnabled = false)
-        val bottomZoneTop = pixel9Screen.bottom - pixel9Screen.height * 0.20f // 1939.2 px
 
-        // 1. Relative ΔY Swipe Up (-96 dp from 1200f) vs neutral band (1850f < 1939.2f) vs bottom 1/5 (> 1939.2f):
+        // 1. Relative ΔY Swipe Up (-96 dp from 1200f) vs neutral band (+110/+150 dp < 152 dp) vs Swipe Down (+152 dp):
         val hUpDelta = Harness()
         hUpDelta.stateMachine.onEdgeTouchDown(
             EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 1000L, pixel9Screen, pixel9Density, snap, emptySet(), liveCfg,
@@ -2549,23 +2564,23 @@ class SwitcherEngineTest {
             EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 2000L, pixel9Screen, pixel9Density, snap, emptySet(), SwitcherConfig(quickFlipEnabled = false),
         )
         hNeutralOldQuarter.stateMachine.onEdgeTouchMove(dp(120f), 1200f, 2020L)
-        hNeutralOldQuarter.stateMachine.onEdgeTouchMove(dp(120f), 1850f, 2040L)
+        hNeutralOldQuarter.stateMachine.onEdgeTouchMove(dp(120f), 1200f + dp(110f), 2040L)
         assertEquals(SlideVerticalAction.NONE, hNeutralOldQuarter.viewportHistory.last().activeVerticalActionPreview)
-        hNeutralOldQuarter.stateMachine.onEdgeTouchMove(dp(120f), bottomZoneTop - 1f, 2050L)
+        hNeutralOldQuarter.stateMachine.onEdgeTouchMove(dp(120f), 1200f + dp(150f), 2050L)
         assertEquals(SlideVerticalAction.NONE, hNeutralOldQuarter.viewportHistory.last().activeVerticalActionPreview)
-        hNeutralOldQuarter.stateMachine.onEdgeTouchUp(dp(120f), bottomZoneTop - 1f, 2060L)
+        hNeutralOldQuarter.stateMachine.onEdgeTouchUp(dp(120f), 1200f + dp(150f), 2060L)
         assertEquals(listOf("com.app.item1"), hNeutralOldQuarter.launchedApps)
         assertTrue(hNeutralOldQuarter.globalActions.isEmpty())
 
-        // Crossing strictly past bottomZoneTop (> 1939.2f) arms HOME and commits HOME
+        // Crossing relative +152 dp anywhere (even above bottom 1/5!) arms HOME and commits HOME
         val hBottomFifth = Harness()
         hBottomFifth.stateMachine.onEdgeTouchDown(
             EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 3000L, pixel9Screen, pixel9Density, snap, emptySet(), SwitcherConfig(quickFlipEnabled = false),
         )
         hBottomFifth.stateMachine.onEdgeTouchMove(dp(120f), 1200f, 3020L)
-        hBottomFifth.stateMachine.onEdgeTouchMove(dp(120f), bottomZoneTop + 2f, 3040L)
+        hBottomFifth.stateMachine.onEdgeTouchMove(dp(120f), 1200f + dp(152f), 3040L)
         assertEquals(SlideVerticalAction.HOME, hBottomFifth.viewportHistory.last().activeVerticalActionPreview)
-        hBottomFifth.stateMachine.onEdgeTouchUp(dp(120f), bottomZoneTop + 2f, 3060L)
+        hBottomFifth.stateMachine.onEdgeTouchUp(dp(120f), 1200f + dp(152f), 3060L)
         assertEquals(listOf(SystemGlobalAction.HOME), hBottomFifth.globalActions)
 
         // 2. Reachability-clamped Swipe Up threshold near top bezel (downRawY = 28 dp, swipeUpThresholdDp = 140 dp -> clamped to 24 dp):
@@ -3995,6 +4010,140 @@ class SwitcherEngineTest {
         sm.onEdgeTouchCancel()
         assertEquals(downBefore, downEvents.size)
         assertEquals(endBefore, endEvents.size)
+    }
+
+    @Test
+    fun tkt015AsymmetricSwipeDownThresholdHysteresisReanchorAndCodecCounterexamples() {
+        assertEquals(152f, SwitcherConfig.DEFAULT_SWIPE_DOWN_THRESHOLD_DP, 0.0001f)
+        assertThrowsIllegalArgument("swipeDownThresholdDp < 120") { SwitcherConfig(swipeDownThresholdDp = 119.9f) }
+        assertThrowsIllegalArgument("swipeDownThresholdDp > 220") { SwitcherConfig(swipeDownThresholdDp = 220.1f) }
+        assertThrowsIllegalArgument("swipeDownThresholdDp NaN") { SwitcherConfig(swipeDownThresholdDp = Float.NaN) }
+
+        val cfg = SwitcherConfig(swipeDownThresholdDp = 184f)
+        val prefs = emptyPreferences().toMutablePreferences()
+        SwitcherPreferencesCodec.writeConfig(prefs, cfg)
+        assertEquals(184f, SwitcherPreferencesCodec.decodeConfig(prefs).swipeDownThresholdDp, 0.0001f)
+        assertEquals(
+            152f,
+            SwitcherPreferencesCodec.decodeConfig(emptyPreferences()).swipeDownThresholdDp,
+            0.0001f,
+        )
+        assertEquals(
+            SwitcherConfig.MIN_SWIPE_DOWN_THRESHOLD_DP,
+            SwitcherPreferencesCodec.decodeConfig(
+                mutablePreferencesOf(SwitcherPreferencesCodec.KEY_SWIPE_DOWN_THRESHOLD_DP to 100f),
+            ).swipeDownThresholdDp,
+            0.0001f,
+        )
+        assertEquals(
+            SwitcherConfig.MAX_SWIPE_DOWN_THRESHOLD_DP,
+            SwitcherPreferencesCodec.decodeConfig(
+                mutablePreferencesOf(SwitcherPreferencesCodec.KEY_SWIPE_DOWN_THRESHOLD_DP to 260f),
+            ).swipeDownThresholdDp,
+            0.0001f,
+        )
+        assertEquals(
+            SwitcherConfig.DEFAULT_SWIPE_DOWN_THRESHOLD_DP,
+            SwitcherPreferencesCodec.decodeConfig(
+                mutablePreferencesOf(SwitcherPreferencesCodec.KEY_SWIPE_DOWN_THRESHOLD_DP to Float.NaN),
+            ).swipeDownThresholdDp,
+            0.0001f,
+        )
+
+        val items = sampleItems(4)
+        val snap = mruSnapshot(items, foreground = "com.app.item0", quickSwitchTarget = items[1])
+        val liveCfg = SwitcherConfig(liveSwitchingEnabled = true, quickFlipEnabled = false)
+
+        // 1. Natural thumb drop (+110 dp & +150 dp from 1200f) stays NONE and commits App_1
+        val hDrop = Harness()
+        hDrop.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 1000L, pixel9Screen, pixel9Density, snap, emptySet(), liveCfg,
+        )
+        hDrop.stateMachine.onEdgeTouchMove(dp(120f), 1200f + dp(110f), 1020L)
+        assertEquals(SlideVerticalAction.NONE, hDrop.viewportHistory.last().activeVerticalActionPreview)
+        hDrop.stateMachine.onEdgeTouchMove(dp(120f), 1200f + dp(150f), 1040L)
+        assertEquals(SlideVerticalAction.NONE, hDrop.viewportHistory.last().activeVerticalActionPreview)
+        hDrop.stateMachine.onEdgeTouchUp(dp(120f), 1200f + dp(150f), 1060L)
+        assertEquals(listOf("com.app.item1"), hDrop.launchedApps)
+        assertTrue(hDrop.globalActions.isEmpty())
+
+        // 2. +154 dp from upper half (y = 400f -> ~920 px) arms HOME + 20 dp hysteresis keeps at +140 dp and disarms at +128 dp
+        val hUpper = Harness()
+        hUpper.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 400f, 2000L, pixel9Screen, pixel9Density, snap, emptySet(), liveCfg,
+        )
+        hUpper.stateMachine.onEdgeTouchMove(dp(120f), 400f, 2020L)
+        hUpper.stateMachine.onEdgeTouchMove(dp(120f), 400f + dp(154f), 2040L)
+        assertEquals(SlideVerticalAction.HOME, hUpper.viewportHistory.last().activeVerticalActionPreview)
+        assertEquals(1, hUpper.haptics.count { it == SwitcherHapticCue.DIRECTIONAL_ARM_TICK })
+        assertFalse(hUpper.timers.isScheduled(TimerToken.LIVE_SWITCH_DEBOUNCE))
+
+        hUpper.stateMachine.onEdgeTouchMove(dp(120f), 400f + dp(140f), 2060L)
+        assertEquals(SlideVerticalAction.HOME, hUpper.viewportHistory.last().activeVerticalActionPreview)
+        assertEquals(1, hUpper.haptics.count { it == SwitcherHapticCue.DIRECTIONAL_ARM_TICK })
+
+        hUpper.stateMachine.onEdgeTouchMove(dp(120f), 400f + dp(128f), 2080L)
+        assertEquals(SlideVerticalAction.NONE, hUpper.viewportHistory.last().activeVerticalActionPreview)
+        assertTrue(hUpper.timers.isScheduled(TimerToken.LIVE_SWITCH_DEBOUNCE))
+        hUpper.stateMachine.onEdgeTouchCancel()
+
+        // 3. Guard when swipeDownAction == NONE: never arms, never cancels LIVE_SWITCH_DEBOUNCE, hot toggle wakes cleanly
+        val hNone = Harness()
+        val noneCfg = liveCfg.copy(swipeDownAction = SlideVerticalAction.NONE)
+        hNone.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 400f, 3000L, pixel9Screen, pixel9Density, snap, emptySet(), noneCfg,
+        )
+        hNone.stateMachine.onEdgeTouchMove(dp(120f), 400f, 3010L) // enter SLIDE_ACTIVE horizontally first
+        hNone.stateMachine.onEdgeTouchMove(dp(120f), 400f + dp(170f), 3020L)
+        assertEquals(SlideVerticalAction.NONE, hNone.viewportHistory.last().activeVerticalActionPreview)
+        assertEquals(0, hNone.haptics.count { it == SwitcherHapticCue.DIRECTIONAL_ARM_TICK })
+        assertTrue(hNone.timers.isScheduled(TimerToken.LIVE_SWITCH_DEBOUNCE))
+        hNone.clock.nowMs = 3030L
+        hNone.stateMachine.onConfigUpdated(liveCfg)
+        assertEquals(SlideVerticalAction.HOME, hNone.viewportHistory.last().activeVerticalActionPreview)
+        hNone.clock.nowMs = 3040L
+        hNone.stateMachine.onConfigUpdated(noneCfg)
+        assertEquals(SlideVerticalAction.NONE, hNone.viewportHistory.last().activeVerticalActionPreview)
+        hNone.stateMachine.onEdgeTouchCancel()
+
+        // 4. Start inside bottom 20% (1980f) -> drag up to mid-screen (1000f) -> Alt-Tab wall shuffle (reanchorVerticalAxis) ->
+        //    push down +154 dp from 1000f arms HOME with zero phantom verticalDownOriginGuarded lock!
+        val hReanchor = Harness()
+        hReanchor.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1980f, 4000L, pixel9Screen, pixel9Density, snap, emptySet(), liveCfg,
+        )
+        hReanchor.stateMachine.onEdgeTouchMove(dp(120f), 1980f, 4020L)
+        hReanchor.stateMachine.onEdgeTouchMove(dp(120f), 1000f, 4040L) // drag up to mid-screen (arms CANCEL)
+        hReanchor.stateMachine.onEdgeTouchMove(dp(80f), 1000f, 4060L) // touch origin wall at 1000f -> re-anchors
+        hReanchor.stateMachine.onEdgeTouchMove(dp(120f), 1000f, 4080L) // detach -> shuffled to item 1, anchor=1000f
+        assertEquals(1, hReanchor.stateMachine.selectedIndex)
+        assertEquals(SlideVerticalAction.NONE, hReanchor.viewportHistory.last().activeVerticalActionPreview)
+        hReanchor.stateMachine.onEdgeTouchMove(dp(120f), 1000f + dp(154f), 4100L)
+        assertEquals(SlideVerticalAction.HOME, hReanchor.viewportHistory.last().activeVerticalActionPreview)
+        hReanchor.stateMachine.onEdgeTouchUp(dp(120f), 1000f + dp(154f), 4120L)
+        assertEquals(listOf(SystemGlobalAction.HOME), hReanchor.globalActions)
+
+        // 5. Work-profile reconciliation on gesture down preserves userId in AppProfileKey!
+        val hWork = Harness()
+        val slack0 = SwitcherItemModel(packageName = "com.slack", label = "Slack", userId = 0, isWorkProfile = false)
+        val slack10 = SwitcherItemModel(packageName = "com.slack", label = "Slack Work", userId = 10, isWorkProfile = true)
+        val snapWork = MruRuntimeSnapshot(
+            isHydrated = true,
+            currentExternalForegroundPackage = null,
+            currentExternalForegroundUserId = 0,
+            leftSwitcherItems = listOf(slack0, slack10),
+            rightSwitcherItems = listOf(slack0, slack10),
+            quickSwitchTarget = slack0,
+        )
+        hWork.liveForegroundAppOverride = AppProfileKey("com.slack", 0)
+        hWork.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 5000L, pixel9Screen, pixel9Density, snapWork, emptySet(),
+            liveCfg.copy(liveSwitchingEnabled = false),
+        )
+        hWork.stateMachine.onEdgeTouchMove(dp(120f), 1200f, 5020L)
+        hWork.stateMachine.onEdgeTouchUp(dp(120f), 1200f, 5040L)
+        assertEquals(AppProfileKey("com.slack", 10), hWork.launchedAppsWithUser.single())
+        assertEquals(10, (hWork.commits.single() as SwitcherCommitAction.LaunchItem).item.userId)
     }
 
     private fun assertThrowsIllegalArgument(caseName: String, block: () -> Unit) {

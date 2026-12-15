@@ -1,7 +1,9 @@
 package com.switchr.app.mru
 
+import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.EdgeSide
 import com.switchr.app.model.SwitcherItemModel
+import com.switchr.app.model.WebApkIdentityResolver
 import com.switchr.app.trigger.EdgeExclusionMode
 import com.switchr.app.trigger.ObservedWindow
 import com.switchr.app.trigger.PinnedSetBinding
@@ -13,59 +15,168 @@ data class LaunchableAppInfo(
     val packageName: String,
     val activityName: String? = null,
     val label: String,
+    val userId: Int = AppProfileKey.PERSONAL_USER_ID,
+    val isWorkProfile: Boolean = false,
 ) {
     init {
-        require(packageName.isNotBlank() && packageName == packageName.trim()) {
-            "packageName must be non-blank and trimmed: '$packageName'"
+        require(packageName.isNotBlank() && packageName == packageName.trim() && !packageName.contains('@')) {
+            "packageName must be non-blank, trimmed, and without '@': '$packageName'"
         }
         require(label.isNotBlank()) { "label must not be blank" }
         require(activityName == null || (activityName.isNotBlank() && activityName == activityName.trim())) {
             "activityName must be null or non-blank and trimmed"
         }
+        require(userId >= 0) { "userId must be >= 0" }
     }
+
+    val profileKey: AppProfileKey = AppProfileKey(packageName, userId)
 }
 
 class CatalogSnapshot private constructor(
+    val appsByKey: Map<AppProfileKey, LaunchableAppInfo>,
     val appsByPackage: Map<String, LaunchableAppInfo>,
     val isAuthoritative: Boolean,
 ) {
+    fun find(key: AppProfileKey): LaunchableAppInfo? = appsByKey[key]
+
+    fun find(packageName: String, userId: Int = AppProfileKey.PERSONAL_USER_ID): LaunchableAppInfo? {
+        if (userId < 0 || packageName.isBlank() || packageName != packageName.trim() || packageName.contains('@')) {
+            return null
+        }
+        if (packageName.any { it.isWhitespace() }) return null
+        return appsByKey[AppProfileKey(packageName, userId)]
+    }
+
+    fun profilesForPackage(packageName: String): List<LaunchableAppInfo> {
+        if (packageName.isBlank()) return emptyList()
+        val matches = appsByKey.values.filter { it.packageName == packageName }
+        return if (matches.size <= 1) matches else java.util.List.copyOf(matches)
+    }
+
+    fun findUniqueForPackageOrNull(packageName: String): LaunchableAppInfo? {
+        var found: LaunchableAppInfo? = null
+        for (info in appsByKey.values) {
+            if (info.packageName == packageName) {
+                if (found != null) return null
+                found = info
+            }
+        }
+        return found
+    }
+
+    fun uniqueInstalledWebApkOrNull(): LaunchableAppInfo? {
+        var found: LaunchableAppInfo? = null
+        for (info in appsByKey.values) {
+            if (WebApkIdentityResolver.isWebApkPackage(info.packageName)) {
+                if (found != null) return null
+                found = info
+            }
+        }
+        return found
+    }
+
     fun copy(
         appsByPackage: Map<String, LaunchableAppInfo> = this.appsByPackage,
         isAuthoritative: Boolean = this.isAuthoritative,
-    ): CatalogSnapshot = invoke(
-        appsByPackage = appsByPackage,
-        isAuthoritative = isAuthoritative,
-    )
+        appsByKey: Map<AppProfileKey, LaunchableAppInfo> = this.appsByKey,
+    ): CatalogSnapshot = when {
+        appsByKey != this.appsByKey -> fromKeyedApps(
+            appsByKey = appsByKey,
+            isAuthoritative = isAuthoritative,
+        )
+        appsByPackage != this.appsByPackage -> invoke(
+            appsByPackage = appsByPackage,
+            isAuthoritative = isAuthoritative,
+        )
+        else -> CatalogSnapshot(
+            appsByKey = this.appsByKey,
+            appsByPackage = this.appsByPackage,
+            isAuthoritative = isAuthoritative,
+        )
+    }
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
         if (other !is CatalogSnapshot) return false
-        return appsByPackage == other.appsByPackage && isAuthoritative == other.isAuthoritative
+        return appsByKey == other.appsByKey && isAuthoritative == other.isAuthoritative
     }
 
     override fun hashCode(): Int {
-        var result = appsByPackage.hashCode()
+        var result = appsByKey.hashCode()
         result = 31 * result + isAuthoritative.hashCode()
         return result
     }
 
     override fun toString(): String =
-        "CatalogSnapshot(appsByPackage=$appsByPackage, isAuthoritative=$isAuthoritative)"
+        "CatalogSnapshot(appsByKey=$appsByKey, isAuthoritative=$isAuthoritative)"
 
     companion object {
+        private fun buildDerivedPackageMap(
+            byKey: Map<AppProfileKey, LaunchableAppInfo>,
+        ): Map<String, LaunchableAppInfo> {
+            val byPackage = LinkedHashMap<String, LaunchableAppInfo>(byKey.size)
+            for (info in byKey.values) {
+                val existing = byPackage[info.packageName]
+                if (existing == null ||
+                    (existing.userId != AppProfileKey.PERSONAL_USER_ID && info.userId == AppProfileKey.PERSONAL_USER_ID)
+                ) {
+                    byPackage[info.packageName] = info
+                }
+            }
+            return java.util.Map.copyOf(byPackage)
+        }
+
+        fun fromApps(
+            apps: Iterable<LaunchableAppInfo>,
+            isAuthoritative: Boolean = true,
+        ): CatalogSnapshot {
+            val byKey = LinkedHashMap<AppProfileKey, LaunchableAppInfo>()
+            for (info in apps) {
+                byKey[info.profileKey] = info
+            }
+            val copiedByKey = java.util.Map.copyOf(byKey)
+            return CatalogSnapshot(
+                appsByKey = copiedByKey,
+                appsByPackage = buildDerivedPackageMap(copiedByKey),
+                isAuthoritative = isAuthoritative,
+            )
+        }
+
+        fun fromKeyedApps(
+            appsByKey: Map<AppProfileKey, LaunchableAppInfo> = emptyMap(),
+            isAuthoritative: Boolean = true,
+        ): CatalogSnapshot {
+            val normalized = LinkedHashMap<AppProfileKey, LaunchableAppInfo>(appsByKey.size)
+            for ((key, info) in appsByKey) {
+                require(key == info.profileKey) {
+                    "CatalogSnapshot key '$key' must match info.profileKey '${info.profileKey}'"
+                }
+                normalized[key] = info
+            }
+            val copiedByKey = java.util.Map.copyOf(normalized)
+            return CatalogSnapshot(
+                appsByKey = copiedByKey,
+                appsByPackage = buildDerivedPackageMap(copiedByKey),
+                isAuthoritative = isAuthoritative,
+            )
+        }
+
         operator fun invoke(
             appsByPackage: Map<String, LaunchableAppInfo> = emptyMap(),
             isAuthoritative: Boolean = true,
         ): CatalogSnapshot {
-            val normalized = LinkedHashMap<String, LaunchableAppInfo>(appsByPackage.size)
+            val normalizedByPackage = LinkedHashMap<String, LaunchableAppInfo>(appsByPackage.size)
+            val normalizedByKey = LinkedHashMap<AppProfileKey, LaunchableAppInfo>(appsByPackage.size)
             for ((key, info) in appsByPackage) {
                 require(key == info.packageName) {
                     "CatalogSnapshot key '$key' must match info.packageName '${info.packageName}'"
                 }
-                normalized[key] = info
+                normalizedByPackage[key] = info
+                normalizedByKey[info.profileKey] = info
             }
             return CatalogSnapshot(
-                appsByPackage = java.util.Map.copyOf(normalized),
+                appsByKey = java.util.Map.copyOf(normalizedByKey),
+                appsByPackage = java.util.Map.copyOf(normalizedByPackage),
                 isAuthoritative = isAuthoritative,
             )
         }
@@ -76,10 +187,11 @@ data class MruEntry(
     val packageName: String,
     val activityName: String? = null,
     val lastActiveEpochMs: Long,
+    val userId: Int = AppProfileKey.PERSONAL_USER_ID,
 ) {
     init {
-        require(packageName.isNotBlank() && packageName == packageName.trim()) {
-            "packageName must be non-blank and trimmed: '$packageName'"
+        require(packageName.isNotBlank() && packageName == packageName.trim() && !packageName.contains('@')) {
+            "packageName must be non-blank, trimmed, and without '@': '$packageName'"
         }
         require(activityName == null || (activityName.isNotBlank() && activityName == activityName.trim())) {
             "activityName must be null or non-blank and trimmed"
@@ -87,36 +199,59 @@ data class MruEntry(
         require(lastActiveEpochMs >= 0L) {
             "lastActiveEpochMs ($lastActiveEpochMs) must be >= 0"
         }
+        require(userId >= 0) { "userId must be >= 0" }
     }
+
+    val profileKey: AppProfileKey = AppProfileKey(packageName, userId)
 }
 
 data class PinnedItemSpec(
     val packageName: String,
     val secondaryPackageName: String? = null,
     val activityName: String? = null,
+    val userId: Int = AppProfileKey.PERSONAL_USER_ID,
+    val secondaryUserId: Int = AppProfileKey.PERSONAL_USER_ID,
 ) {
     init {
-        require(packageName.isNotBlank() && packageName == packageName.trim()) {
-            "packageName must be non-blank and trimmed: '$packageName'"
+        require(packageName.isNotBlank() && packageName == packageName.trim() && !packageName.contains('@')) {
+            "packageName must be non-blank, trimmed, and without '@': '$packageName'"
         }
         require(activityName == null || (activityName.isNotBlank() && activityName == activityName.trim())) {
             "activityName must be null or non-blank and trimmed"
         }
+        require(userId >= 0) { "userId must be >= 0" }
+        require(secondaryUserId >= 0) { "secondaryUserId must be >= 0" }
         if (secondaryPackageName != null) {
-            require(secondaryPackageName.isNotBlank() && secondaryPackageName == secondaryPackageName.trim()) {
-                "secondaryPackageName must be non-blank and trimmed: '$secondaryPackageName'"
+            require(
+                secondaryPackageName.isNotBlank() &&
+                    secondaryPackageName == secondaryPackageName.trim() &&
+                    !secondaryPackageName.contains('@'),
+            ) {
+                "secondaryPackageName must be non-blank, trimmed, and without '@': '$secondaryPackageName'"
             }
-            require(secondaryPackageName != packageName) {
-                "AppPair secondaryPackageName must differ from primary packageName"
+            require(secondaryPackageName != packageName || secondaryUserId != userId) {
+                "AppPair secondary app must differ from primary (packageName, userId)"
+            }
+        } else {
+            require(secondaryUserId == AppProfileKey.PERSONAL_USER_ID) {
+                "secondaryUserId requires secondaryPackageName"
             }
         }
     }
+
+    val primaryProfileKey: AppProfileKey = AppProfileKey(packageName, userId)
+
+    val secondaryProfileKey: AppProfileKey? =
+        secondaryPackageName?.let { AppProfileKey(it, secondaryUserId) }
 
     val isAppPair: Boolean
         get() = secondaryPackageName != null
 
     fun referencesPackage(pkg: String): Boolean =
         packageName == pkg || secondaryPackageName == pkg
+
+    fun referencesApp(app: AppProfileKey): Boolean =
+        primaryProfileKey == app || secondaryProfileKey == app
 }
 
 class PinnedAppsConfig private constructor(
@@ -141,6 +276,19 @@ class PinnedAppsConfig private constructor(
         val filterFn: (PinnedItemSpec) -> Boolean = { spec ->
             spec.packageName !in removedPackages &&
                 (spec.secondaryPackageName == null || spec.secondaryPackageName !in removedPackages)
+        }
+        return invoke(
+            sharedPinned = sharedPinned.filter(filterFn),
+            leftPinned = leftPinned.filter(filterFn),
+            rightPinned = rightPinned.filter(filterFn),
+        )
+    }
+
+    fun withoutApps(removedApps: Set<AppProfileKey>): PinnedAppsConfig {
+        if (removedApps.isEmpty()) return this
+        val filterFn: (PinnedItemSpec) -> Boolean = { spec ->
+            spec.primaryProfileKey !in removedApps &&
+                (spec.secondaryProfileKey == null || spec.secondaryProfileKey !in removedApps)
         }
         return invoke(
             sharedPinned = sharedPinned.filter(filterFn),
@@ -180,10 +328,10 @@ class PinnedAppsConfig private constructor(
     companion object {
         private fun deduplicateSlot(items: List<PinnedItemSpec>): List<PinnedItemSpec> {
             if (items.isEmpty()) return emptyList()
-            val seen = HashSet<Pair<String, String?>>(items.size)
+            val seen = HashSet<Pair<AppProfileKey, AppProfileKey?>>(items.size)
             val unique = ArrayList<PinnedItemSpec>(items.size)
             for (item in items) {
-                if (seen.add(item.packageName to item.secondaryPackageName)) {
+                if (seen.add(item.primaryProfileKey to item.secondaryProfileKey)) {
                     unique += item
                 }
             }
@@ -222,6 +370,7 @@ class WindowStateEventSignal private constructor(
     val observedWindows: List<ObservedWindow>,
     val dynamicImePackages: Set<String>,
     val capturedAtEpochMs: Long,
+    val eventUserId: Int,
 ) {
     fun copy(
         eventType: Int = this.eventType,
@@ -231,6 +380,7 @@ class WindowStateEventSignal private constructor(
         observedWindows: List<ObservedWindow> = this.observedWindows,
         dynamicImePackages: Set<String> = this.dynamicImePackages,
         capturedAtEpochMs: Long = this.capturedAtEpochMs,
+        eventUserId: Int = this.eventUserId,
     ): WindowStateEventSignal = invoke(
         eventType = eventType,
         eventWindowId = eventWindowId,
@@ -239,6 +389,7 @@ class WindowStateEventSignal private constructor(
         observedWindows = observedWindows,
         dynamicImePackages = dynamicImePackages,
         capturedAtEpochMs = capturedAtEpochMs,
+        eventUserId = eventUserId,
     )
 
     override fun equals(other: Any?): Boolean {
@@ -250,7 +401,8 @@ class WindowStateEventSignal private constructor(
             eventClassName == other.eventClassName &&
             observedWindows == other.observedWindows &&
             dynamicImePackages == other.dynamicImePackages &&
-            capturedAtEpochMs == other.capturedAtEpochMs
+            capturedAtEpochMs == other.capturedAtEpochMs &&
+            eventUserId == other.eventUserId
     }
 
     override fun hashCode(): Int {
@@ -261,6 +413,7 @@ class WindowStateEventSignal private constructor(
         result = 31 * result + observedWindows.hashCode()
         result = 31 * result + dynamicImePackages.hashCode()
         result = 31 * result + capturedAtEpochMs.hashCode()
+        result = 31 * result + eventUserId
         return result
     }
 
@@ -268,7 +421,7 @@ class WindowStateEventSignal private constructor(
         "WindowStateEventSignal(eventType=$eventType, eventWindowId=$eventWindowId, " +
             "eventPackageName=$eventPackageName, eventClassName=$eventClassName, " +
             "observedWindows=$observedWindows, dynamicImePackages=$dynamicImePackages, " +
-            "capturedAtEpochMs=$capturedAtEpochMs)"
+            "capturedAtEpochMs=$capturedAtEpochMs, eventUserId=$eventUserId)"
 
     companion object {
         operator fun invoke(
@@ -279,15 +432,20 @@ class WindowStateEventSignal private constructor(
             observedWindows: List<ObservedWindow> = emptyList(),
             dynamicImePackages: Set<String> = emptySet(),
             capturedAtEpochMs: Long,
-        ): WindowStateEventSignal = WindowStateEventSignal(
-            eventType = eventType,
-            eventWindowId = eventWindowId,
-            eventPackageName = eventPackageName,
-            eventClassName = eventClassName,
-            observedWindows = java.util.List.copyOf(observedWindows),
-            dynamicImePackages = java.util.Set.copyOf(dynamicImePackages),
-            capturedAtEpochMs = capturedAtEpochMs,
-        )
+            eventUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+        ): WindowStateEventSignal {
+            require(eventUserId >= 0) { "eventUserId must be >= 0" }
+            return WindowStateEventSignal(
+                eventType = eventType,
+                eventWindowId = eventWindowId,
+                eventPackageName = eventPackageName,
+                eventClassName = eventClassName,
+                observedWindows = java.util.List.copyOf(observedWindows),
+                dynamicImePackages = java.util.Set.copyOf(dynamicImePackages),
+                capturedAtEpochMs = capturedAtEpochMs,
+                eventUserId = eventUserId,
+            )
+        }
     }
 }
 
@@ -339,15 +497,15 @@ class MruPersistedState private constructor(
     companion object {
         fun normalizeMruEntries(entries: List<MruEntry>): List<MruEntry> {
             if (entries.isEmpty()) return emptyList()
-            val byPkg = LinkedHashMap<String, MruEntry>(entries.size)
+            val byKey = LinkedHashMap<AppProfileKey, MruEntry>(entries.size)
             for (entry in entries) {
-                val existing = byPkg[entry.packageName]
+                val existing = byKey[entry.profileKey]
                 if (existing == null || entry.lastActiveEpochMs > existing.lastActiveEpochMs) {
-                    byPkg[entry.packageName] = entry
+                    byKey[entry.profileKey] = entry
                 }
             }
-            val list = ArrayList<MruEntry>(minOf(MAX_MRU_HISTORY_SIZE, byPkg.size))
-            for (entry in byPkg.values) {
+            val list = ArrayList<MruEntry>(minOf(MAX_MRU_HISTORY_SIZE, byKey.size))
+            for (entry in byKey.values) {
                 list += entry
                 if (list.size >= MAX_MRU_HISTORY_SIZE) break
             }
@@ -362,19 +520,21 @@ class MruPersistedState private constructor(
             edgeExclusions: Map<String, EdgeExclusionMode> = emptyMap(),
         ): MruPersistedState {
             val normalizedBlacklist = LinkedHashSet<String>(blacklistedPackages.size)
-            for (pkg in blacklistedPackages) {
-                require(pkg.isNotBlank() && pkg == pkg.trim()) {
-                    "Blacklisted package must be non-blank and trimmed: '$pkg'"
+            for (rawKey in blacklistedPackages) {
+                val canonicalKey = AppProfileKey.fromStorageKeyOrNull(rawKey)?.toStorageKey()
+                require(canonicalKey != null && rawKey == rawKey.trim()) {
+                    "Blacklisted app key must be a valid storage key: '$rawKey'"
                 }
-                normalizedBlacklist.add(pkg)
+                normalizedBlacklist.add(canonicalKey)
             }
             val normalizedExclusions = LinkedHashMap<String, EdgeExclusionMode>(edgeExclusions.size)
-            for ((pkg, mode) in edgeExclusions) {
-                require(pkg.isNotBlank() && pkg == pkg.trim()) {
-                    "Exclusion package key must be non-blank and trimmed: '$pkg'"
+            for ((rawKey, mode) in edgeExclusions) {
+                val canonicalKey = AppProfileKey.fromStorageKeyOrNull(rawKey)?.toStorageKey()
+                require(canonicalKey != null && rawKey == rawKey.trim()) {
+                    "Exclusion app key must be a valid storage key: '$rawKey'"
                 }
                 if (mode != EdgeExclusionMode.NONE) {
-                    normalizedExclusions[pkg] = mode
+                    normalizedExclusions[canonicalKey] = mode
                 }
             }
             return MruPersistedState(
@@ -410,7 +570,12 @@ class MruRuntimeSnapshot private constructor(
     val leftSwitcherItems: List<SwitcherItemModel>,
     val rightSwitcherItems: List<SwitcherItemModel>,
     val launchableApps: List<LaunchableAppInfo>,
+    val currentExternalForegroundUserId: Int,
 ) {
+    val currentExternalForegroundApp: AppProfileKey? =
+        currentExternalForegroundPackage
+            ?.let { AppProfileKey(it, currentExternalForegroundUserId) }
+
     fun itemsForEdge(edge: EdgeSide): List<SwitcherItemModel> =
         if (edge == EdgeSide.LEFT) leftSwitcherItems else rightSwitcherItems
 
@@ -430,6 +595,7 @@ class MruRuntimeSnapshot private constructor(
         leftSwitcherItems: List<SwitcherItemModel> = this.leftSwitcherItems,
         rightSwitcherItems: List<SwitcherItemModel> = this.rightSwitcherItems,
         launchableApps: List<LaunchableAppInfo> = this.launchableApps,
+        currentExternalForegroundUserId: Int = this.currentExternalForegroundUserId,
     ): MruRuntimeSnapshot = invoke(
         isHydrated = isHydrated,
         isPersistenceDegraded = isPersistenceDegraded,
@@ -446,6 +612,7 @@ class MruRuntimeSnapshot private constructor(
         leftSwitcherItems = leftSwitcherItems,
         rightSwitcherItems = rightSwitcherItems,
         launchableApps = launchableApps,
+        currentExternalForegroundUserId = currentExternalForegroundUserId,
     )
 
     override fun equals(other: Any?): Boolean {
@@ -454,6 +621,7 @@ class MruRuntimeSnapshot private constructor(
         return isHydrated == other.isHydrated &&
             isPersistenceDegraded == other.isPersistenceDegraded &&
             currentExternalForegroundPackage == other.currentExternalForegroundPackage &&
+            currentExternalForegroundUserId == other.currentExternalForegroundUserId &&
             quickSwitchTarget == other.quickSwitchTarget &&
             mruHistory == other.mruHistory &&
             pinnedApps == other.pinnedApps &&
@@ -472,6 +640,7 @@ class MruRuntimeSnapshot private constructor(
         var result = isHydrated.hashCode()
         result = 31 * result + isPersistenceDegraded.hashCode()
         result = 31 * result + (currentExternalForegroundPackage?.hashCode() ?: 0)
+        result = 31 * result + currentExternalForegroundUserId
         result = 31 * result + (quickSwitchTarget?.hashCode() ?: 0)
         result = 31 * result + mruHistory.hashCode()
         result = 31 * result + pinnedApps.hashCode()
@@ -490,6 +659,7 @@ class MruRuntimeSnapshot private constructor(
     override fun toString(): String =
         "MruRuntimeSnapshot(isHydrated=$isHydrated, isPersistenceDegraded=$isPersistenceDegraded, " +
             "currentExternalForegroundPackage=$currentExternalForegroundPackage, " +
+            "currentExternalForegroundUserId=$currentExternalForegroundUserId, " +
             "quickSwitchTarget=$quickSwitchTarget, mruHistory=$mruHistory, pinnedApps=$pinnedApps, " +
             "pinnedSetBinding=$pinnedSetBinding, blacklistedPackages=$blacklistedPackages, " +
             "edgeExclusions=$edgeExclusions, installedLaunchableCount=$installedLaunchableCount, " +
@@ -515,33 +685,46 @@ class MruRuntimeSnapshot private constructor(
             leftSwitcherItems: List<SwitcherItemModel> = emptyList(),
             rightSwitcherItems: List<SwitcherItemModel> = emptyList(),
             launchableApps: List<LaunchableAppInfo> = emptyList(),
-        ): MruRuntimeSnapshot = MruRuntimeSnapshot(
-            isHydrated = isHydrated,
-            isPersistenceDegraded = isPersistenceDegraded,
-            currentExternalForegroundPackage = currentExternalForegroundPackage,
-            quickSwitchTarget = quickSwitchTarget,
-            mruHistory = java.util.List.copyOf(mruHistory),
-            pinnedApps = pinnedApps,
-            pinnedSetBinding = pinnedSetBinding,
-            blacklistedPackages = java.util.Set.copyOf(blacklistedPackages),
-            edgeExclusions = java.util.Map.copyOf(edgeExclusions),
-            installedLaunchableCount = installedLaunchableCount,
-            usageStatsPermission = usageStatsPermission,
-            lastBootstrapMergedCount = lastBootstrapMergedCount,
-            leftSwitcherItems = java.util.List.copyOf(leftSwitcherItems),
-            rightSwitcherItems = java.util.List.copyOf(rightSwitcherItems),
-            launchableApps = java.util.List.copyOf(launchableApps),
-        )
+            currentExternalForegroundUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+        ): MruRuntimeSnapshot {
+            require(currentExternalForegroundUserId >= 0) {
+                "currentExternalForegroundUserId must be >= 0"
+            }
+            return MruRuntimeSnapshot(
+                isHydrated = isHydrated,
+                isPersistenceDegraded = isPersistenceDegraded,
+                currentExternalForegroundPackage = currentExternalForegroundPackage,
+                quickSwitchTarget = quickSwitchTarget,
+                mruHistory = java.util.List.copyOf(mruHistory),
+                pinnedApps = pinnedApps,
+                pinnedSetBinding = pinnedSetBinding,
+                blacklistedPackages = java.util.Set.copyOf(blacklistedPackages),
+                edgeExclusions = java.util.Map.copyOf(edgeExclusions),
+                installedLaunchableCount = installedLaunchableCount,
+                usageStatsPermission = usageStatsPermission,
+                lastBootstrapMergedCount = lastBootstrapMergedCount,
+                leftSwitcherItems = java.util.List.copyOf(leftSwitcherItems),
+                rightSwitcherItems = java.util.List.copyOf(rightSwitcherItems),
+                launchableApps = java.util.List.copyOf(launchableApps),
+                currentExternalForegroundUserId = currentExternalForegroundUserId,
+            )
+        }
     }
 }
 
 sealed interface MruRuntimeCommand {
     data class PerformGlobalAction(val action: SystemGlobalAction) : MruRuntimeCommand
     data object QuickSwitchPrevious : MruRuntimeCommand
-    data class SwitchToPackage(val packageName: String) : MruRuntimeCommand
+    data class SwitchToPackage(
+        val packageName: String,
+        val userId: Int = AppProfileKey.PERSONAL_USER_ID,
+        val activityName: String? = null,
+    ) : MruRuntimeCommand
     data class LaunchAdjacentPackage(
         val packageName: String,
         val requestSplitScreenFirst: Boolean = false,
+        val userId: Int = AppProfileKey.PERSONAL_USER_ID,
+        val activityName: String? = null,
     ) : MruRuntimeCommand
     data object RefreshBootstrap : MruRuntimeCommand
 }

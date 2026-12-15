@@ -1,6 +1,8 @@
 package com.switchr.app.trigger
 
+import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.EdgeSide
+import com.switchr.app.model.WebApkIdentityResolver
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -38,6 +40,7 @@ data class WindowEnvironmentSnapshot(
     val isImeVisible: Boolean,
     val imeBounds: ScreenRect?,
     val isFullscreen: Boolean,
+    val foregroundUserId: Int = AppProfileKey.PERSONAL_USER_ID,
 )
 
 data class ForegroundResolutionResult(
@@ -60,6 +63,7 @@ object WindowSnapshotAnalyzer {
 
     const val REASON_ACCEPTED_APP: String = "accepted_app"
     const val REASON_ACCEPTED_HOME: String = "accepted_home"
+    const val REASON_DEFERRED_WEBAPK_DISAMBIGUATION: String = "deferred_webapk_disambiguation"
     const val REASON_REJECTED_OWN_MISSING_WINDOW: String = "rejected_own_missing_window"
     const val REASON_REJECTED_UNLAUNCHABLE: String = "rejected_unlaunchable"
     const val REASON_REJECTED_NON_APP: String = "rejected_non_app"
@@ -109,6 +113,7 @@ object WindowSnapshotAnalyzer {
         foregroundAppPackage: String?,
         windows: List<ObservedWindow>,
         statusBarInsetVisible: Boolean? = null,
+        foregroundUserId: Int = AppProfileKey.PERSONAL_USER_ID,
     ): WindowEnvironmentSnapshot {
         if (screenBounds.width < 2 || screenBounds.height < 1 || !density.isFinite() || density <= 0f) {
             return WindowEnvironmentSnapshot(
@@ -118,6 +123,7 @@ object WindowSnapshotAnalyzer {
                 isImeVisible = false,
                 imeBounds = null,
                 isFullscreen = false,
+                foregroundUserId = foregroundUserId.coerceAtLeast(AppProfileKey.PERSONAL_USER_ID),
             )
         }
 
@@ -176,6 +182,7 @@ object WindowSnapshotAnalyzer {
             isImeVisible = hasValidIme,
             imeBounds = imeBounds,
             isFullscreen = isFullscreen,
+            foregroundUserId = foregroundUserId.coerceAtLeast(AppProfileKey.PERSONAL_USER_ID),
         )
     }
 
@@ -342,6 +349,8 @@ interface WindowHistoryLookup {
     fun wasPreviouslySeenAsApplicationWindow(windowId: Int): Boolean
 
     fun packageForApplicationWindow(windowId: Int): String?
+
+    fun userIdForApplicationWindow(windowId: Int): Int = AppProfileKey.PERSONAL_USER_ID
 }
 
 /**
@@ -364,6 +373,7 @@ class WindowPackageTracker(
     private val lock = Any()
     private val pkgIds = IntArray(maxTrackedPackages)
     private val pkgNames = arrayOfNulls<String>(maxTrackedPackages)
+    private val pkgUserIds = IntArray(maxTrackedPackages)
     private val pkgTicks = LongArray(maxTrackedPackages)
     private var pkgCount: Int = 0
 
@@ -386,24 +396,32 @@ class WindowPackageTracker(
         }
     }
 
-    fun recordApplicationWindow(windowId: Int, packageName: String) {
-        if (windowId < 0) return
+    fun recordApplicationWindow(
+        windowId: Int,
+        packageName: String,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
+    ) {
+        if (windowId < 0 || userId < 0) return
         val pkg = packageName.trim()
         if (pkg.isEmpty() || pkg == WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE) return
         synchronized(lock) {
-            putPackageLocked(windowId, pkg)
+            putPackageLocked(windowId, pkg, userId)
         }
     }
 
-    fun recordPackageIfUnmapped(windowId: Int, packageName: String) {
-        if (windowId < 0) return
+    fun recordPackageIfUnmapped(
+        windowId: Int,
+        packageName: String,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
+    ) {
+        if (windowId < 0 || userId < 0) return
         val pkg = packageName.trim()
         if (pkg.isEmpty() || pkg == WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE) return
         synchronized(lock) {
             for (i in 0 until pkgCount) {
                 if (pkgIds[i] == windowId) return
             }
-            putPackageLocked(windowId, pkg)
+            putPackageLocked(windowId, pkg, userId)
         }
     }
 
@@ -417,8 +435,33 @@ class WindowPackageTracker(
                     val last = pkgCount - 1
                     pkgIds[i] = pkgIds[last]
                     pkgNames[i] = pkgNames[last]
+                    pkgUserIds[i] = pkgUserIds[last]
                     pkgTicks[i] = pkgTicks[last]
                     pkgNames[last] = null
+                    pkgUserIds[last] = 0
+                    pkgCount = last
+                } else {
+                    i++
+                }
+            }
+        }
+    }
+
+    fun removeApp(packageName: String, userId: Int) {
+        if (userId < 0) return
+        val pkg = packageName.trim()
+        if (pkg.isEmpty()) return
+        synchronized(lock) {
+            var i = 0
+            while (i < pkgCount) {
+                if (pkgNames[i] == pkg && pkgUserIds[i] == userId) {
+                    val last = pkgCount - 1
+                    pkgIds[i] = pkgIds[last]
+                    pkgNames[i] = pkgNames[last]
+                    pkgUserIds[i] = pkgUserIds[last]
+                    pkgTicks[i] = pkgTicks[last]
+                    pkgNames[last] = null
+                    pkgUserIds[last] = 0
                     pkgCount = last
                 } else {
                     i++
@@ -431,6 +474,7 @@ class WindowPackageTracker(
         synchronized(lock) {
             pkgIds.fill(0)
             pkgNames.fill(null)
+            pkgUserIds.fill(0)
             pkgTicks.fill(0L)
             pkgCount = 0
             seenIds.fill(0)
@@ -460,6 +504,16 @@ class WindowPackageTracker(
         }
     }
 
+    override fun userIdForApplicationWindow(windowId: Int): Int {
+        if (windowId < 0) return AppProfileKey.PERSONAL_USER_ID
+        synchronized(lock) {
+            for (i in 0 until pkgCount) {
+                if (pkgIds[i] == windowId) return pkgUserIds[i]
+            }
+            return AppProfileKey.PERSONAL_USER_ID
+        }
+    }
+
     private fun touchSeenLocked(windowId: Int) {
         val tick = ++tickCounter
         for (i in 0 until seenCount) {
@@ -486,12 +540,13 @@ class WindowPackageTracker(
         seenTicks[minIdx] = tick
     }
 
-    private fun putPackageLocked(windowId: Int, pkg: String) {
+    private fun putPackageLocked(windowId: Int, pkg: String, userId: Int) {
         touchSeenLocked(windowId)
         val tick = ++tickCounter
         for (i in 0 until pkgCount) {
             if (pkgIds[i] == windowId) {
                 pkgNames[i] = pkg
+                pkgUserIds[i] = userId
                 pkgTicks[i] = tick
                 return
             }
@@ -499,6 +554,7 @@ class WindowPackageTracker(
         if (pkgCount < maxTrackedPackages) {
             pkgIds[pkgCount] = windowId
             pkgNames[pkgCount] = pkg
+            pkgUserIds[pkgCount] = userId
             pkgTicks[pkgCount] = tick
             pkgCount++
             return
@@ -513,6 +569,7 @@ class WindowPackageTracker(
         }
         pkgIds[minIdx] = windowId
         pkgNames[minIdx] = pkg
+        pkgUserIds[minIdx] = userId
         pkgTicks[minIdx] = tick
     }
 
@@ -522,8 +579,10 @@ class WindowPackageTracker(
                 val last = pkgCount - 1
                 pkgIds[i] = pkgIds[last]
                 pkgNames[i] = pkgNames[last]
+                pkgUserIds[i] = pkgUserIds[last]
                 pkgTicks[i] = pkgTicks[last]
                 pkgNames[last] = null
+                pkgUserIds[last] = 0
                 pkgCount = last
                 break
             }
@@ -553,6 +612,11 @@ class PendingLaunchState(
     private val preLaunchAppWindowIds: IntArray = EMPTY_INT_ARRAY,
     val launchedAtUptimeMs: Long,
     val allowUnmappedWindowAutoBind: Boolean = true,
+    val targetUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+    val secondaryTargetUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+    val originUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+    val primaryTargetPackage: String = targetPackage,
+    val primaryTargetUserId: Int = targetUserId,
 ) {
     fun isActiveAt(
         nowUptimeMs: Long,
@@ -576,6 +640,7 @@ class PendingLaunchState(
 
 private class PendingStartingWindowBind(
     val packageName: String,
+    val userId: Int,
     private val preExistingAppWindowIds: IntArray,
     private val recordedAtUptimeMs: Long,
     private val ttlMs: Long,
@@ -594,6 +659,7 @@ private class PendingStartingWindowBind(
 
 private class PendingHomeTransition(
     val originPackage: String?,
+    val originUserId: Int,
     private val preHomeAppWindowIds: IntArray,
     private val confirmedAtUptimeMs: Long,
 ) {
@@ -614,7 +680,15 @@ data class ForegroundCoordinatorState(
     val tier1UpdatedAtUptimeMs: Long = 0L,
     val pendingLaunch: PendingLaunchState? = null,
     val isConfirmedHomeWithoutPackage: Boolean = false,
-)
+    val currentForegroundUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+    val pendingDeferredWebApkWindowId: Int = -1,
+) {
+    val currentForegroundApp: AppProfileKey? =
+        currentForegroundPackage
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && !it.contains('@') && it.none(Char::isWhitespace) && currentForegroundUserId >= 0 }
+            ?.let { AppProfileKey(it, currentForegroundUserId) }
+}
 
 data class ForegroundWinEventOutcome(
     val packageName: String?,
@@ -624,13 +698,24 @@ data class ForegroundWinEventOutcome(
     val shouldPropagateToMru: Boolean,
     val shouldNotifyHomeState: Boolean,
     val enteredOwnOrHome: Boolean,
-)
+    val userId: Int = AppProfileKey.PERSONAL_USER_ID,
+    val prevUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+    val requiresAsyncWebApkRefresh: Boolean = false,
+) {
+    val foregroundApp: AppProfileKey? =
+        packageName
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && !it.contains('@') && it.none(Char::isWhitespace) && userId >= 0 }
+            ?.let { AppProfileKey(it, userId) }
+}
 
 data class ForegroundReconcileOutcome(
     val windowId: Int,
     val prevForeground: String?,
     val nextForeground: String,
     val enteredOwnOrHome: Boolean,
+    val userId: Int = AppProfileKey.PERSONAL_USER_ID,
+    val prevUserId: Int = AppProfileKey.PERSONAL_USER_ID,
 )
 
 data class ForegroundLaunchConfirmOutcome(
@@ -639,12 +724,21 @@ data class ForegroundLaunchConfirmOutcome(
     val mruPrimaryPackage: String?,
     val mruSecondaryPackage: String?,
     val confirmedAtUptimeMs: Long,
+    val effectiveTargetUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+    val mruPrimaryUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+    val mruSecondaryUserId: Int = AppProfileKey.PERSONAL_USER_ID,
 )
 
 data class ForegroundHomeConfirmOutcome(
     val prevForeground: String?,
     val resolvedHomePackage: String?,
     val confirmedAtUptimeMs: Long,
+    val prevUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+)
+
+data class PrivilegedTopTaskOutcome(
+    val deferredResolvedApp: AppProfileKey? = null,
+    val correctedWorkProfileApp: AppProfileKey? = null,
 )
 
 /**
@@ -656,19 +750,41 @@ class ForegroundResolutionCoordinator(
     private val windowTracker: WindowPackageTracker = WindowPackageTracker(),
     private val pendingLaunchTtlMs: Long = DEFAULT_PENDING_LAUNCH_TTL_MS,
     private val startingWindowBindTtlMs: Long = DEFAULT_STARTING_WINDOW_BIND_TTL_MS,
+    private val webApkHintTtlMs: Long = DEFAULT_WEBAPK_HINT_TTL_MS,
+    private val shizukuFreshTtlMs: Long = DEFAULT_SHIZUKU_FRESH_TTL_MS,
 ) {
     private val stateLock = Any()
 
     private var currentForegroundPackage: String? = null
+    private var currentForegroundUserId: Int = AppProfileKey.PERSONAL_USER_ID
     private var tier1UpdatedAtUptimeMs: Long = 0L
     private var pendingLaunch: PendingLaunchState? = null
     private var pendingStartingWindowBind: PendingStartingWindowBind? = null
     private var pendingHomeTransition: PendingHomeTransition? = null
     private var isConfirmedHomeWithoutPackage: Boolean = false
 
+    private var deferredWebApkPending: Boolean = false
+    private var deferredWebApkWindowId: Int = -1
+    private var deferredWebApkAtUptimeMs: Long = 0L
+    private var lastObservedWebApkTrampoline: AppProfileKey? = null
+    private var lastObservedWebApkTrampolineAtUptimeMs: Long = 0L
+
+    private var shizukuTopTaskPackage: String? = null
+    private var shizukuTopTaskUserId: Int = AppProfileKey.PERSONAL_USER_ID
+    private var shizukuTopTaskVisible: Boolean = false
+    private var shizukuTopTaskIsWebApkHost: Boolean = false
+    private var shizukuTopTaskUpdatedAtUptimeMs: Long = 0L
+
     @Volatile
     var state: ForegroundCoordinatorState = ForegroundCoordinatorState()
         private set
+
+    fun peekLatestTrackedWindowPackage(windowId: Int): String? =
+        windowTracker.packageForApplicationWindow(windowId)
+
+    fun isShizukuWebApkHostActive(): Boolean = synchronized(stateLock) {
+        shizukuTopTaskVisible && shizukuTopTaskIsWebApkHost
+    }
 
     fun onWindowStateChanged(
         eventType: Int,
@@ -680,6 +796,10 @@ class ForegroundResolutionCoordinator(
         knownValidForegroundPackages: Set<String>?,
         homePackages: Set<String>,
         nowUptimeMs: Long,
+        eventClassName: String? = null,
+        eventUserId: Int? = null,
+        uniqueProfileUserIdResolver: ((String) -> Int?)? = null,
+        uniqueInstalledWebApkResolver: (() -> AppProfileKey?)? = null,
     ): ForegroundWinEventOutcome {
         val safeNow = nowUptimeMs.coerceAtLeast(0L)
         synchronized(stateLock) {
@@ -688,6 +808,21 @@ class ForegroundResolutionCoordinator(
             val activePending = pendingLaunch
 
             val prevFg = currentForegroundPackage
+            val prevUid = currentForegroundUserId
+            val eventPkgTrimmed = eventPackageName?.trim().orEmpty()
+            val validPackageSetForAnalyzer = if (
+                knownValidForegroundPackages != null &&
+                eventPkgTrimmed == WebApkIdentityResolver.CHROME_PACKAGE &&
+                eventPkgTrimmed !in knownValidForegroundPackages &&
+                knownValidForegroundPackages.any { WebApkIdentityResolver.isWebApkPackage(it) } &&
+                (WebApkIdentityResolver.isWebApkHostActivityClass(eventClassName) ||
+                    isChromeWebApkDialogContextLocked(eventWindowId, safeNow))
+            ) {
+                knownValidForegroundPackages + WebApkIdentityResolver.CHROME_PACKAGE
+            } else {
+                knownValidForegroundPackages
+            }
+
             val resolution = WindowSnapshotAnalyzer.resolveForegroundAppPackageDetailed(
                 currentForegroundPackage = prevFg,
                 eventType = eventType,
@@ -696,7 +831,7 @@ class ForegroundResolutionCoordinator(
                 windows = windows,
                 knownNonAppPackages = knownNonAppPackages,
                 ownPackageName = ownPackageName,
-                knownValidForegroundPackages = knownValidForegroundPackages,
+                knownValidForegroundPackages = validPackageSetForAnalyzer,
                 homePackages = homePackages,
                 windowHistory = windowTracker,
                 pendingLaunchTargetPackage = activePending?.targetPackage,
@@ -705,15 +840,153 @@ class ForegroundResolutionCoordinator(
             if (resolution.reason == WindowSnapshotAnalyzer.REASON_ACCEPTED_APP ||
                 resolution.reason == WindowSnapshotAnalyzer.REASON_ACCEPTED_HOME
             ) {
-                val resolvedPkg = resolution.packageName
-                if (activePending != null &&
-                    resolvedPkg != null &&
-                    resolvedPkg != activePending.targetPackage &&
-                    resolvedPkg == activePending.originPackage &&
-                    (eventWindowId < 0 || activePending.wasPreLaunchWindow(eventWindowId))
+                val candidatePkg = resolution.packageName
+                val normalizedOwn = ownPackageName.trim()
+                val explicitUserId = eventUserId?.takeIf { it >= 0 }
+                val isOwnOrHome = candidatePkg != null &&
+                    (candidatePkg == normalizedOwn || candidatePkg in homePackages)
+
+                val resolvedPkg: String?
+                val resolvedUid: Int
+                val recordToTracker: Boolean
+                val allowStartingWindowBind: Boolean
+
+                if (candidatePkg == null || isOwnOrHome) {
+                    deferredWebApkPending = false
+                    deferredWebApkWindowId = -1
+                    lastObservedWebApkTrampoline = null
+                    resolvedPkg = candidatePkg
+                    resolvedUid = AppProfileKey.PERSONAL_USER_ID
+                    recordToTracker = resolution.matchedWindowKind == WindowKind.APPLICATION &&
+                        eventWindowId >= 0 &&
+                        candidatePkg != null
+                    allowStartingWindowBind = candidatePkg != null
+                } else if (WebApkIdentityResolver.isWebApkPackage(candidatePkg)) {
+                    resolvedPkg = candidatePkg
+                    resolvedUid = explicitUserId ?: resolveUserIdLocked(
+                        resolvedPkg = candidatePkg,
+                        activePending = activePending,
+                        eventWindowId = eventWindowId,
+                        uniqueProfileUserIdResolver = uniqueProfileUserIdResolver,
+                        nowUptimeMs = safeNow,
+                    )
+                    if (!candidatePkg.contains('@') && candidatePkg.none(Char::isWhitespace)) {
+                        lastObservedWebApkTrampoline = AppProfileKey(candidatePkg, resolvedUid)
+                        lastObservedWebApkTrampolineAtUptimeMs = safeNow
+                    }
+                    if (deferredWebApkPending && deferredWebApkWindowId == eventWindowId) {
+                        deferredWebApkPending = false
+                        deferredWebApkWindowId = -1
+                    }
+                    recordToTracker = resolution.matchedWindowKind == WindowKind.APPLICATION && eventWindowId >= 0
+                    allowStartingWindowBind = true
+                } else if (WebApkIdentityResolver.isWebApkHostActivityClass(eventClassName)) {
+                    val disambiguated = resolveWebApkFromHintsLocked(
+                        activePending = activePending,
+                        eventWindowId = eventWindowId,
+                        nowUptimeMs = safeNow,
+                        uniqueInstalledWebApkResolver = uniqueInstalledWebApkResolver,
+                    )
+                    if (disambiguated == null) {
+                        deferredWebApkPending = true
+                        deferredWebApkWindowId = eventWindowId
+                        deferredWebApkAtUptimeMs = safeNow
+                        publishStateLocked()
+                        return ForegroundWinEventOutcome(
+                            packageName = currentForegroundPackage,
+                            prevForeground = prevFg,
+                            reason = WindowSnapshotAnalyzer.REASON_DEFERRED_WEBAPK_DISAMBIGUATION,
+                            matchedWindowKind = resolution.matchedWindowKind,
+                            shouldPropagateToMru = false,
+                            shouldNotifyHomeState = false,
+                            enteredOwnOrHome = false,
+                            userId = currentForegroundUserId,
+                            prevUserId = prevUid,
+                            requiresAsyncWebApkRefresh = true,
+                        )
+                    }
+                    deferredWebApkPending = false
+                    deferredWebApkWindowId = -1
+                    resolvedPkg = disambiguated.packageName
+                    resolvedUid = disambiguated.userId
+                    recordToTracker = resolution.matchedWindowKind == WindowKind.APPLICATION && eventWindowId >= 0
+                    allowStartingWindowBind = true
+                } else if (candidatePkg == WebApkIdentityResolver.CHROME_PACKAGE &&
+                    !WebApkIdentityResolver.isBrowserOrCustomTabActivityClass(eventClassName)
+                ) {
+                    val mappedWindowWebApk = if (eventWindowId >= 0) {
+                        windowTracker.packageForApplicationWindow(eventWindowId)
+                            ?.takeIf { WebApkIdentityResolver.isWebApkPackage(it) }
+                    } else {
+                        null
+                    }
+                    if (mappedWindowWebApk != null) {
+                        resolvedPkg = mappedWindowWebApk
+                        resolvedUid = windowTracker.userIdForApplicationWindow(eventWindowId)
+                        recordToTracker = false
+                        allowStartingWindowBind = false
+                    } else if (isDeferredWebApkDialogLocked(eventWindowId, safeNow)) {
+                        if (stateDirty) {
+                            publishStateLocked()
+                        }
+                        return ForegroundWinEventOutcome(
+                            packageName = currentForegroundPackage,
+                            prevForeground = prevFg,
+                            reason = WindowSnapshotAnalyzer.REASON_DEFERRED_WEBAPK_DISAMBIGUATION,
+                            matchedWindowKind = resolution.matchedWindowKind,
+                            shouldPropagateToMru = false,
+                            shouldNotifyHomeState = false,
+                            enteredOwnOrHome = false,
+                            userId = currentForegroundUserId,
+                            prevUserId = prevUid,
+                            requiresAsyncWebApkRefresh = true,
+                        )
+                    } else if (WebApkIdentityResolver.isWebApkPackage(currentForegroundPackage)) {
+                        resolvedPkg = currentForegroundPackage
+                        resolvedUid = currentForegroundUserId
+                        recordToTracker = false
+                        allowStartingWindowBind = false
+                    } else {
+                        resolvedPkg = candidatePkg
+                        resolvedUid = explicitUserId ?: resolveUserIdLocked(
+                            resolvedPkg = candidatePkg,
+                            activePending = activePending,
+                            eventWindowId = eventWindowId,
+                            uniqueProfileUserIdResolver = uniqueProfileUserIdResolver,
+                            nowUptimeMs = safeNow,
+                        )
+                        recordToTracker = resolution.matchedWindowKind == WindowKind.APPLICATION && eventWindowId >= 0
+                        allowStartingWindowBind = true
+                    }
+                } else {
+                    if (candidatePkg == WebApkIdentityResolver.CHROME_PACKAGE &&
+                        WebApkIdentityResolver.isBrowserOrCustomTabActivityClass(eventClassName)
+                    ) {
+                        deferredWebApkPending = false
+                        deferredWebApkWindowId = -1
+                        lastObservedWebApkTrampoline = null
+                    }
+                    resolvedPkg = candidatePkg
+                    resolvedUid = explicitUserId ?: resolveUserIdLocked(
+                        resolvedPkg = candidatePkg,
+                        activePending = activePending,
+                        eventWindowId = eventWindowId,
+                        uniqueProfileUserIdResolver = uniqueProfileUserIdResolver,
+                        nowUptimeMs = safeNow,
+                    )
+                    recordToTracker = resolution.matchedWindowKind == WindowKind.APPLICATION && eventWindowId >= 0
+                    allowStartingWindowBind = true
+                }
+
+                if (activePending != null && resolvedPkg != null && shouldSuppressOriginEvent(
+                        activePending = activePending,
+                        resolvedPkg = resolvedPkg,
+                        explicitUserId = explicitUserId,
+                        eventWindowId = eventWindowId,
+                    )
                 ) {
                     if (resolution.matchedWindowKind == WindowKind.APPLICATION && eventWindowId >= 0) {
-                        windowTracker.recordApplicationWindow(eventWindowId, resolvedPkg)
+                        windowTracker.recordApplicationWindow(eventWindowId, resolvedPkg, activePending.originUserId)
                     }
                     if (stateDirty) {
                         publishStateLocked()
@@ -726,24 +999,30 @@ class ForegroundResolutionCoordinator(
                         shouldPropagateToMru = false,
                         shouldNotifyHomeState = false,
                         enteredOwnOrHome = false,
+                        userId = currentForegroundUserId,
+                        prevUserId = prevUid,
                     )
                 }
 
-                if (resolution.matchedWindowKind == WindowKind.APPLICATION &&
-                    eventWindowId >= 0 &&
-                    resolvedPkg != null
-                ) {
-                    windowTracker.recordApplicationWindow(eventWindowId, resolvedPkg)
-                    if (pendingStartingWindowBind?.packageName == resolvedPkg) {
+                if (recordToTracker && resolvedPkg != null) {
+                    windowTracker.recordApplicationWindow(eventWindowId, resolvedPkg, resolvedUid)
+                    if (pendingStartingWindowBind?.packageName == resolvedPkg &&
+                        pendingStartingWindowBind?.userId == resolvedUid
+                    ) {
                         pendingStartingWindowBind = null
                     }
-                } else if (resolution.matchedWindowKind == null && resolvedPkg != null) {
+                } else if (resolution.matchedWindowKind == null &&
+                    resolvedPkg != null &&
+                    allowStartingWindowBind
+                ) {
                     val allowBind = activePending == null ||
                         activePending.allowUnmappedWindowAutoBind ||
-                        resolvedPkg != activePending.targetPackage
+                        resolvedPkg != activePending.targetPackage ||
+                        resolvedUid != activePending.targetUserId
                     pendingStartingWindowBind = if (allowBind) {
                         PendingStartingWindowBind(
                             packageName = resolvedPkg,
+                            userId = resolvedUid,
                             preExistingAppWindowIds = extractAppWindowIds(windows),
                             recordedAtUptimeMs = safeNow,
                             ttlMs = startingWindowBindTtlMs,
@@ -756,13 +1035,13 @@ class ForegroundResolutionCoordinator(
                 isConfirmedHomeWithoutPackage = false
                 pendingHomeTransition = null
                 currentForegroundPackage = resolvedPkg
+                currentForegroundUserId = resolvedUid
                 tier1UpdatedAtUptimeMs = safeNow
                 if (activePending != null) {
                     pendingLaunch = null
                 }
                 publishStateLocked()
 
-                val normalizedOwn = ownPackageName.trim()
                 val enteredOwnOrHome = resolvedPkg != null &&
                     (resolvedPkg == normalizedOwn || resolvedPkg in homePackages)
                 return ForegroundWinEventOutcome(
@@ -773,6 +1052,8 @@ class ForegroundResolutionCoordinator(
                     shouldPropagateToMru = true,
                     shouldNotifyHomeState = true,
                     enteredOwnOrHome = enteredOwnOrHome,
+                    userId = resolvedUid,
+                    prevUserId = prevUid,
                 )
             }
 
@@ -780,9 +1061,13 @@ class ForegroundResolutionCoordinator(
                 val eventPkg = eventPackageName?.trim().orEmpty()
                 if (eventWindowId >= 0 &&
                     eventPkg.isNotEmpty() &&
-                    eventPkg != WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE
+                    eventPkg != WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE &&
+                    eventPkg != WebApkIdentityResolver.CHROME_PACKAGE
                 ) {
-                    windowTracker.recordPackageIfUnmapped(eventWindowId, eventPkg)
+                    val staleUid = eventUserId?.takeIf { it >= 0 }
+                        ?: uniqueProfileUserIdResolver?.invoke(eventPkg)
+                        ?: AppProfileKey.PERSONAL_USER_ID
+                    windowTracker.recordPackageIfUnmapped(eventWindowId, eventPkg, staleUid)
                 }
             }
 
@@ -797,6 +1082,8 @@ class ForegroundResolutionCoordinator(
                 shouldPropagateToMru = false,
                 shouldNotifyHomeState = false,
                 enteredOwnOrHome = false,
+                userId = currentForegroundUserId,
+                prevUserId = prevUid,
             )
         }
     }
@@ -825,6 +1112,7 @@ class ForegroundResolutionCoordinator(
                 if (activePending != null &&
                     activePending.allowUnmappedWindowAutoBind &&
                     !activePending.wasPreLaunchWindow(activeWin.id) &&
+                    !isDeferredWebApkConflict(activeWin.id) &&
                     isAllowedForegroundPackage(
                         pkg = activePending.targetPackage,
                         ownPackageName = ownPackageName,
@@ -833,14 +1121,21 @@ class ForegroundResolutionCoordinator(
                         knownValidForegroundPackages = knownValidForegroundPackages,
                     )
                 ) {
-                    windowTracker.recordApplicationWindow(activeWin.id, activePending.targetPackage)
+                    windowTracker.recordApplicationWindow(
+                        activeWin.id,
+                        activePending.targetPackage,
+                        activePending.targetUserId,
+                    )
                     pendingStartingWindowBind = null
                 } else if (activeBind != null &&
                     !activeBind.wasPreExistingWindow(activeWin.id) &&
-                    (currentForegroundPackage == activeBind.packageName ||
+                    !isDeferredWebApkConflict(activeWin.id) &&
+                    ((currentForegroundPackage == activeBind.packageName &&
+                        currentForegroundUserId == activeBind.userId) ||
                         (activePending != null &&
                             activePending.allowUnmappedWindowAutoBind &&
-                            activePending.targetPackage == activeBind.packageName)) &&
+                            activePending.targetPackage == activeBind.packageName &&
+                            activePending.targetUserId == activeBind.userId)) &&
                     isAllowedForegroundPackage(
                         pkg = activeBind.packageName,
                         ownPackageName = ownPackageName,
@@ -849,7 +1144,11 @@ class ForegroundResolutionCoordinator(
                         knownValidForegroundPackages = knownValidForegroundPackages,
                     )
                 ) {
-                    windowTracker.recordApplicationWindow(activeWin.id, activeBind.packageName)
+                    windowTracker.recordApplicationWindow(
+                        activeWin.id,
+                        activeBind.packageName,
+                        activeBind.userId,
+                    )
                     pendingStartingWindowBind = null
                 }
             }
@@ -867,17 +1166,20 @@ class ForegroundResolutionCoordinator(
                 if (stateDirty) publishStateLocked()
                 return null
             }
+            val mappedUid = windowTracker.userIdForApplicationWindow(activeWin.id)
 
             val activePending = pendingLaunch
             if (activePending != null) {
-                if (mappedPkg == activePending.targetPackage) {
+                if (mappedPkg == activePending.targetPackage && mappedUid == activePending.targetUserId) {
                     pendingLaunch = null
                     pendingStartingWindowBind = null
                     pendingHomeTransition = null
                     isConfirmedHomeWithoutPackage = false
-                    if (currentForegroundPackage != mappedPkg) {
+                    if (currentForegroundPackage != mappedPkg || currentForegroundUserId != mappedUid) {
                         val prevFg = currentForegroundPackage
+                        val prevUid = currentForegroundUserId
                         currentForegroundPackage = mappedPkg
+                        currentForegroundUserId = mappedUid
                         tier1UpdatedAtUptimeMs = safeNow
                         publishStateLocked()
                         val normalizedOwn = ownPackageName.trim()
@@ -886,6 +1188,8 @@ class ForegroundResolutionCoordinator(
                             prevForeground = prevFg,
                             nextForeground = mappedPkg,
                             enteredOwnOrHome = (mappedPkg == normalizedOwn || mappedPkg in homePackages),
+                            userId = mappedUid,
+                            prevUserId = prevUid,
                         )
                     }
                     tier1UpdatedAtUptimeMs = maxOf(tier1UpdatedAtUptimeMs, safeNow)
@@ -893,7 +1197,7 @@ class ForegroundResolutionCoordinator(
                     return null
                 }
                 if (activePending.wasPreLaunchWindow(activeWin.id) ||
-                    mappedPkg == activePending.originPackage
+                    (mappedPkg == activePending.originPackage && mappedUid == activePending.originUserId)
                 ) {
                     if (stateDirty) publishStateLocked()
                     return null
@@ -907,7 +1211,7 @@ class ForegroundResolutionCoordinator(
             if (activePendingHome != null) {
                 if (mappedPkg !in homePackages &&
                     (activePendingHome.wasPreHomeWindow(activeWin.id) ||
-                        mappedPkg == activePendingHome.originPackage)
+                        (mappedPkg == activePendingHome.originPackage && mappedUid == activePendingHome.originUserId))
                 ) {
                     if (stateDirty) publishStateLocked()
                     return null
@@ -915,11 +1219,16 @@ class ForegroundResolutionCoordinator(
                 pendingHomeTransition = null
             }
 
-            if (mappedPkg != currentForegroundPackage || isConfirmedHomeWithoutPackage) {
+            if (mappedPkg != currentForegroundPackage ||
+                mappedUid != currentForegroundUserId ||
+                isConfirmedHomeWithoutPackage
+            ) {
                 val prevFg = currentForegroundPackage
+                val prevUid = currentForegroundUserId
                 isConfirmedHomeWithoutPackage = false
                 pendingStartingWindowBind = null
                 currentForegroundPackage = mappedPkg
+                currentForegroundUserId = mappedUid
                 tier1UpdatedAtUptimeMs = safeNow
                 publishStateLocked()
                 val normalizedOwn = ownPackageName.trim()
@@ -928,6 +1237,8 @@ class ForegroundResolutionCoordinator(
                     prevForeground = prevFg,
                     nextForeground = mappedPkg,
                     enteredOwnOrHome = (mappedPkg == normalizedOwn || mappedPkg in homePackages),
+                    userId = mappedUid,
+                    prevUserId = prevUid,
                 )
             }
 
@@ -943,12 +1254,18 @@ class ForegroundResolutionCoordinator(
         confirmedAtUptimeMs: Long,
         currentWindows: List<ObservedWindow>,
         ownPackageName: String,
+        primaryUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+        secondaryUserId: Int = AppProfileKey.PERSONAL_USER_ID,
     ): ForegroundLaunchConfirmOutcome? {
+        if (primaryUserId < 0 || secondaryUserId < 0) return null
         val normOwn = ownPackageName.trim()
         val normPrimary = primaryPackage.trim()
-        val normSecondary = secondaryPackage?.trim()?.takeIf { it.isNotEmpty() && it != normPrimary }
+        val normSecondary = secondaryPackage?.trim()?.takeIf {
+            it.isNotEmpty() && (it != normPrimary || secondaryUserId != primaryUserId)
+        }
         val isAppPair = normSecondary != null
         val effectiveTarget = normSecondary ?: normPrimary
+        val effectiveTargetUserId = if (normSecondary != null) secondaryUserId else primaryUserId
         if (effectiveTarget.isEmpty() ||
             effectiveTarget == WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE ||
             (normOwn.isNotEmpty() && effectiveTarget == normOwn)
@@ -960,12 +1277,13 @@ class ForegroundResolutionCoordinator(
         val safeConfirmed = confirmedAtUptimeMs.coerceAtLeast(safeStarted)
         synchronized(stateLock) {
             val preemptedByOther = tier1UpdatedAtUptimeMs > safeStarted &&
-                currentForegroundPackage != effectiveTarget &&
-                (!isAppPair || currentForegroundPackage != normPrimary)
+                (currentForegroundPackage != effectiveTarget || currentForegroundUserId != effectiveTargetUserId) &&
+                (!isAppPair || currentForegroundPackage != normPrimary || currentForegroundUserId != primaryUserId)
             if (preemptedByOther) {
                 return null
             }
             if (currentForegroundPackage == effectiveTarget &&
+                currentForegroundUserId == effectiveTargetUserId &&
                 !isAppPair &&
                 tier1UpdatedAtUptimeMs >= safeStarted
             ) {
@@ -975,19 +1293,28 @@ class ForegroundResolutionCoordinator(
             }
 
             val prevFg = currentForegroundPackage
+            val prevUid = currentForegroundUserId
             val preIds = extractAppWindowIds(currentWindows)
             isConfirmedHomeWithoutPackage = false
             pendingHomeTransition = null
+            deferredWebApkPending = false
+            deferredWebApkWindowId = -1
             pendingLaunch = PendingLaunchState(
                 targetPackage = effectiveTarget,
                 originPackage = prevFg,
                 preLaunchAppWindowIds = preIds,
                 launchedAtUptimeMs = safeConfirmed,
                 allowUnmappedWindowAutoBind = !isAppPair,
+                targetUserId = effectiveTargetUserId,
+                secondaryTargetUserId = secondaryUserId,
+                originUserId = prevUid,
+                primaryTargetPackage = normPrimary,
+                primaryTargetUserId = primaryUserId,
             )
             pendingStartingWindowBind = if (!isAppPair) {
                 PendingStartingWindowBind(
                     packageName = effectiveTarget,
+                    userId = effectiveTargetUserId,
                     preExistingAppWindowIds = preIds,
                     recordedAtUptimeMs = safeConfirmed,
                     ttlMs = startingWindowBindTtlMs,
@@ -996,6 +1323,7 @@ class ForegroundResolutionCoordinator(
                 null
             }
             currentForegroundPackage = effectiveTarget
+            currentForegroundUserId = effectiveTargetUserId
             tier1UpdatedAtUptimeMs = safeConfirmed
             publishStateLocked()
 
@@ -1011,6 +1339,9 @@ class ForegroundResolutionCoordinator(
                 mruPrimaryPackage = mruPrimary,
                 mruSecondaryPackage = mruSecondary,
                 confirmedAtUptimeMs = safeConfirmed,
+                effectiveTargetUserId = effectiveTargetUserId,
+                mruPrimaryUserId = primaryUserId,
+                mruSecondaryUserId = if (mruSecondary != null) secondaryUserId else AppProfileKey.PERSONAL_USER_ID,
             )
         }
     }
@@ -1030,6 +1361,7 @@ class ForegroundResolutionCoordinator(
             }
             if (normHome != null &&
                 currentForegroundPackage == normHome &&
+                currentForegroundUserId == AppProfileKey.PERSONAL_USER_ID &&
                 !isConfirmedHomeWithoutPackage &&
                 pendingLaunch == null &&
                 tier1UpdatedAtUptimeMs >= safeStarted
@@ -1040,12 +1372,17 @@ class ForegroundResolutionCoordinator(
             }
 
             val prevFg = currentForegroundPackage
+            val prevUid = currentForegroundUserId
             val preIds = extractAppWindowIds(currentWindows)
             pendingLaunch = null
             pendingStartingWindowBind = null
+            deferredWebApkPending = false
+            deferredWebApkWindowId = -1
+            lastObservedWebApkTrampoline = null
             pendingHomeTransition = if (prevFg != null || preIds.isNotEmpty()) {
                 PendingHomeTransition(
                     originPackage = prevFg,
+                    originUserId = prevUid,
                     preHomeAppWindowIds = preIds,
                     confirmedAtUptimeMs = safeConfirmed,
                 )
@@ -1054,9 +1391,11 @@ class ForegroundResolutionCoordinator(
             }
             if (normHome != null) {
                 currentForegroundPackage = normHome
+                currentForegroundUserId = AppProfileKey.PERSONAL_USER_ID
                 isConfirmedHomeWithoutPackage = false
             } else {
                 currentForegroundPackage = null
+                currentForegroundUserId = AppProfileKey.PERSONAL_USER_ID
                 isConfirmedHomeWithoutPackage = true
             }
             tier1UpdatedAtUptimeMs = safeConfirmed
@@ -1065,7 +1404,114 @@ class ForegroundResolutionCoordinator(
                 prevForeground = prevFg,
                 resolvedHomePackage = normHome,
                 confirmedAtUptimeMs = safeConfirmed,
+                prevUserId = prevUid,
             )
+        }
+    }
+
+    fun onPrivilegedTopTaskObserved(
+        topPackageName: String?,
+        topUserId: Int,
+        isVisible: Boolean,
+        topActivityIsWebApkHost: Boolean = false,
+        nowUptimeMs: Long,
+        ownPackageName: String,
+        homePackages: Set<String>,
+    ): PrivilegedTopTaskOutcome {
+        val safeNow = nowUptimeMs.coerceAtLeast(0L)
+        val safeUid = topUserId.coerceAtLeast(AppProfileKey.PERSONAL_USER_ID)
+        val normTopPkg = topPackageName?.trim()?.takeIf { it.isNotEmpty() }
+        val normalizedOwn = ownPackageName.trim()
+        synchronized(stateLock) {
+            val stateDirty = expireStaleStateLocked(safeNow)
+            shizukuTopTaskPackage = normTopPkg
+            shizukuTopTaskUserId = if (normTopPkg != null) safeUid else AppProfileKey.PERSONAL_USER_ID
+            shizukuTopTaskVisible = isVisible && normTopPkg != null
+            shizukuTopTaskIsWebApkHost = normTopPkg != null && topActivityIsWebApkHost
+            shizukuTopTaskUpdatedAtUptimeMs = if (normTopPkg != null) safeNow else 0L
+
+            if (!shizukuTopTaskVisible ||
+                normTopPkg == null ||
+                normTopPkg == WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE ||
+                normTopPkg == normalizedOwn ||
+                normTopPkg in homePackages
+            ) {
+                if (stateDirty) publishStateLocked()
+                return PrivilegedTopTaskOutcome()
+            }
+
+            if (deferredWebApkPending &&
+                WebApkIdentityResolver.isWebApkPackage(normTopPkg) &&
+                !normTopPkg.contains('@') &&
+                normTopPkg.none(Char::isWhitespace)
+            ) {
+                val winId = deferredWebApkWindowId
+                deferredWebApkPending = false
+                deferredWebApkWindowId = -1
+                val resolvedApp = AppProfileKey(normTopPkg, safeUid)
+                if (winId >= 0) {
+                    windowTracker.recordApplicationWindow(winId, normTopPkg, safeUid)
+                }
+                lastObservedWebApkTrampoline = resolvedApp
+                lastObservedWebApkTrampolineAtUptimeMs = safeNow
+                isConfirmedHomeWithoutPackage = false
+                pendingHomeTransition = null
+                pendingLaunch = null
+                pendingStartingWindowBind = null
+                currentForegroundPackage = normTopPkg
+                currentForegroundUserId = safeUid
+                tier1UpdatedAtUptimeMs = safeNow
+                publishStateLocked()
+                return PrivilegedTopTaskOutcome(deferredResolvedApp = resolvedApp)
+            }
+
+            if (currentForegroundPackage == normTopPkg &&
+                currentForegroundUserId != safeUid &&
+                currentForegroundPackage != normalizedOwn &&
+                currentForegroundPackage !in homePackages &&
+                !normTopPkg.contains('@') &&
+                normTopPkg.none(Char::isWhitespace)
+            ) {
+                currentForegroundUserId = safeUid
+                tier1UpdatedAtUptimeMs = maxOf(tier1UpdatedAtUptimeMs, safeNow)
+                publishStateLocked()
+                return PrivilegedTopTaskOutcome(correctedWorkProfileApp = AppProfileKey(normTopPkg, safeUid))
+            }
+
+            if (stateDirty) publishStateLocked()
+            return PrivilegedTopTaskOutcome()
+        }
+    }
+
+    fun onExternalWebApkResolved(
+        webApkApp: AppProfileKey,
+        nowUptimeMs: Long,
+    ): AppProfileKey? {
+        if (!WebApkIdentityResolver.isWebApkPackage(webApkApp.packageName)) return null
+        val safeNow = nowUptimeMs.coerceAtLeast(0L)
+        synchronized(stateLock) {
+            val stateDirty = expireStaleStateLocked(safeNow)
+            if (!deferredWebApkPending) {
+                if (stateDirty) publishStateLocked()
+                return null
+            }
+            val winId = deferredWebApkWindowId
+            deferredWebApkPending = false
+            deferredWebApkWindowId = -1
+            if (winId >= 0) {
+                windowTracker.recordApplicationWindow(winId, webApkApp.packageName, webApkApp.userId)
+            }
+            lastObservedWebApkTrampoline = webApkApp
+            lastObservedWebApkTrampolineAtUptimeMs = safeNow
+            isConfirmedHomeWithoutPackage = false
+            pendingHomeTransition = null
+            pendingLaunch = null
+            pendingStartingWindowBind = null
+            currentForegroundPackage = webApkApp.packageName
+            currentForegroundUserId = webApkApp.userId
+            tier1UpdatedAtUptimeMs = safeNow
+            publishStateLocked()
+            return webApkApp
         }
     }
 
@@ -1077,6 +1523,7 @@ class ForegroundResolutionCoordinator(
                 windowTracker.removePackage(pkg)
                 if (currentForegroundPackage == pkg) {
                     currentForegroundPackage = null
+                    currentForegroundUserId = AppProfileKey.PERSONAL_USER_ID
                     changed = true
                 }
                 if (pendingLaunch?.targetPackage == pkg) {
@@ -1085,6 +1532,50 @@ class ForegroundResolutionCoordinator(
                 }
                 if (pendingStartingWindowBind?.packageName == pkg) {
                     pendingStartingWindowBind = null
+                }
+                if (lastObservedWebApkTrampoline?.packageName == pkg) {
+                    lastObservedWebApkTrampoline = null
+                }
+                if (shizukuTopTaskPackage == pkg) {
+                    shizukuTopTaskPackage = null
+                    shizukuTopTaskUserId = AppProfileKey.PERSONAL_USER_ID
+                    shizukuTopTaskVisible = false
+                    shizukuTopTaskIsWebApkHost = false
+                }
+            }
+            if (changed) {
+                publishStateLocked()
+            }
+        }
+    }
+
+    fun onAppsInvalidated(vararg apps: AppProfileKey) {
+        synchronized(stateLock) {
+            var changed = false
+            for (app in apps) {
+                windowTracker.removeApp(app.packageName, app.userId)
+                if (currentForegroundPackage == app.packageName && currentForegroundUserId == app.userId) {
+                    currentForegroundPackage = null
+                    currentForegroundUserId = AppProfileKey.PERSONAL_USER_ID
+                    changed = true
+                }
+                if (pendingLaunch?.targetPackage == app.packageName && pendingLaunch?.targetUserId == app.userId) {
+                    pendingLaunch = null
+                    changed = true
+                }
+                if (pendingStartingWindowBind?.packageName == app.packageName &&
+                    pendingStartingWindowBind?.userId == app.userId
+                ) {
+                    pendingStartingWindowBind = null
+                }
+                if (lastObservedWebApkTrampoline == app) {
+                    lastObservedWebApkTrampoline = null
+                }
+                if (shizukuTopTaskPackage == app.packageName && shizukuTopTaskUserId == app.userId) {
+                    shizukuTopTaskPackage = null
+                    shizukuTopTaskUserId = AppProfileKey.PERSONAL_USER_ID
+                    shizukuTopTaskVisible = false
+                    shizukuTopTaskIsWebApkHost = false
                 }
             }
             if (changed) {
@@ -1097,13 +1588,145 @@ class ForegroundResolutionCoordinator(
         synchronized(stateLock) {
             windowTracker.clear()
             currentForegroundPackage = null
+            currentForegroundUserId = AppProfileKey.PERSONAL_USER_ID
             tier1UpdatedAtUptimeMs = 0L
             pendingLaunch = null
             pendingStartingWindowBind = null
             pendingHomeTransition = null
             isConfirmedHomeWithoutPackage = false
+            deferredWebApkPending = false
+            deferredWebApkWindowId = -1
+            deferredWebApkAtUptimeMs = 0L
+            lastObservedWebApkTrampoline = null
+            lastObservedWebApkTrampolineAtUptimeMs = 0L
+            shizukuTopTaskPackage = null
+            shizukuTopTaskUserId = AppProfileKey.PERSONAL_USER_ID
+            shizukuTopTaskVisible = false
+            shizukuTopTaskIsWebApkHost = false
+            shizukuTopTaskUpdatedAtUptimeMs = 0L
             publishStateLocked()
         }
+    }
+
+    private fun isShizukuFreshLocked(nowUptimeMs: Long): Boolean =
+        shizukuTopTaskPackage != null &&
+            nowUptimeMs >= shizukuTopTaskUpdatedAtUptimeMs &&
+            (nowUptimeMs - shizukuTopTaskUpdatedAtUptimeMs) <= shizukuFreshTtlMs
+
+    private fun isTrampolineHintFreshLocked(nowUptimeMs: Long): Boolean =
+        lastObservedWebApkTrampoline != null &&
+            nowUptimeMs >= lastObservedWebApkTrampolineAtUptimeMs &&
+            (nowUptimeMs - lastObservedWebApkTrampolineAtUptimeMs) <= webApkHintTtlMs
+
+    private fun isChromeWebApkDialogContextLocked(eventWindowId: Int, nowUptimeMs: Long): Boolean {
+        val mapped = if (eventWindowId >= 0) windowTracker.packageForApplicationWindow(eventWindowId) else null
+        if (WebApkIdentityResolver.isWebApkPackage(mapped)) return true
+        if (isDeferredWebApkDialogLocked(eventWindowId, nowUptimeMs)) return true
+        return WebApkIdentityResolver.isWebApkPackage(currentForegroundPackage)
+    }
+
+    private fun isDeferredWebApkDialogLocked(eventWindowId: Int, nowUptimeMs: Long): Boolean {
+        if (!deferredWebApkPending) return false
+        if (nowUptimeMs < deferredWebApkAtUptimeMs || (nowUptimeMs - deferredWebApkAtUptimeMs) > webApkHintTtlMs) {
+            return false
+        }
+        return eventWindowId == deferredWebApkWindowId ||
+            currentForegroundPackage == null ||
+            WebApkIdentityResolver.isWebApkPackage(currentForegroundPackage)
+    }
+
+    private fun isDeferredWebApkConflict(windowId: Int): Boolean =
+        deferredWebApkPending && deferredWebApkWindowId == windowId
+
+    private fun resolveWebApkFromHintsLocked(
+        activePending: PendingLaunchState?,
+        eventWindowId: Int,
+        nowUptimeMs: Long,
+        uniqueInstalledWebApkResolver: (() -> AppProfileKey?)?,
+    ): AppProfileKey? {
+        if (activePending != null &&
+            WebApkIdentityResolver.isWebApkPackage(activePending.targetPackage) &&
+            (eventWindowId < 0 || !activePending.wasPreLaunchWindow(eventWindowId))
+        ) {
+            return AppProfileKey(activePending.targetPackage, activePending.targetUserId)
+        }
+        if (eventWindowId >= 0) {
+            val mappedPkg = windowTracker.packageForApplicationWindow(eventWindowId)
+            if (WebApkIdentityResolver.isWebApkPackage(mappedPkg)) {
+                return AppProfileKey(mappedPkg!!, windowTracker.userIdForApplicationWindow(eventWindowId))
+            }
+        }
+        if (isTrampolineHintFreshLocked(nowUptimeMs)) {
+            return lastObservedWebApkTrampoline
+        }
+        val shizukuPkg = shizukuTopTaskPackage
+        if (shizukuTopTaskVisible &&
+            isShizukuFreshLocked(nowUptimeMs) &&
+            WebApkIdentityResolver.isWebApkPackage(shizukuPkg)
+        ) {
+            return AppProfileKey(shizukuPkg!!, shizukuTopTaskUserId)
+        }
+        val currentFg = currentForegroundPackage
+        if (WebApkIdentityResolver.isWebApkPackage(currentFg)) {
+            val mappedAtWin = if (eventWindowId >= 0) windowTracker.packageForApplicationWindow(eventWindowId) else null
+            if (mappedAtWin == null || mappedAtWin == currentFg) {
+                return AppProfileKey(currentFg!!, currentForegroundUserId)
+            }
+        }
+        return uniqueInstalledWebApkResolver?.invoke()
+    }
+
+    private fun resolveUserIdLocked(
+        resolvedPkg: String,
+        activePending: PendingLaunchState?,
+        eventWindowId: Int,
+        uniqueProfileUserIdResolver: ((String) -> Int?)?,
+        nowUptimeMs: Long,
+    ): Int {
+        if (activePending != null && (eventWindowId < 0 || !activePending.wasPreLaunchWindow(eventWindowId))) {
+            if (activePending.targetPackage == resolvedPkg) {
+                return activePending.targetUserId
+            }
+            if (activePending.primaryTargetPackage == resolvedPkg) {
+                return activePending.primaryTargetUserId
+            }
+        }
+        uniqueProfileUserIdResolver?.invoke(resolvedPkg)?.takeIf { it >= 0 }?.let { return it }
+        if (eventWindowId >= 0 && windowTracker.packageForApplicationWindow(eventWindowId) == resolvedPkg) {
+            return windowTracker.userIdForApplicationWindow(eventWindowId)
+        }
+        if (shizukuTopTaskVisible &&
+            isShizukuFreshLocked(nowUptimeMs) &&
+            shizukuTopTaskPackage == resolvedPkg
+        ) {
+            return shizukuTopTaskUserId
+        }
+        if (currentForegroundPackage == resolvedPkg) {
+            return currentForegroundUserId
+        }
+        return AppProfileKey.PERSONAL_USER_ID
+    }
+
+    private fun shouldSuppressOriginEvent(
+        activePending: PendingLaunchState,
+        resolvedPkg: String,
+        explicitUserId: Int?,
+        eventWindowId: Int,
+    ): Boolean {
+        if (resolvedPkg != activePending.originPackage) return false
+        val samePackageCrossProfile =
+            activePending.originPackage == activePending.targetPackage &&
+                activePending.originUserId != activePending.targetUserId
+        if (samePackageCrossProfile) {
+            if (explicitUserId != null && explicitUserId == activePending.originUserId) {
+                return eventWindowId < 0 || activePending.wasPreLaunchWindow(eventWindowId)
+            }
+            return eventWindowId >= 0 && activePending.wasPreLaunchWindow(eventWindowId)
+        }
+        if (resolvedPkg != activePending.targetPackage) {
+            return eventWindowId < 0 || activePending.wasPreLaunchWindow(eventWindowId)
+        }
+        return false
     }
 
     private fun expireStaleStateLocked(nowUptimeMs: Long): Boolean {
@@ -1121,6 +1744,19 @@ class ForegroundResolutionCoordinator(
         if (pBind != null && !pBind.isActiveAt(nowUptimeMs)) {
             pendingStartingWindowBind = null
         }
+        if (deferredWebApkPending &&
+            (nowUptimeMs < deferredWebApkAtUptimeMs || (nowUptimeMs - deferredWebApkAtUptimeMs) > webApkHintTtlMs)
+        ) {
+            deferredWebApkPending = false
+            deferredWebApkWindowId = -1
+            dirty = true
+        }
+        if (lastObservedWebApkTrampoline != null &&
+            (nowUptimeMs < lastObservedWebApkTrampolineAtUptimeMs ||
+                (nowUptimeMs - lastObservedWebApkTrampolineAtUptimeMs) > webApkHintTtlMs)
+        ) {
+            lastObservedWebApkTrampoline = null
+        }
         return dirty
     }
 
@@ -1130,6 +1766,8 @@ class ForegroundResolutionCoordinator(
             tier1UpdatedAtUptimeMs = tier1UpdatedAtUptimeMs,
             pendingLaunch = pendingLaunch,
             isConfirmedHomeWithoutPackage = isConfirmedHomeWithoutPackage,
+            currentForegroundUserId = currentForegroundUserId,
+            pendingDeferredWebApkWindowId = if (deferredWebApkPending) deferredWebApkWindowId else -1,
         )
     }
 
@@ -1171,6 +1809,8 @@ class ForegroundResolutionCoordinator(
     companion object {
         const val DEFAULT_PENDING_LAUNCH_TTL_MS: Long = 1_800L
         const val DEFAULT_STARTING_WINDOW_BIND_TTL_MS: Long = 3_000L
+        const val DEFAULT_WEBAPK_HINT_TTL_MS: Long = 3_000L
+        const val DEFAULT_SHIZUKU_FRESH_TTL_MS: Long = 2_500L
         private val EMPTY_INT_ARRAY = IntArray(0)
     }
 }
@@ -1223,7 +1863,7 @@ object EdgeTriggerGeometryCalculator {
     ): EdgeTriggerEvaluation {
         val screenBounds = env.screenBounds
         val orientation = ScreenOrientation.fromBounds(screenBounds)
-        val exclusionMode = config.exclusionForPackage(env.foregroundAppPackage)
+        val exclusionMode = config.exclusionForApp(env.foregroundAppPackage, env.foregroundUserId)
         val leftBehavior = config.behaviorFor(EdgeSide.LEFT)
         val rightBehavior = config.behaviorFor(EdgeSide.RIGHT)
 

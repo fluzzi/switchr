@@ -126,11 +126,11 @@ class MainActivity : ComponentActivity() {
 
                 LaunchedEffect(
                     iconPackState.isHydrated,
-                    iconPackState.resolvedAccentsByPackage,
+                    iconPackState.resolvedAccentsByApp,
                     connectionState.isConnected,
                 ) {
                     if (!connectionState.isConnected && iconPackState.isHydrated) {
-                        mruEngine.updateAccentColors(iconPackState.resolvedAccentsByPackage)
+                        mruEngine.updateAccentColorsByApp(iconPackState.resolvedAccentsByApp)
                     }
                 }
 
@@ -277,12 +277,13 @@ class MainActivity : ComponentActivity() {
                             mruSnapshot = mruState,
                             iconPackRepository = iconPackRepository,
                             iconPackGeneration = iconPackState.generation,
-                            onPinApp = { slot, pkg, act ->
+                            onPinApp = { slot, pkg, act, uid ->
                                 lifecycleScope.launch {
                                     mruEngine.pinApp(
                                         slot = slot,
                                         packageName = pkg,
                                         activityName = act,
+                                        userId = uid,
                                     )
                                 }
                             },
@@ -292,6 +293,8 @@ class MainActivity : ComponentActivity() {
                                         slot = slot,
                                         packageName = spec.packageName,
                                         secondaryPackageName = spec.secondaryPackageName,
+                                        userId = spec.userId,
+                                        secondaryUserId = spec.secondaryUserId,
                                     )
                                 }
                             },
@@ -308,14 +311,14 @@ class MainActivity : ComponentActivity() {
                                     mruEngine.setPinnedSetBinding(binding)
                                 }
                             },
-                            onSetBlacklisted = { pkg, blocked ->
+                            onSetBlacklisted = { pkg, uid, blocked ->
                                 lifecycleScope.launch {
-                                    mruEngine.setPackageBlacklisted(pkg, blocked)
+                                    mruEngine.setPackageBlacklisted(pkg, blocked, uid)
                                 }
                             },
-                            onSetEdgeExclusion = { pkg, mode ->
+                            onSetEdgeExclusion = { pkg, uid, mode ->
                                 lifecycleScope.launch {
-                                    mruEngine.setEdgeExclusion(pkg, mode)
+                                    mruEngine.setEdgeExclusion(pkg, mode, uid)
                                 }
                             },
                             modifier = contentModifier,
@@ -578,7 +581,7 @@ class MainActivity : ComponentActivity() {
     private suspend fun syncAccentsIfServiceDisconnected(snapshot: IconPackRuntimeSnapshot) {
         if (!snapshot.isHydrated) return
         if (SwitchrAccessibilityService.connectionState.value.isConnected) return
-        mruEngine.updateAccentColors(snapshot.resolvedAccentsByPackage)
+        mruEngine.updateAccentColorsByApp(snapshot.resolvedAccentsByApp)
     }
 
     private fun openAppDetailsSettings() {

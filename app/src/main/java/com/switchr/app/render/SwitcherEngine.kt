@@ -1,5 +1,6 @@
 package com.switchr.app.render
 
+import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.EdgeSide
 import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.model.SwitcherMode
@@ -1561,8 +1562,9 @@ interface SwitcherGestureTraceSink {
 }
 
 private fun SwitcherItemModel.traceTargetToken(): String {
-    val secondary = secondaryPackageName
-    return if (secondary != null) "$packageName+$secondary" else packageName
+    val primary = primaryProfileKey.toDiagnosticToken()
+    val secondary = secondaryProfileKey?.toDiagnosticToken()
+    return if (secondary != null) "$primary+$secondary" else primary
 }
 
 /**
@@ -1593,6 +1595,8 @@ class SwitcherStateMachine(
     private val debugTier2Provider: () -> String? = { null },
     private val gestureTraceSink: SwitcherGestureTraceSink? = null,
     private val liveOriginIsHomeProvider: () -> Boolean = { false },
+    private val liveForegroundAppProvider: (() -> AppProfileKey?)? = null,
+    private val onCancelRollbackApp: ((originForegroundApp: AppProfileKey?, originIsHome: Boolean, hadLiveSwitch: Boolean) -> Unit)? = null,
 ) {
     private val slidebarScrollEngine = SlidebarScrollEngine(scrollerPort)
     private val morphSpring = SpringValue1D(
@@ -1632,6 +1636,7 @@ class SwitcherStateMachine(
     private var horizontalZones: SlideHorizontalZones = SlideHorizontalZones()
 
     private var originForegroundPackage: String? = null
+    private var originForegroundApp: AppProfileKey? = null
     private var originIsHome: Boolean = false
     private var downRawX: Float = 0f
     private var downRawY: Float = 0f
@@ -1656,11 +1661,12 @@ class SwitcherStateMachine(
     private var verticalHapticArmedDown: Boolean = false
     private var verticalAnchorY: Float = 0f
     private var swipeUpArmed: Boolean = false
+    private var swipeDownArmed: Boolean = false
     private var verticalGuardOriginY: Float = 0f
     private var verticalDownOriginGuarded: Boolean = false
 
     private var hasExecutedLiveSwitch: Boolean = false
-    private var lastLiveSwitchedPackage: String? = null
+    private var lastLiveSwitchedApp: AppProfileKey? = null
     private var hasScrubbedInSlidebar: Boolean = false
 
     private var ownFrameClockActive: Boolean = false
@@ -1705,28 +1711,39 @@ class SwitcherStateMachine(
             cardScale = config.slideCardScale,
         )
 
-        val rawLiveFg = liveForegroundPackageProvider()?.trim()?.takeIf { it.isNotEmpty() }
-        val confirmedLiveHome = rawLiveFg == null && liveOriginIsHomeProvider()
-        val snapshotFg = mruSnapshot.currentExternalForegroundPackage
-        val effectiveFg = if (confirmedLiveHome) null else (rawLiveFg ?: snapshotFg)
+        val rawLiveApp = liveForegroundAppProvider?.invoke()
+            ?: liveForegroundPackageProvider()?.trim()?.takeIf {
+                it.isNotEmpty() && !it.contains('@') && it.none(Char::isWhitespace)
+            }?.let { AppProfileKey(it, AppProfileKey.PERSONAL_USER_ID) }
+        val confirmedLiveHome = rawLiveApp == null && liveOriginIsHomeProvider()
+        val snapshotApp = mruSnapshot.currentExternalForegroundApp
+        val snapshotFg = snapshotApp?.packageName
+        val effectiveApp = if (confirmedLiveHome) null else (rawLiveApp ?: snapshotApp)
+        val effectiveFg = effectiveApp?.packageName
+        val newestChrono = mruSnapshot.mruHistory.firstOrNull()
         val reconciledItems = MruListCombiner.reconcileItemsForLiveForeground(
             snapshotItems = mruSnapshot.itemsForEdge(edge),
             snapshotForegroundPackage = snapshotFg,
-            mostRecentChronologicalPackage = mruSnapshot.mruHistory.firstOrNull()?.packageName,
+            mostRecentChronologicalPackage = newestChrono?.packageName,
             effectiveForegroundPackage = effectiveFg,
             ownPackageName = ownPackageName,
             homePackages = homePackages,
+            snapshotForegroundUserId = snapshotApp?.userId ?: AppProfileKey.PERSONAL_USER_ID,
+            mostRecentChronologicalUserId = newestChrono?.userId ?: AppProfileKey.PERSONAL_USER_ID,
+            effectiveForegroundUserId = effectiveApp?.userId ?: AppProfileKey.PERSONAL_USER_ID,
         )
         gestureItems = reconciledItems
+        originForegroundApp = effectiveApp
         originForegroundPackage = effectiveFg
         originIsHome = confirmedLiveHome || (effectiveFg != null && effectiveFg in homePackages)
-        val quickSwitchIsStale = confirmedLiveHome || (rawLiveFg != null && rawLiveFg != snapshotFg)
+        val quickSwitchIsStale = confirmedLiveHome || (rawLiveApp != null && rawLiveApp != snapshotApp)
         val effectiveQuickSwitchTarget = if (quickSwitchIsStale) null else mruSnapshot.quickSwitchTarget
         selectedIndex = resolveInitialSelectedIndex(
             items = reconciledItems,
             originForegroundPackage = originForegroundPackage,
             quickSwitchTarget = effectiveQuickSwitchTarget,
             originIsHome = originIsHome,
+            originForegroundUserId = effectiveApp?.userId ?: AppProfileKey.PERSONAL_USER_ID,
         )
 
         val sink = gestureTraceSink
@@ -1744,8 +1761,8 @@ class SwitcherStateMachine(
                     role = role,
                     tier1Foreground = debugTier1Provider(),
                     tier2ShizukuTopTask = debugTier2Provider(),
-                    snapshotForeground = snapshotFg,
-                    effectiveForeground = effectiveFg,
+                    snapshotForeground = snapshotApp?.toDiagnosticToken(),
+                    effectiveForeground = effectiveApp?.toDiagnosticToken(),
                     originIsHome = originIsHome,
                     quickSwitchIsStale = quickSwitchIsStale,
                     top4Items = top4,
@@ -1774,15 +1791,9 @@ class SwitcherStateMachine(
         closeThresholdArmed = false
         closeHapticFired = false
         armedVerticalAction = SlideVerticalAction.NONE
-        verticalHapticArmedUp = false
-        verticalHapticArmedDown = false
-        val bottomBoundary = bottomZoneTopPx()
-        verticalAnchorY = rawY
-        swipeUpArmed = false
-        verticalGuardOriginY = rawY
-        verticalDownOriginGuarded = rawY > bottomBoundary
+        reanchorVerticalAxis(rawY)
         hasExecutedLiveSwitch = false
-        lastLiveSwitchedPackage = null
+        lastLiveSwitchedApp = null
         hasScrubbedInSlidebar = false
 
         morphSpring.snapTo(0f)
@@ -1872,9 +1883,6 @@ class SwitcherStateMachine(
                         isPinnedAtOriginLimit = true
                         timerScheduler.cancel(TimerToken.LIVE_SWITCH_DEBOUNCE)
                         armedVerticalAction = SlideVerticalAction.NONE
-                        swipeUpArmed = false
-                        verticalHapticArmedUp = false
-                        verticalHapticArmedDown = false
                         closeThresholdArmed = false
                         closeHapticFired = false
                         closeSpring.snapTo(0f)
@@ -1886,9 +1894,7 @@ class SwitcherStateMachine(
                         }
                         dwellAnchorX = rawX
                         dwellAnchorY = rawY
-                        verticalAnchorY = rawY
-                        verticalGuardOriginY = rawY
-                        verticalDownOriginGuarded = rawY > bottomZoneTopPx()
+                        reanchorVerticalAxis(rawY)
                         scheduleDwellTimers(eventTimeMs)
                     } else {
                         val dwellSlopPx = dpToPx(DWELL_MOVEMENT_SLOP_DP)
@@ -1918,11 +1924,7 @@ class SwitcherStateMachine(
                     justLeftOriginPin = true
                     timerScheduler.cancel(TimerToken.EDGE_DWELL_START)
                     timerScheduler.cancel(TimerToken.EDGE_DWELL_COMPLETE)
-                    verticalAnchorY = rawY
-                    swipeUpArmed = false
-                    verticalHapticArmedUp = false
-                    verticalGuardOriginY = rawY
-                    verticalDownOriginGuarded = rawY > bottomZoneTopPx()
+                    reanchorVerticalAxis(rawY)
                     if (phase == SwitcherGesturePhase.EDGE_DWELL || morphSpring.value > 0f || morphSpring.isActive) {
                         phase = SwitcherGesturePhase.SLIDE_ACTIVE
                         mode = SwitcherMode.SLIDE
@@ -1949,9 +1951,7 @@ class SwitcherStateMachine(
                     wallContactRearmed = false
                     pendingShuffleOnDetach = false
                     armedVerticalAction = SlideVerticalAction.NONE
-                    swipeUpArmed = false
-                    verticalHapticArmedUp = false
-                    verticalHapticArmedDown = false
+                    reanchorVerticalAxis(rawY)
                     timerScheduler.cancel(TimerToken.LIVE_SWITCH_DEBOUNCE)
                     closeSpring.snapTo(closeTarget)
                     if (inwardFromEdge >= zones.oppositeLimitInwardPx) {
@@ -2120,7 +2120,8 @@ class SwitcherStateMachine(
                 } else {
                     updateSwipeUpArmState(safeRawY)
                     updateVerticalOriginGuard(safeRawY)
-                    resolveSpatialVerticalAction(safeRawY)
+                    updateSwipeDownArmState(safeRawY)
+                    resolveSpatialVerticalAction()
                 }
 
                 if (finalVerticalAction == SlideVerticalAction.CANCEL) {
@@ -2153,7 +2154,7 @@ class SwitcherStateMachine(
                     stopFrameClock()
                     phase = SwitcherGesturePhase.COMMIT
                     hapticPerformer.performHaptic(SwitcherHapticCue.COMMIT_CLICK)
-                    val alreadyLive = !target.isAppPair && target.packageName == lastLiveSwitchedPackage
+                    val alreadyLive = !target.isAppPair && target.primaryProfileKey == lastLiveSwitchedApp
                     onCommitAction(SwitcherCommitAction.LaunchItem(target, alreadyLiveSwitched = alreadyLive))
                     onTelemetryChanged(phase, SwitcherMode.HIDDEN, false, TelemetryCounterKind.SLIDE)
                     emitGestureEnd(GestureEndTraceOutcome.Commit(target.traceTargetToken()))
@@ -2194,7 +2195,7 @@ class SwitcherStateMachine(
                     stopFrameClock()
                     phase = SwitcherGesturePhase.COMMIT
                     hapticPerformer.performHaptic(SwitcherHapticCue.COMMIT_CLICK)
-                    val alreadyLive = !target.isAppPair && target.packageName == lastLiveSwitchedPackage
+                    val alreadyLive = !target.isAppPair && target.primaryProfileKey == lastLiveSwitchedApp
                     onCommitAction(SwitcherCommitAction.LaunchItem(target, alreadyLiveSwitched = alreadyLive))
                     onTelemetryChanged(phase, SwitcherMode.HIDDEN, false, TelemetryCounterKind.SLIDEBAR)
                     emitGestureEnd(GestureEndTraceOutcome.Commit(target.traceTargetToken()))
@@ -2260,7 +2261,7 @@ class SwitcherStateMachine(
                     stopFrameClock()
                     phase = SwitcherGesturePhase.COMMIT
                     hapticPerformer.performHaptic(SwitcherHapticCue.COMMIT_CLICK)
-                    val alreadyLive = !target.isAppPair && target.packageName == lastLiveSwitchedPackage
+                    val alreadyLive = !target.isAppPair && target.primaryProfileKey == lastLiveSwitchedApp
                     onCommitAction(SwitcherCommitAction.LaunchItem(target, alreadyLiveSwitched = alreadyLive))
                     onTelemetryChanged(phase, SwitcherMode.HIDDEN, false, TelemetryCounterKind.SLIDEBAR)
                     emitGestureEnd(GestureEndTraceOutcome.Commit(target.traceTargetToken()))
@@ -2337,10 +2338,10 @@ class SwitcherStateMachine(
                     !slidebarScrollEngine.isHomeAnchorSelected
                 ) {
                     val candidate = gestureItems.getOrNull(selectedIndex) ?: return
-                    if (!candidate.isAppPair && candidate.packageName != lastLiveSwitchedPackage) {
+                    if (!candidate.isAppPair && candidate.primaryProfileKey != lastLiveSwitchedApp) {
                         if (onLiveSwitchTrigger(candidate)) {
                             hasExecutedLiveSwitch = true
-                            lastLiveSwitchedPackage = candidate.packageName
+                            lastLiveSwitchedApp = candidate.primaryProfileKey
                             onTelemetryChanged(phase, mode, false, TelemetryCounterKind.LIVE_SWITCH)
                         }
                     }
@@ -2357,14 +2358,14 @@ class SwitcherStateMachine(
         if (phase != SwitcherGesturePhase.SLIDEBAR_OPEN || !slidebarScrollEngine.isLatchedInteractive) {
             return
         }
-        val prevPkg = gestureItems.getOrNull(selectedIndex)?.packageName
-        val prevAnchorPkg = gestureItems.getOrNull(slidebarScrollEngine.metrics.mruAnchorItemIndex)?.packageName
+        val prevApp = gestureItems.getOrNull(selectedIndex)?.primaryProfileKey
+        val prevAnchorApp = gestureItems.getOrNull(slidebarScrollEngine.metrics.mruAnchorItemIndex)?.primaryProfileKey
         val updatedItems = snapshot.itemsForEdge(activeEdge)
         gestureItems = updatedItems
         selectedIndex = when {
             updatedItems.isEmpty() -> -1
-            prevPkg != null -> {
-                val keptIdx = updatedItems.indexOfFirst { it.packageName == prevPkg }
+            prevApp != null -> {
+                val keptIdx = updatedItems.indexOfFirst { it.primaryProfileKey == prevApp }
                 if (keptIdx >= 0) keptIdx else selectedIndex.coerceIn(0, updatedItems.lastIndex)
             }
             selectedIndex < 0 -> -1
@@ -2372,8 +2373,8 @@ class SwitcherStateMachine(
         }
         val remappedMruAnchor = when {
             updatedItems.isEmpty() -> -1
-            prevAnchorPkg != null -> {
-                val keptMru = updatedItems.indexOfFirst { !it.isPinned && it.packageName == prevAnchorPkg }
+            prevAnchorApp != null -> {
+                val keptMru = updatedItems.indexOfFirst { !it.isPinned && it.primaryProfileKey == prevAnchorApp }
                 if (keptMru >= 0) keptMru else updatedItems.indexOfFirst { !it.isPinned }
             }
             else -> updatedItems.indexOfFirst { !it.isPinned }
@@ -2411,6 +2412,7 @@ class SwitcherStateMachine(
         val prevSwipeUpThresholdDp = activeConfig.swipeUpThresholdDp
         val prevSwipeUpAction = activeConfig.swipeUpAction
         val prevSwipeDownAction = activeConfig.swipeDownAction
+        val prevSwipeDownThresholdDp = activeConfig.swipeDownThresholdDp
         activeConfig = config
         if (config.slideCardScale != prevCardScale && screenBounds.width >= 2 && screenBounds.height >= 2) {
             horizontalZones = SlideCardGeometryMath.computeHorizontalZones(
@@ -2462,7 +2464,8 @@ class SwitcherStateMachine(
         } else if (phase != SwitcherGesturePhase.IDLE) {
             val verticalPrefsChanged = config.swipeUpThresholdDp != prevSwipeUpThresholdDp ||
                 config.swipeUpAction != prevSwipeUpAction ||
-                config.swipeDownAction != prevSwipeDownAction
+                config.swipeDownAction != prevSwipeDownAction ||
+                config.swipeDownThresholdDp != prevSwipeDownThresholdDp
             val slideAppearanceChanged = config.slideCardScale != prevCardScale ||
                 config.slideIconScale != prevSlideIconScale ||
                 config.slideTextScale != prevSlideTextScale
@@ -2624,15 +2627,13 @@ class SwitcherStateMachine(
     ) {
         timerScheduler.cancelAll()
         stopFrameClock()
+        val savedOriginApp = originForegroundApp
         val savedOriginPkg = originForegroundPackage
         val savedOriginHome = originIsHome
         val hadLive = hasExecutedLiveSwitch
         phase = SwitcherGesturePhase.CANCEL
-        if (hadLive) {
-            onCancelRollback(savedOriginPkg, savedOriginHome, true)
-        } else {
-            onCancelRollback(savedOriginPkg, savedOriginHome, false)
-        }
+        onCancelRollback(savedOriginPkg, savedOriginHome, hadLive)
+        onCancelRollbackApp?.invoke(savedOriginApp, savedOriginHome, hadLive)
         onTelemetryChanged(phase, SwitcherMode.HIDDEN, false, counter)
         emitGestureEnd(endOutcome)
         resetToIdle()
@@ -2646,6 +2647,7 @@ class SwitcherStateMachine(
         selectedIndex = -1
         gestureItems = emptyList()
         originForegroundPackage = null
+        originForegroundApp = null
         originIsHome = false
         shuffleCount = 0
         peakInwardDx = 0f
@@ -2661,10 +2663,11 @@ class SwitcherStateMachine(
         verticalHapticArmedDown = false
         verticalAnchorY = 0f
         swipeUpArmed = false
+        swipeDownArmed = false
         verticalGuardOriginY = 0f
         verticalDownOriginGuarded = false
         hasExecutedLiveSwitch = false
-        lastLiveSwitchedPackage = null
+        lastLiveSwitchedApp = null
         hasScrubbedInSlidebar = false
         morphSpring.snapTo(0f)
         closeSpring.snapTo(0f)
@@ -2756,6 +2759,28 @@ class SwitcherStateMachine(
         (computeEffectiveSwipeUpThresholdPx() - dpToPx(SWIPE_UP_DISARM_HYSTERESIS_DP))
             .coerceAtLeast(dpToPx(SWIPE_UP_MIN_DISARM_FLOOR_DP))
 
+    private fun reanchorVerticalAxis(rawY: Float) {
+        verticalAnchorY = rawY
+        swipeUpArmed = false
+        swipeDownArmed = false
+        verticalHapticArmedUp = false
+        verticalHapticArmedDown = false
+        verticalDownOriginGuarded = rawY > bottomZoneTopPx()
+        verticalGuardOriginY = rawY
+    }
+
+    private fun computeEffectiveSwipeDownThresholdPx(): Float {
+        val thresholdPx = dpToPx(activeConfig.swipeDownThresholdDp)
+        val physicallyReachablePx =
+            ((screenBounds.bottom.toFloat() - dpToPx(SWIPE_DOWN_BOTTOM_CLEARANCE_DP)) - verticalAnchorY)
+                .coerceAtLeast(dpToPx(SWIPE_DOWN_MIN_REACHABLE_DP))
+        return minOf(thresholdPx, physicallyReachablePx)
+    }
+
+    private fun computeSwipeDownDisarmThresholdPx(): Float =
+        (computeEffectiveSwipeDownThresholdPx() - dpToPx(SWIPE_DOWN_DISARM_HYSTERESIS_DP))
+            .coerceAtLeast(dpToPx(SWIPE_DOWN_MIN_DISARM_FLOOR_DP))
+
     private fun updateSwipeUpArmState(rawY: Float) {
         if (!rawY.isFinite()) return
         val upDeltaPx = verticalAnchorY - rawY
@@ -2771,23 +2796,54 @@ class SwitcherStateMachine(
         }
     }
 
+    private fun computeReachableBottomOriginPushPx(): Float = minOf(
+        dpToPx(VERTICAL_ORIGIN_GUARD_PUSH_DP),
+        ((screenBounds.bottom - dpToPx(SWIPE_DOWN_BOTTOM_CLEARANCE_DP)) - verticalGuardOriginY)
+            .coerceAtLeast(dpToPx(SWIPE_DOWN_MIN_REACHABLE_DP)),
+    )
+
     private fun updateVerticalOriginGuard(rawY: Float) {
         if (!rawY.isFinite() || !verticalDownOriginGuarded) return
         val bottomBoundary = bottomZoneTopPx()
-        val effectiveDownPushPx = minOf(
-            dpToPx(VERTICAL_ORIGIN_GUARD_PUSH_DP),
-            ((screenBounds.bottom - dpToPx(12f)) - verticalGuardOriginY).coerceAtLeast(dpToPx(16f)),
-        )
+        val effectiveDownPushPx = computeReachableBottomOriginPushPx()
         val disarmY = verticalAnchorY - computeSwipeUpDisarmThresholdPx()
         val hasAmpleNeutralAboveBottomZone =
             (bottomBoundary - disarmY) >= dpToPx(SWIPE_UP_MIN_NEUTRAL_GAP_ABOVE_BOTTOM_DP)
         val unlockedByNeutralEntry =
             (!swipeUpArmed || activeConfig.swipeUpAction == SlideVerticalAction.NONE) &&
                 hasAmpleNeutralAboveBottomZone &&
-                rawY <= bottomBoundary
+                rawY <= (bottomBoundary - dpToPx(SWIPE_UP_MIN_NEUTRAL_GAP_ABOVE_BOTTOM_DP))
         val unlockedByDownwardPush = (rawY - verticalGuardOriginY) >= effectiveDownPushPx
-        if (unlockedByNeutralEntry || unlockedByDownwardPush) {
+        val unlockedByFullDownSwipe = (rawY - verticalAnchorY) >= dpToPx(activeConfig.swipeDownThresholdDp)
+        if (unlockedByNeutralEntry || unlockedByDownwardPush || unlockedByFullDownSwipe) {
             verticalDownOriginGuarded = false
+        }
+    }
+
+    private fun updateSwipeDownArmState(rawY: Float) {
+        if (!rawY.isFinite()) return
+        if (activeConfig.swipeDownAction == SlideVerticalAction.NONE ||
+            (swipeUpArmed && activeConfig.swipeUpAction != SlideVerticalAction.NONE)
+        ) {
+            swipeDownArmed = false
+            verticalHapticArmedDown = false
+            return
+        }
+        if (verticalDownOriginGuarded) {
+            swipeDownArmed = false
+            verticalHapticArmedDown = false
+            return
+        }
+        val downDeltaPx = rawY - verticalAnchorY
+        val effectiveThresholdPx = computeEffectiveSwipeDownThresholdPx()
+        val disarmThresholdPx = computeSwipeDownDisarmThresholdPx()
+        if (!swipeDownArmed) {
+            if (downDeltaPx >= effectiveThresholdPx) {
+                swipeDownArmed = true
+            }
+        } else if (downDeltaPx < disarmThresholdPx) {
+            swipeDownArmed = false
+            verticalHapticArmedDown = false
         }
     }
 
@@ -2797,13 +2853,9 @@ class SwitcherStateMachine(
         forceLiveSwitchReschedule: Boolean,
     ) {
         updateSwipeUpArmState(rawY)
-        val bottomBoundary = bottomZoneTopPx()
-        val rearmMarginPx = dpToPx(VERTICAL_HAPTIC_REARM_MARGIN_DP)
-        if (rawY <= bottomBoundary - rearmMarginPx) {
-            verticalHapticArmedDown = false
-        }
         updateVerticalOriginGuard(rawY)
-        val candidateAction = resolveSpatialVerticalAction(rawY)
+        updateSwipeDownArmState(rawY)
+        val candidateAction = resolveSpatialVerticalAction()
         if (candidateAction != armedVerticalAction) {
             armedVerticalAction = candidateAction
             if (candidateAction != SlideVerticalAction.NONE) {
@@ -2814,7 +2866,11 @@ class SwitcherStateMachine(
                 ) {
                     verticalHapticArmedUp = true
                     hapticPerformer.performHaptic(SwitcherHapticCue.DIRECTIONAL_ARM_TICK)
-                } else if (rawY > bottomBoundary && !verticalDownOriginGuarded && !verticalHapticArmedDown) {
+                } else if (swipeDownArmed &&
+                    !verticalDownOriginGuarded &&
+                    activeConfig.swipeDownAction != SlideVerticalAction.NONE &&
+                    !verticalHapticArmedDown
+                ) {
                     verticalHapticArmedDown = true
                     hapticPerformer.performHaptic(SwitcherHapticCue.DIRECTIONAL_ARM_TICK)
                 }
@@ -2826,22 +2882,19 @@ class SwitcherStateMachine(
         }
     }
 
-    private fun resolveSpatialVerticalAction(rawY: Float): SlideVerticalAction {
-        val bottomBoundary = bottomZoneTopPx()
-        return when {
-            swipeUpArmed && activeConfig.swipeUpAction != SlideVerticalAction.NONE ->
-                activeConfig.swipeUpAction
-            rawY > bottomBoundary &&
-                !verticalDownOriginGuarded &&
-                activeConfig.swipeDownAction != SlideVerticalAction.NONE ->
-                activeConfig.swipeDownAction
-            else -> SlideVerticalAction.NONE
-        }
+    private fun resolveSpatialVerticalAction(): SlideVerticalAction = when {
+        swipeUpArmed && activeConfig.swipeUpAction != SlideVerticalAction.NONE ->
+            activeConfig.swipeUpAction
+        swipeDownArmed &&
+            !verticalDownOriginGuarded &&
+            activeConfig.swipeDownAction != SlideVerticalAction.NONE ->
+            activeConfig.swipeDownAction
+        else -> SlideVerticalAction.NONE
     }
 
     private fun resolveQuickFlipTarget(): SwitcherItemModel? {
         val candidate = gestureItems.getOrNull(selectedIndex) ?: return null
-        return candidate.takeIf { it.isAppPair || it.packageName != originForegroundPackage }
+        return candidate.takeIf { it.isAppPair || it.primaryProfileKey != originForegroundApp }
     }
 
     private fun computeInwardDx(rawX: Float): Float =
@@ -2867,6 +2920,10 @@ class SwitcherStateMachine(
         const val SWIPE_UP_TOP_CLEARANCE_DP: Float = 16f
         const val SWIPE_UP_MIN_DISARM_FLOOR_DP: Float = 8f
         const val SWIPE_UP_MIN_NEUTRAL_GAP_ABOVE_BOTTOM_DP: Float = 24f
+        const val SWIPE_DOWN_DISARM_HYSTERESIS_DP: Float = 20f
+        const val SWIPE_DOWN_MIN_DISARM_FLOOR_DP: Float = 12f
+        const val SWIPE_DOWN_BOTTOM_CLEARANCE_DP: Float = 12f
+        const val SWIPE_DOWN_MIN_REACHABLE_DP: Float = 16f
         const val VERTICAL_DOWN_SCREEN_FRACTION: Float = 0.20f
         const val VERTICAL_ORIGIN_GUARD_PUSH_DP: Float = 48f
         const val VERTICAL_HAPTIC_REARM_MARGIN_DP: Float = 6f
@@ -2890,33 +2947,45 @@ class SwitcherStateMachine(
             originForegroundPackage: String?,
             quickSwitchTarget: SwitcherItemModel?,
             originIsHome: Boolean = false,
+            originForegroundUserId: Int = AppProfileKey.PERSONAL_USER_ID,
         ): Int {
             if (items.isEmpty()) return -1
             if (items.size == 1) return 0
-            val activeFg = if (!originIsHome) {
-                originForegroundPackage?.trim()?.takeIf { it.isNotEmpty() }
+            val activeFgApp = if (!originIsHome) {
+                originForegroundPackage
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() && !it.contains('@') && it.none(Char::isWhitespace) && originForegroundUserId >= 0 }
+                    ?.let { AppProfileKey(it, originForegroundUserId) }
             } else {
                 null
             }
             if (quickSwitchTarget != null) {
                 val exactIdx = items.indexOfFirst {
                     !it.isAppPair &&
-                        it.packageName == quickSwitchTarget.packageName &&
-                        (activeFg == null || it.packageName != activeFg)
+                        it.primaryProfileKey == quickSwitchTarget.primaryProfileKey &&
+                        (activeFgApp == null || it.primaryProfileKey != activeFgApp)
                 }
                 if (exactIdx >= 0) return exactIdx
             }
             val firstUnpinnedEligible = items.indexOfFirst {
                 !it.isPinned &&
                     !it.isAppPair &&
-                    (activeFg == null || it.packageName != activeFg)
+                    (activeFgApp == null || it.primaryProfileKey != activeFgApp)
             }
             if (firstUnpinnedEligible >= 0) return firstUnpinnedEligible
-            if (activeFg != null) {
-                val firstEligible = items.indexOfFirst { it.isAppPair || it.packageName != activeFg }
+            if (activeFgApp != null) {
+                val firstEligible = items.indexOfFirst { it.isAppPair || it.primaryProfileKey != activeFgApp }
                 if (firstEligible >= 0) return firstEligible
             } else if (!originForegroundPackage.isNullOrEmpty()) {
-                val firstOther = items.indexOfFirst { it.packageName != originForegroundPackage }
+                val originCandidate = originForegroundPackage
+                    .trim()
+                    .takeIf { it.isNotEmpty() && !it.contains('@') && it.none(Char::isWhitespace) && originForegroundUserId >= 0 }
+                    ?.let { AppProfileKey(it, originForegroundUserId) }
+                val firstOther = if (originCandidate != null) {
+                    items.indexOfFirst { it.primaryProfileKey != originCandidate }
+                } else {
+                    items.indexOfFirst { it.packageName != originForegroundPackage }
+                }
                 if (firstOther >= 0) return firstOther
             }
             return 0
@@ -3121,10 +3190,16 @@ internal class SwitcherSessionCoordinator(
         attemptStartedAtUptimeMs: Long,
     ) -> Unit = { _, _, _ -> },
     private val onGlobalHomeConfirmed: (attemptStartedAtUptimeMs: Long) -> Unit = {},
+    private val liveForegroundAppProvider: (() -> AppProfileKey?)? = null,
+    private val onLaunchAttemptConfirmedApp: ((
+        primaryApp: AppProfileKey,
+        secondaryApp: AppProfileKey?,
+        attemptStartedAtUptimeMs: Long,
+    ) -> Unit)? = null,
 ) {
     private val gestureGeneration = AtomicLong(0L)
     @Volatile
-    private var confirmedLiveSwitchedGenPkg: Pair<Long, String>? = null
+    private var confirmedLiveSwitchedGenApp: Pair<Long, AppProfileKey>? = null
     private val backTracker = DelegatedBackGestureTracker()
     private val backArrowSpring = SpringValue1D(
         initialValue = 0f,
@@ -3188,9 +3263,9 @@ internal class SwitcherSessionCoordinator(
         onCommitAction = { action ->
             executeCommitAction(action)
         },
-        onCancelRollback = { originPkg, originIsHome, hadLiveSwitch ->
+        onCancelRollbackApp = { originApp, originIsHome, hadLiveSwitch ->
             if (hadLiveSwitch) {
-                executeCancelRollback(originPkg, originIsHome)
+                executeCancelRollback(originApp, originIsHome)
             }
         },
         onLiveSwitchTrigger = { item ->
@@ -3203,6 +3278,7 @@ internal class SwitcherSessionCoordinator(
         debugTier2Provider = debugTier2Provider,
         gestureTraceSink = gestureTraceSink,
         liveOriginIsHomeProvider = liveOriginIsHomeProvider,
+        liveForegroundAppProvider = liveForegroundAppProvider,
     )
 
     private var activeTargetZone: SwipeTargetZone? = null
@@ -3499,6 +3575,19 @@ internal class SwitcherSessionCoordinator(
         }
     }
 
+    private fun notifyLaunchAttemptConfirmed(
+        primary: AppProfileKey,
+        secondary: AppProfileKey?,
+        attemptUptimeMs: Long,
+    ) {
+        val appCallback = onLaunchAttemptConfirmedApp
+        if (appCallback != null) {
+            appCallback(primary, secondary, attemptUptimeMs)
+        } else {
+            onLaunchAttemptConfirmed(primary.packageName, secondary?.packageName, attemptUptimeMs)
+        }
+    }
+
     private fun executeLiveSwitch(item: SwitcherItemModel): Boolean {
         if (isTornDown || !isSessionStillValid()) return false
         val gen = gestureGeneration.get()
@@ -3508,11 +3597,11 @@ internal class SwitcherSessionCoordinator(
                 val res = actionCoordinator.switchToItem(item, transitionMode)
                 val launched = res is LaunchAppResult.Launched
                 if (launched && !item.isAppPair) {
-                    confirmedLiveSwitchedGenPkg = gen to item.packageName
+                    confirmedLiveSwitchedGenApp = gen to item.primaryProfileKey
                 }
                 launched
             } catch (e: Exception) {
-                onErrorLogger("Live switch failed for ${item.packageName}", e)
+                onErrorLogger("Live switch failed for ${item.primaryProfileKey.toDiagnosticToken()}", e)
                 false
             }
         }
@@ -3521,15 +3610,15 @@ internal class SwitcherSessionCoordinator(
             try {
                 val res = actionCoordinator.switchToItem(item, transitionMode)
                 if (res is LaunchAppResult.Launched && !item.isAppPair) {
-                    confirmedLiveSwitchedGenPkg = gen to item.packageName
+                    confirmedLiveSwitchedGenApp = gen to item.primaryProfileKey
                 }
             } catch (e: Exception) {
-                onErrorLogger("Live switch failed for ${item.packageName}", e)
+                onErrorLogger("Live switch failed for ${item.primaryProfileKey.toDiagnosticToken()}", e)
             }
         }
     }
 
-    private fun executeCancelRollback(originForegroundPackage: String?, originIsHome: Boolean) {
+    private fun executeCancelRollback(originForegroundApp: AppProfileKey?, originIsHome: Boolean) {
         if (isTornDown || !isSessionStillValid()) return
         val transitionMode = currentConfig.appLaunchTransitionMode
         actionExecutor.enqueue {
@@ -3541,10 +3630,14 @@ internal class SwitcherSessionCoordinator(
                     if (res is SystemActionResult.Performed) {
                         onGlobalHomeConfirmed(attemptUptimeMs)
                     }
-                } else if (!originForegroundPackage.isNullOrBlank()) {
-                    val res = actionCoordinator.switchToApp(originForegroundPackage, transitionMode)
+                } else if (originForegroundApp != null) {
+                    val res = actionCoordinator.switchToApp(
+                        packageName = originForegroundApp.packageName,
+                        transitionMode = transitionMode,
+                        userId = originForegroundApp.userId,
+                    )
                     if (res is LaunchAppResult.Launched) {
-                        onLaunchAttemptConfirmed(originForegroundPackage, null, attemptUptimeMs)
+                        notifyLaunchAttemptConfirmed(originForegroundApp, null, attemptUptimeMs)
                     }
                 }
             } catch (e: Exception) {
@@ -3571,17 +3664,17 @@ internal class SwitcherSessionCoordinator(
                     val launchRes = try {
                         actionCoordinator.switchToItem(action.targetItem, transitionMode)
                     } catch (e: Exception) {
-                        onErrorLogger("QuickFlip launch failed for ${action.targetItem.packageName}", e)
+                        onErrorLogger("QuickFlip launch failed for ${action.targetItem.primaryProfileKey.toDiagnosticToken()}", e)
                         null
                     }
                     if (launchRes is LaunchAppResult.Launched) {
-                        onLaunchAttemptConfirmed(
-                            action.targetItem.packageName,
-                            action.targetItem.secondaryPackageName,
-                            attemptUptimeMs,
+                        notifyLaunchAttemptConfirmed(
+                            primary = action.targetItem.primaryProfileKey,
+                            secondary = action.targetItem.secondaryProfileKey,
+                            attemptUptimeMs = attemptUptimeMs,
                         )
                     }
-                    recordSummary("QUICK_FLIP -> ${action.targetItem.packageName}")
+                    recordSummary("QUICK_FLIP -> ${action.targetItem.primaryProfileKey.toDiagnosticToken()}")
                 }
             }
 
@@ -3591,34 +3684,34 @@ internal class SwitcherSessionCoordinator(
                     if (isTornDown || !isSessionStillValid()) return@enqueue
                     val alreadyConfirmed = action.alreadyLiveSwitched &&
                         !action.item.isAppPair &&
-                        confirmedLiveSwitchedGenPkg == (gen to action.item.packageName)
+                        confirmedLiveSwitchedGenApp == (gen to action.item.primaryProfileKey)
                     if (!alreadyConfirmed) {
                         val attemptUptimeMs = clock.nowUptimeMs()
                         val launchRes = try {
                             actionCoordinator.switchToItem(action.item, transitionMode)
                         } catch (e: Exception) {
-                            onErrorLogger("LaunchItem failed for ${action.item.packageName}", e)
+                            onErrorLogger("LaunchItem failed for ${action.item.primaryProfileKey.toDiagnosticToken()}", e)
                             null
                         }
                         if (launchRes is LaunchAppResult.Launched) {
-                            onLaunchAttemptConfirmed(
-                                action.item.packageName,
-                                action.item.secondaryPackageName,
-                                attemptUptimeMs,
+                            notifyLaunchAttemptConfirmed(
+                                primary = action.item.primaryProfileKey,
+                                secondary = action.item.secondaryProfileKey,
+                                attemptUptimeMs = attemptUptimeMs,
                             )
                         }
                     } else {
-                        onLaunchAttemptConfirmed(
-                            action.item.packageName,
-                            null,
-                            commitAtUptimeMs,
+                        notifyLaunchAttemptConfirmed(
+                            primary = action.item.primaryProfileKey,
+                            secondary = null,
+                            attemptUptimeMs = commitAtUptimeMs,
                         )
                     }
                     recordSummary(
                         if (alreadyConfirmed) {
-                            "COMMIT_LIVE -> ${action.item.packageName}"
+                            "COMMIT_LIVE -> ${action.item.primaryProfileKey.toDiagnosticToken()}"
                         } else {
-                            "COMMIT -> ${action.item.packageName}"
+                            "COMMIT -> ${action.item.primaryProfileKey.toDiagnosticToken()}"
                         },
                     )
                 }
@@ -3630,7 +3723,7 @@ internal class SwitcherSessionCoordinator(
                     val closeResult = try {
                         actionCoordinator.closeItem(action.targetItem)
                     } catch (e: Exception) {
-                        onErrorLogger("CloseItem failed for ${action.targetItem.packageName}", e)
+                        onErrorLogger("CloseItem failed for ${action.targetItem.primaryProfileKey.toDiagnosticToken()}", e)
                         CloseAppResult.FailedSafe(action.targetItem.packageName, e.javaClass.simpleName)
                     }
                     if (closeResult is CloseAppResult.UnsupportedInStandardMode) {
@@ -3642,7 +3735,7 @@ internal class SwitcherSessionCoordinator(
                     } else if (closeResult is CloseAppResult.Closed) {
                         onItemClosed(action.targetItem)
                     }
-                    recordSummary("CLOSE_APP(${action.targetItem.packageName}) -> ${closeResult.javaClass.simpleName}")
+                    recordSummary("CLOSE_APP(${action.targetItem.primaryProfileKey.toDiagnosticToken()}) -> ${closeResult.javaClass.simpleName}")
                 }
             }
 

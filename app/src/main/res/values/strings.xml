@@ -125,7 +125,7 @@
     <string name="switcher_preview_tab_slidebar">Vista Slidebar</string>
     <string name="switcher_preview_sim_center">Centro</string>
     <string name="switcher_preview_sim_up">Arriba −%1$d dp</string>
-    <string name="switcher_preview_sim_down">Abajo 1/5</string>
+    <string name="switcher_preview_sim_down">Abajo +%1$d dp</string>
     <string name="switcher_preview_sim_close">Cerrar →</string>
     <string name="switcher_preview_slidebar_expanded">Slidebar expandida (216 dp)</string>
     <string name="switcher_preset_section">Preset visual de Slide</string>
@@ -141,7 +141,8 @@
     <string name="switcher_transition_system_default">Sistema</string>
     <string name="switcher_transition_instant_none">Sin animación</string>
     <string name="switcher_launch_transition_wmshell_note">En Android 16/17 (WMShell), «Sistema» usa la transición nativa del dispositivo y «Sin animación» cambia al instante sin transición.</string>
-    <string name="switcher_swipe_down_section">Deslizar hacia abajo (1/5 inferior • default HOME)</string>
+    <string name="switcher_swipe_down_section">Deslizar hacia abajo (ΔY asimétrico • default HOME)</string>
+    <string name="switcher_slider_swipe_down_threshold">Distancia vertical hacia abajo: %1$d dp</string>
     <string name="switcher_action_none">Ninguna</string>
     <string name="switcher_action_cancel">Cancelar</string>
     <string name="switcher_action_home">Inicio</string>
@@ -181,6 +182,7 @@
     <string name="apps_pinned_empty">No hay apps fijadas en este set. Toca "Fijar app" para añadir.</string>
     <string name="apps_pinned_drag_hint">Arrastra usando el tirador ≡ o usa los botones ↑/↓ para reordenar.</string>
     <string name="apps_pinned_pair_badge">App Pair</string>
+    <string name="apps_work_profile_badge">Trabajo</string>
     <string name="apps_cd_drag_handle">Arrastrar para reordenar</string>
     <string name="apps_cd_move_up">Subir posición</string>
     <string name="apps_cd_move_down">Bajar posición</string>

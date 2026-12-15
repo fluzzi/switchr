@@ -22,11 +22,14 @@ import com.switchr.app.iconpack.IconPackRepository
 import com.switchr.app.iconpack.IconPackRuntimeHub
 import com.switchr.app.iconpack.IconPackRuntimeSnapshot
 import com.switchr.app.iconpack.SwitchrIconPackStoreProvider
+import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.EdgeSide
 import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.model.SwitcherRenderState
+import com.switchr.app.model.WebApkIdentityResolver
 import com.switchr.app.mru.AndroidGlobalActionPerformer
 import com.switchr.app.mru.AndroidHomePackageResolver
+import com.switchr.app.mru.AndroidUserHandleBridge
 import com.switchr.app.mru.AppSwitcherActionCoordinator
 import com.switchr.app.mru.GlobalActionPerformer
 import com.switchr.app.mru.ImePackageExtractor
@@ -257,6 +260,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
     private var actionCoordinator: AppSwitcherActionCoordinator? = null
     private var shizukuController: ShizukuController? = null
     private var actionChannel: Channel<() -> Unit>? = null
+    private var sessionMainHandler: Handler? = null
     private var privilegedRefreshFlow: MutableSharedFlow<Unit>? = null
     private var sessionDebugTracer: ServiceDebugTracer? = null
     private var registeredLauncherApps: LauncherApps? = null
@@ -272,6 +276,12 @@ class SwitchrAccessibilityService : AccessibilityService() {
 
     @Volatile
     private var cachedValidForegroundPackages: Set<String>? = null
+
+    @Volatile
+    private var cachedUniqueProfileUserIds: Map<String, Int> = emptyMap()
+
+    @Volatile
+    private var cachedUniqueInstalledWebApk: AppProfileKey? = null
 
     @Volatile
     private var latestObservedWindows: List<ObservedWindow> = emptyList()
@@ -336,6 +346,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
         }
 
         val mainHandler = Handler(Looper.getMainLooper())
+        sessionMainHandler = mainHandler
         val localActionChannel = Channel<() -> Unit>(Channel.UNLIMITED)
         actionChannel = localActionChannel
         scope.launch(Dispatchers.IO) {
@@ -380,10 +391,17 @@ class SwitchrAccessibilityService : AccessibilityService() {
                 performed
             },
             privilegedController = localPrivilegedController,
-            onPackageNotFound = { missingPkg ->
+            onAppNotFound = { missingApp ->
                 scope.launch {
-                    engine.onPackageRemoved(missingPkg)
-                    iconRepo.onPackageRemoved(missingPkg)
+                    val retainOverrides = engine.state.value.launchableApps.any {
+                        it.packageName == missingApp.packageName && it.userId != missingApp.userId
+                    }
+                    engine.onPackageRemoved(missingApp.packageName, missingApp.userId)
+                    iconRepo.onPackageRemoved(
+                        packageName = missingApp.packageName,
+                        userId = missingApp.userId,
+                        retainOverrides = retainOverrides,
+                    )
                 }
             },
             onErrorLogger = { message, error -> Log.e(TAG, message, error) },
@@ -431,13 +449,27 @@ class SwitchrAccessibilityService : AccessibilityService() {
                 }
             },
             ownPackageName = resolvedOwnPackage,
-            liveForegroundPackageProvider = {
+            liveForegroundAppProvider = {
                 val fgState = foregroundCoordinator.state
                 val shizukuSnap = shizukuController?.peekCachedRunningTasksSnapshot()
-                resolveLiveExternalForegroundPackage(
-                    currentForegroundPackage = fgState.currentForegroundPackage,
-                    shizukuTopTaskPackage = shizukuSnap?.topTaskPackage,
-                    mruExternalForegroundPackage = engine.state.value.currentExternalForegroundPackage,
+                val fgApp = fgState.currentForegroundApp
+                var tier1TrackedWebApkWindowPresent = false
+                if (fgApp != null && WebApkIdentityResolver.isWebApkPackage(fgApp.packageName)) {
+                    val obs = latestObservedWindows
+                    for (i in 0 until obs.size) {
+                        val win = obs[i]
+                        if (win.kind == WindowKind.APPLICATION &&
+                            foregroundCoordinator.peekLatestTrackedWindowPackage(win.id) == fgApp.packageName
+                        ) {
+                            tier1TrackedWebApkWindowPresent = true
+                            break
+                        }
+                    }
+                }
+                resolveLiveExternalForegroundApp(
+                    currentForegroundApp = fgApp,
+                    shizukuTopTaskApp = shizukuSnap?.topTaskApp,
+                    mruExternalForegroundApp = engine.state.value.currentExternalForegroundApp,
                     ownPackageName = resolvedOwnPackage,
                     knownNonAppPackages = knownNonAppPackages,
                     tier1UpdatedAtUptimeMs = fgState.tier1UpdatedAtUptimeMs,
@@ -446,6 +478,9 @@ class SwitchrAccessibilityService : AccessibilityService() {
                     pendingLaunch = fgState.pendingLaunch,
                     nowUptimeMs = SystemClock.uptimeMillis(),
                     tier1IsConfirmedHomeWithoutPackage = fgState.isConfirmedHomeWithoutPackage,
+                    tier1TrackedWebApkWindowPresent = tier1TrackedWebApkWindowPresent,
+                    shizukuTopTaskIsWebApkHost = (shizukuSnap?.topTaskIsWebApkHost == true) ||
+                        foregroundCoordinator.isShizukuWebApkHostActive(),
                 )
             },
             onGestureStarted = {
@@ -456,35 +491,43 @@ class SwitchrAccessibilityService : AccessibilityService() {
                 )
             },
             onItemClosed = { closedItem ->
-                foregroundCoordinator.onPackagesInvalidated(
-                    closedItem.packageName,
-                    closedItem.secondaryPackageName,
-                )
+                val secondaryKey = closedItem.secondaryProfileKey
+                if (secondaryKey != null) {
+                    foregroundCoordinator.onAppsInvalidated(
+                        closedItem.primaryProfileKey,
+                        secondaryKey,
+                    )
+                } else {
+                    foregroundCoordinator.onAppsInvalidated(closedItem.primaryProfileKey)
+                }
                 shizukuController?.invalidateRunningTasksCache()
                 scope.launch(Dispatchers.IO) {
                     if (instanceSessionId == sessionId) {
-                        engine.onAppForceClosed(closedItem.packageName)
+                        engine.onAppForceClosed(closedItem.packageName, closedItem.userId)
                         if (closedItem.secondaryPackageName != null) {
-                            engine.onAppForceClosed(closedItem.secondaryPackageName)
+                            engine.onAppForceClosed(
+                                closedItem.secondaryPackageName,
+                                closedItem.secondaryUserId,
+                            )
                         }
                         localRefreshFlow.tryEmit(Unit)
                     }
                 }
             },
             debugTier1Provider = {
-                normalizeTier1ExternalForeground(
-                    currentForegroundPackage = foregroundCoordinator.state.currentForegroundPackage,
+                normalizeTier1ExternalForegroundApp(
+                    currentForegroundApp = foregroundCoordinator.state.currentForegroundApp,
                     knownNonAppPackages = knownNonAppPackages,
-                )
+                )?.toDiagnosticToken()
             },
             debugTier2Provider = {
                 val shizukuSnap = shizukuController?.peekCachedRunningTasksSnapshot()
                 if (shizukuSnap != null && shizukuSnap.isTopTaskVisible) {
-                    normalizeTier2ShizukuForeground(
-                        shizukuTopTaskPackage = shizukuSnap.topTaskPackage,
+                    normalizeTier2ShizukuForegroundApp(
+                        shizukuTopTaskApp = shizukuSnap.topTaskApp,
                         ownPackageName = resolvedOwnPackage,
                         knownNonAppPackages = knownNonAppPackages,
-                    )
+                    )?.toDiagnosticToken()
                 } else {
                     null
                 }
@@ -495,8 +538,8 @@ class SwitchrAccessibilityService : AccessibilityService() {
                 val shizukuSnap = shizukuController?.peekCachedRunningTasksSnapshot()
                 val tier2VisibleAndNewer = shizukuSnap != null &&
                     shizukuSnap.isTopTaskVisible &&
-                    normalizeTier2ShizukuForeground(
-                        shizukuTopTaskPackage = shizukuSnap.topTaskPackage,
+                    normalizeTier2ShizukuForegroundApp(
+                        shizukuTopTaskApp = shizukuSnap.topTaskApp,
                         ownPackageName = resolvedOwnPackage,
                         knownNonAppPackages = knownNonAppPackages,
                     ) != null &&
@@ -505,12 +548,14 @@ class SwitchrAccessibilityService : AccessibilityService() {
                     fgState.currentForegroundPackage == null &&
                     !tier2VisibleAndNewer
             },
-            onLaunchAttemptConfirmed = { primaryPkg, secondaryPkg, attemptStartedAtUptimeMs ->
+            onLaunchAttemptConfirmedApp = { primaryApp, secondaryApp, attemptStartedAtUptimeMs ->
                 if (instanceSessionId == sessionId) {
                     handleConfirmedLaunch(
-                        primaryPackage = primaryPkg,
-                        secondaryPackage = secondaryPkg,
+                        primaryPackage = primaryApp.packageName,
+                        secondaryPackage = secondaryApp?.packageName,
                         attemptStartedAtUptimeMs = attemptStartedAtUptimeMs,
+                        primaryUserId = primaryApp.userId,
+                        secondaryUserId = secondaryApp?.userId ?: AppProfileKey.PERSONAL_USER_ID,
                     )
                 }
             },
@@ -585,6 +630,37 @@ class SwitchrAccessibilityService : AccessibilityService() {
             diagnosticsFlow = shizukuDiagnosticsState,
             externalRefreshSignals = localRefreshFlow,
             isSessionValid = { instanceSessionId == sessionId },
+            onRunningTasksObserved = { snap ->
+                if (instanceSessionId == sessionId) {
+                    val privOutcome = foregroundCoordinator.onPrivilegedTopTaskObserved(
+                        topPackageName = snap.topTaskPackage,
+                        topUserId = snap.topTaskUserId,
+                        isVisible = snap.isTopTaskVisible,
+                        topActivityIsWebApkHost = snap.topTaskIsWebApkHost,
+                        nowUptimeMs = snap.capturedAtUptimeMs,
+                        ownPackageName = resolvedOwnPackage,
+                        homePackages = cachedHomePackages,
+                    )
+                    val resolvedApp =
+                        privOutcome.deferredResolvedApp ?: privOutcome.correctedWorkProfileApp
+                    if (resolvedApp != null) {
+                        val nonAppPkgs = knownNonAppPackages
+                        engine.enqueueWindowStateChanged(
+                            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                            eventWindowId = -1,
+                            eventPackageName = resolvedApp.packageName,
+                            observedWindows = latestObservedWindows,
+                            dynamicImePackages = nonAppPkgs,
+                            eventUserId = resolvedApp.userId,
+                        )
+                        mainHandler.post {
+                            if (instanceSessionId == sessionId) {
+                                refreshOverlayEnvironment()
+                            }
+                        }
+                    }
+                }
+            },
         )
         scope.launch {
             var wasReady =
@@ -673,6 +749,8 @@ class SwitchrAccessibilityService : AccessibilityService() {
                                         primaryPackage = result.target.packageName,
                                         secondaryPackage = result.target.secondaryPackageName,
                                         attemptStartedAtUptimeMs = attemptUptimeMs,
+                                        primaryUserId = result.target.userId,
+                                        secondaryUserId = result.target.secondaryUserId,
                                     )
                                 }
                                 Log.i(MRU_TAG, "quickSwitch result=$result")
@@ -686,17 +764,23 @@ class SwitchrAccessibilityService : AccessibilityService() {
                             if (instanceSessionId == sessionId) {
                                 val attemptUptimeMs = SystemClock.uptimeMillis()
                                 val result = activeActions.switchToApp(
-                                    command.packageName,
+                                    packageName = command.packageName,
                                     transitionMode = transitionMode,
+                                    userId = command.userId,
+                                    activityName = command.activityName,
                                 )
                                 if (result is LaunchAppResult.Launched) {
                                     handleConfirmedLaunch(
                                         primaryPackage = command.packageName,
                                         secondaryPackage = null,
                                         attemptStartedAtUptimeMs = attemptUptimeMs,
+                                        primaryUserId = command.userId,
                                     )
                                 }
-                                Log.i(MRU_TAG, "switchTo pkg=${command.packageName} result=$result")
+                                Log.i(
+                                    MRU_TAG,
+                                    "switchTo pkg=${command.packageName} userId=${command.userId} result=$result",
+                                )
                             }
                         }
                     }
@@ -710,17 +794,20 @@ class SwitchrAccessibilityService : AccessibilityService() {
                                     packageName = command.packageName,
                                     requestSplitScreenFirst = command.requestSplitScreenFirst,
                                     transitionMode = transitionMode,
+                                    userId = command.userId,
+                                    activityName = command.activityName,
                                 )
                                 if (result.launchResult is LaunchAppResult.Launched) {
                                     handleConfirmedLaunch(
                                         primaryPackage = command.packageName,
                                         secondaryPackage = null,
                                         attemptStartedAtUptimeMs = attemptUptimeMs,
+                                        primaryUserId = command.userId,
                                     )
                                 }
                                 Log.i(
                                     MRU_TAG,
-                                    "launchAdjacent pkg=${command.packageName} splitFirst=${command.requestSplitScreenFirst} result=$result",
+                                    "launchAdjacent pkg=${command.packageName} userId=${command.userId} splitFirst=${command.requestSplitScreenFirst} result=$result",
                                 )
                             }
                         }
@@ -782,6 +869,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
             }
             val homePkgs = cachedHomePackages
             val nonAppPkgs = knownNonAppPackages
+            val eventClassName = event.className?.toString()
             val outcome = foregroundCoordinator.onWindowStateChanged(
                 eventType = eventType,
                 eventWindowId = windowId,
@@ -792,15 +880,24 @@ class SwitchrAccessibilityService : AccessibilityService() {
                 knownValidForegroundPackages = cachedValidForegroundPackages,
                 homePackages = homePkgs,
                 nowUptimeMs = eventUptimeMs,
+                eventClassName = eventClassName,
+                uniqueProfileUserIdResolver = { candidatePkg -> cachedUniqueProfileUserIds[candidatePkg] },
+                uniqueInstalledWebApkResolver = { cachedUniqueInstalledWebApk },
             )
             val activeTracer = sessionDebugTracer
             if (activeTracer != null && activeTracer.isEnabled) {
+                val prevTrace = outcome.prevForeground?.let { prev ->
+                    if (outcome.prevUserId > 0) "$prev@u${outcome.prevUserId}" else prev
+                }
+                val nextTrace = outcome.packageName?.let { next ->
+                    if (outcome.userId > 0) "$next@u${outcome.userId}" else next
+                }
                 activeTracer.recordWinEvent(
                     eventPackageName = eventPackageName,
                     eventWindowId = windowId,
                     matchedWindowKind = outcome.matchedWindowKind,
-                    prevForeground = outcome.prevForeground,
-                    nextForeground = outcome.packageName,
+                    prevForeground = prevTrace,
+                    nextForeground = nextTrace,
                     reason = outcome.reason,
                 )
             }
@@ -815,17 +912,53 @@ class SwitchrAccessibilityService : AccessibilityService() {
                 mruEngine?.enqueueWindowStateChanged(
                     eventType = eventType,
                     eventWindowId = windowId,
-                    eventPackageName = eventPackageName,
-                    eventClassName = event.className?.toString(),
+                    eventPackageName = outcome.packageName ?: eventPackageName,
+                    eventClassName = eventClassName,
                     observedWindows = observedWindows,
                     dynamicImePackages = nonAppPkgs,
+                    eventUserId = outcome.userId,
                 )
             }
             if (outcome.enteredOwnOrHome) {
                 shizukuController?.invalidateRunningTasksCache()
             }
             val ctrl = shizukuController
-            if (ctrl != null &&
+            if (outcome.requiresAsyncWebApkRefresh) {
+                ctrl?.invalidateRunningTasksCache()
+                if (ctrl != null && ctrl.capabilityState is PrivilegedCapabilityState.ShizukuReady) {
+                    privilegedRefreshFlow?.tryEmit(Unit)
+                }
+                val engineRef = mruEngine
+                val activeScope = serviceScope
+                val capturedSessionId = instanceSessionId
+                if (engineRef != null && activeScope != null && capturedSessionId != 0L) {
+                    activeScope.launch(Dispatchers.IO) {
+                        if (instanceSessionId != capturedSessionId) return@launch
+                        val recentWebApk = engineRef.resolveRecentWebApkFromUsageStats()
+                        if (recentWebApk != null && instanceSessionId == capturedSessionId) {
+                            val resolved = foregroundCoordinator.onExternalWebApkResolved(
+                                webApkApp = recentWebApk,
+                                nowUptimeMs = SystemClock.uptimeMillis(),
+                            )
+                            if (resolved != null) {
+                                engineRef.enqueueWindowStateChanged(
+                                    eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                                    eventWindowId = windowId,
+                                    eventPackageName = resolved.packageName,
+                                    observedWindows = latestObservedWindows,
+                                    dynamicImePackages = nonAppPkgs,
+                                    eventUserId = resolved.userId,
+                                )
+                                sessionMainHandler?.post {
+                                    if (instanceSessionId == capturedSessionId) {
+                                        refreshOverlayEnvironment()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (ctrl != null &&
                 ctrl.capabilityState is PrivilegedCapabilityState.ShizukuReady &&
                 ctrl.isRunningTasksCacheExpired()
             ) {
@@ -885,31 +1018,40 @@ class SwitchrAccessibilityService : AccessibilityService() {
         val callback = object : LauncherApps.Callback() {
             override fun onPackageRemoved(packageName: String, user: UserHandle) {
                 if (instanceSessionId == sessionId) {
-                    foregroundCoordinator.onPackagesInvalidated(packageName)
+                    val uid = AndroidUserHandleBridge.extractUserId(user)
+                    val trimmed = packageName.trim()
+                    if (trimmed.isNotEmpty() && !trimmed.contains('@') && trimmed.none(Char::isWhitespace)) {
+                        foregroundCoordinator.onAppsInvalidated(AppProfileKey(trimmed, uid))
+                    }
                     refreshHomePackagesCache()
+                    val retainOverrides = engine.state.value.launchableApps.any {
+                        it.packageName == trimmed && it.userId != uid
+                    }
                     scope.launch {
-                        engine.onPackageRemoved(packageName)
-                        iconRepo.onPackageRemoved(packageName)
+                        engine.onPackageRemoved(packageName, uid)
+                        iconRepo.onPackageRemoved(packageName, uid, retainOverrides)
                     }
                 }
             }
 
             override fun onPackageAdded(packageName: String, user: UserHandle) {
                 if (instanceSessionId == sessionId) {
+                    val uid = AndroidUserHandleBridge.extractUserId(user)
                     refreshHomePackagesCache()
                     scope.launch {
-                        engine.onPackageAdded(packageName)
-                        iconRepo.onPackageAdded(packageName)
+                        engine.onPackageAdded(packageName, uid)
+                        iconRepo.onPackageAdded(packageName, uid)
                     }
                 }
             }
 
             override fun onPackageChanged(packageName: String, user: UserHandle) {
                 if (instanceSessionId == sessionId) {
+                    val uid = AndroidUserHandleBridge.extractUserId(user)
                     refreshHomePackagesCache()
                     scope.launch {
-                        engine.onPackageChanged(packageName)
-                        iconRepo.onPackageChanged(packageName)
+                        engine.onPackageChanged(packageName, uid)
+                        iconRepo.onPackageChanged(packageName, uid)
                     }
                 }
             }
@@ -920,11 +1062,12 @@ class SwitchrAccessibilityService : AccessibilityService() {
                 replacing: Boolean,
             ) {
                 if (instanceSessionId == sessionId) {
+                    val uid = AndroidUserHandleBridge.extractUserId(user)
                     refreshHomePackagesCache()
                     val list = packageNames.toList()
                     scope.launch {
-                        engine.onPackagesAvailable(list, replacing)
-                        iconRepo.onPackagesAvailable(list, replacing)
+                        engine.onPackagesAvailable(list, replacing, uid)
+                        iconRepo.onPackagesAvailable(list, replacing, uid)
                     }
                 }
             }
@@ -935,14 +1078,29 @@ class SwitchrAccessibilityService : AccessibilityService() {
                 replacing: Boolean,
             ) {
                 if (instanceSessionId == sessionId) {
+                    val uid = AndroidUserHandleBridge.extractUserId(user)
+                    val list = packageNames.toList()
                     if (!replacing) {
-                        foregroundCoordinator.onPackagesInvalidated(*packageNames)
+                        val keys = list.mapNotNull { raw ->
+                            val trimmed = raw.trim()
+                            if (trimmed.isNotEmpty() && !trimmed.contains('@') && trimmed.none(Char::isWhitespace)) {
+                                AppProfileKey(trimmed, uid)
+                            } else {
+                                null
+                            }
+                        }
+                        if (keys.isNotEmpty()) {
+                            foregroundCoordinator.onAppsInvalidated(*keys.toTypedArray())
+                        }
                     }
                     refreshHomePackagesCache()
-                    val list = packageNames.toList()
+                    val removedSet = list.mapTo(HashSet()) { it.trim() }
+                    val retainOverrides = !replacing && engine.state.value.launchableApps.any {
+                        it.packageName in removedSet && it.userId != uid
+                    }
                     scope.launch {
-                        engine.onPackagesUnavailable(list, replacing)
-                        iconRepo.onPackagesUnavailable(list, replacing)
+                        engine.onPackagesUnavailable(list, replacing, uid)
+                        iconRepo.onPackagesUnavailable(list, replacing, uid, retainOverrides)
                     }
                 }
             }
@@ -966,13 +1124,29 @@ class SwitchrAccessibilityService : AccessibilityService() {
     private fun rebuildValidForegroundPackagesCache(snapshot: MruRuntimeSnapshot?) {
         if (snapshot == null || !snapshot.isHydrated || snapshot.launchableApps.isEmpty()) {
             cachedValidForegroundPackages = null
+            cachedUniqueProfileUserIds = emptyMap()
+            cachedUniqueInstalledWebApk = null
             return
         }
         val combined = LinkedHashSet<String>(snapshot.launchableApps.size + cachedHomePackages.size)
+        val userIdsByPackage = HashMap<String, MutableSet<Int>>(snapshot.launchableApps.size)
+        var singleWebApk: AppProfileKey? = null
+        var webApkCount = 0
         for (app in snapshot.launchableApps) {
             val pkg = app.packageName.trim()
             if (pkg.isNotEmpty() && pkg != resolvedOwnPackage) {
                 combined.add(pkg)
+                userIdsByPackage.getOrPut(pkg) { HashSet(2) }.add(app.userId)
+                if (WebApkIdentityResolver.isWebApkPackage(pkg) && !pkg.contains('@') && pkg.none(Char::isWhitespace)) {
+                    val key = AppProfileKey(pkg, app.userId)
+                    if (webApkCount == 0) {
+                        singleWebApk = key
+                        webApkCount = 1
+                    } else if (singleWebApk != key) {
+                        webApkCount++
+                        singleWebApk = null
+                    }
+                }
             }
         }
         for (home in cachedHomePackages) {
@@ -986,6 +1160,18 @@ class SwitchrAccessibilityService : AccessibilityService() {
         } else {
             java.util.Set.copyOf(combined)
         }
+        val uniqueProfiles = HashMap<String, Int>(userIdsByPackage.size)
+        for ((pkg, uids) in userIdsByPackage) {
+            if (uids.size == 1) {
+                uniqueProfiles[pkg] = uids.first()
+            }
+        }
+        cachedUniqueProfileUserIds = if (uniqueProfiles.isEmpty()) {
+            emptyMap()
+        } else {
+            java.util.Map.copyOf(uniqueProfiles)
+        }
+        cachedUniqueInstalledWebApk = if (webApkCount == 1) singleWebApk else null
     }
 
     private fun refreshKnownNonAppPackages() {
@@ -1051,12 +1237,20 @@ class SwitchrAccessibilityService : AccessibilityService() {
         if (outcome != null) {
             val activeTracer = sessionDebugTracer
             if (activeTracer != null && activeTracer.isEnabled) {
+                val prevTrace = outcome.prevForeground?.let { prev ->
+                    if (outcome.prevUserId > 0) "$prev@u${outcome.prevUserId}" else prev
+                }
+                val nextTrace = if (outcome.userId > 0) {
+                    "${outcome.nextForeground}@u${outcome.userId}"
+                } else {
+                    outcome.nextForeground
+                }
                 activeTracer.recordWinEvent(
                     eventPackageName = outcome.nextForeground,
                     eventWindowId = outcome.windowId,
                     matchedWindowKind = WindowKind.APPLICATION,
-                    prevForeground = outcome.prevForeground,
-                    nextForeground = outcome.nextForeground,
+                    prevForeground = prevTrace,
+                    nextForeground = nextTrace,
                     reason = WindowSnapshotAnalyzer.REASON_RECONCILED_ACTIVE_WINDOW,
                 )
             }
@@ -1074,6 +1268,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
                     eventPackageName = outcome.nextForeground,
                     observedWindows = observedWindows,
                     dynamicImePackages = nonAppPkgs,
+                    eventUserId = outcome.userId,
                 )
             }
         }
@@ -1092,7 +1287,10 @@ class SwitchrAccessibilityService : AccessibilityService() {
         primaryPackage: String,
         secondaryPackage: String?,
         attemptStartedAtUptimeMs: Long,
+        primaryUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+        secondaryUserId: Int = AppProfileKey.PERSONAL_USER_ID,
     ) {
+        val prevUidBeforeConfirm = foregroundCoordinator.state.currentForegroundUserId
         val outcome = foregroundCoordinator.onLaunchConfirmed(
             primaryPackage = primaryPackage,
             secondaryPackage = secondaryPackage,
@@ -1100,16 +1298,26 @@ class SwitchrAccessibilityService : AccessibilityService() {
             confirmedAtUptimeMs = SystemClock.uptimeMillis(),
             currentWindows = latestObservedWindows,
             ownPackageName = resolvedOwnPackage,
+            primaryUserId = primaryUserId,
+            secondaryUserId = secondaryUserId,
         )
         if (outcome != null) {
             val activeTracer = sessionDebugTracer
             if (activeTracer != null && activeTracer.isEnabled) {
+                val prevTrace = outcome.prevForeground?.let { prev ->
+                    if (prevUidBeforeConfirm > 0) "$prev@u$prevUidBeforeConfirm" else prev
+                }
+                val nextTrace = if (outcome.effectiveTargetUserId > 0) {
+                    "${outcome.effectiveTarget}@u${outcome.effectiveTargetUserId}"
+                } else {
+                    outcome.effectiveTarget
+                }
                 activeTracer.recordWinEvent(
                     eventPackageName = outcome.effectiveTarget,
                     eventWindowId = -1,
                     matchedWindowKind = null,
-                    prevForeground = outcome.prevForeground,
-                    nextForeground = outcome.effectiveTarget,
+                    prevForeground = prevTrace,
+                    nextForeground = nextTrace,
                     reason = WindowSnapshotAnalyzer.REASON_OPTIMISTIC_LAUNCH_COMMIT,
                 )
             }
@@ -1125,6 +1333,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
                     eventPackageName = outcome.mruPrimaryPackage,
                     observedWindows = emptyList(),
                     dynamicImePackages = nonAppPkgs,
+                    eventUserId = outcome.mruPrimaryUserId,
                 )
             }
             if (outcome.mruSecondaryPackage != null) {
@@ -1134,6 +1343,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
                     eventPackageName = outcome.mruSecondaryPackage,
                     observedWindows = emptyList(),
                     dynamicImePackages = nonAppPkgs,
+                    eventUserId = outcome.mruSecondaryUserId,
                 )
             }
         }
@@ -1240,12 +1450,14 @@ class SwitchrAccessibilityService : AccessibilityService() {
         val (screenBounds, statusBarInsetVisible) = readScreenBoundsAndStatusBarInset()
         val density = resources.displayMetrics.density
         val windowsList = preloadedWindows ?: snapshotWindows()
+        val fgState = foregroundCoordinator.state
         val env = WindowSnapshotAnalyzer.analyze(
             screenBounds = screenBounds,
             density = density,
-            foregroundAppPackage = foregroundCoordinator.state.currentForegroundPackage,
+            foregroundAppPackage = fgState.currentForegroundPackage,
             windows = windowsList,
             statusBarInsetVisible = statusBarInsetVisible,
+            foregroundUserId = fgState.currentForegroundUserId,
         )
         val config = runtimeHub.configFlow.value
         switcherCoordinator?.onEnvironmentChanged(
@@ -1264,6 +1476,9 @@ class SwitchrAccessibilityService : AccessibilityService() {
         foregroundCoordinator.clear()
         latestObservedWindows = emptyList()
         cachedValidForegroundPackages = null
+        cachedUniqueProfileUserIds = emptyMap()
+        cachedUniqueInstalledWebApk = null
+        sessionMainHandler = null
         val scopeToCancel = serviceScope
         serviceScope = null
         val coordinatorToTeardown = overlayCoordinator
@@ -1376,6 +1591,14 @@ internal fun normalizeTier1ExternalForeground(
         pkg !in knownNonAppPackages
 }
 
+internal fun normalizeTier1ExternalForegroundApp(
+    currentForegroundApp: AppProfileKey?,
+    knownNonAppPackages: Set<String>,
+): AppProfileKey? = currentForegroundApp?.takeIf { app ->
+    app.packageName != WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE &&
+        app.packageName !in knownNonAppPackages
+}
+
 internal fun normalizeTier2ShizukuForeground(
     shizukuTopTaskPackage: String?,
     ownPackageName: String,
@@ -1388,6 +1611,26 @@ internal fun normalizeTier2ShizukuForeground(
             pkg != WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE &&
             pkg !in knownNonAppPackages
     }
+}
+
+internal fun normalizeTier2ShizukuForegroundApp(
+    shizukuTopTaskApp: AppProfileKey?,
+    ownPackageName: String,
+    knownNonAppPackages: Set<String>,
+): AppProfileKey? {
+    val normalizedOwn = ownPackageName.trim()
+    return shizukuTopTaskApp?.takeIf { app ->
+        app.packageName != normalizedOwn &&
+            app.packageName != WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE &&
+            app.packageName !in knownNonAppPackages
+    }
+}
+
+private fun safeProfileKeyOrNull(packageName: String?, userId: Int): AppProfileKey? {
+    if (userId < 0) return null
+    val trimmed = packageName?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    if (trimmed.contains('@') || trimmed.any(Char::isWhitespace)) return null
+    return AppProfileKey(trimmed, userId)
 }
 
 internal fun resolveLiveExternalForegroundPackage(
@@ -1403,14 +1646,44 @@ internal fun resolveLiveExternalForegroundPackage(
     nowUptimeMs: Long = 0L,
     pendingLaunchTtlMs: Long = ForegroundResolutionCoordinator.DEFAULT_PENDING_LAUNCH_TTL_MS,
     tier1IsConfirmedHomeWithoutPackage: Boolean = false,
-): String? {
-    val tier1 = normalizeTier1ExternalForeground(
-        currentForegroundPackage = currentForegroundPackage,
+): String? = resolveLiveExternalForegroundApp(
+    currentForegroundApp = safeProfileKeyOrNull(currentForegroundPackage, AppProfileKey.PERSONAL_USER_ID),
+    shizukuTopTaskApp = safeProfileKeyOrNull(shizukuTopTaskPackage, AppProfileKey.PERSONAL_USER_ID),
+    mruExternalForegroundApp = safeProfileKeyOrNull(mruExternalForegroundPackage, AppProfileKey.PERSONAL_USER_ID),
+    ownPackageName = ownPackageName,
+    knownNonAppPackages = knownNonAppPackages,
+    tier1UpdatedAtUptimeMs = tier1UpdatedAtUptimeMs,
+    shizukuCapturedAtUptimeMs = shizukuCapturedAtUptimeMs,
+    shizukuTopTaskIsVisible = shizukuTopTaskIsVisible,
+    pendingLaunch = pendingLaunch,
+    nowUptimeMs = nowUptimeMs,
+    pendingLaunchTtlMs = pendingLaunchTtlMs,
+    tier1IsConfirmedHomeWithoutPackage = tier1IsConfirmedHomeWithoutPackage,
+)?.packageName
+
+internal fun resolveLiveExternalForegroundApp(
+    currentForegroundApp: AppProfileKey?,
+    shizukuTopTaskApp: AppProfileKey?,
+    mruExternalForegroundApp: AppProfileKey?,
+    ownPackageName: String,
+    knownNonAppPackages: Set<String>,
+    tier1UpdatedAtUptimeMs: Long = 0L,
+    shizukuCapturedAtUptimeMs: Long = 0L,
+    shizukuTopTaskIsVisible: Boolean = true,
+    pendingLaunch: PendingLaunchState? = null,
+    nowUptimeMs: Long = 0L,
+    pendingLaunchTtlMs: Long = ForegroundResolutionCoordinator.DEFAULT_PENDING_LAUNCH_TTL_MS,
+    tier1IsConfirmedHomeWithoutPackage: Boolean = false,
+    tier1TrackedWebApkWindowPresent: Boolean = false,
+    shizukuTopTaskIsWebApkHost: Boolean = false,
+): AppProfileKey? {
+    val tier1 = normalizeTier1ExternalForegroundApp(
+        currentForegroundApp = currentForegroundApp,
         knownNonAppPackages = knownNonAppPackages,
     )
     val tier2 = if (shizukuTopTaskIsVisible) {
-        normalizeTier2ShizukuForeground(
-            shizukuTopTaskPackage = shizukuTopTaskPackage,
+        normalizeTier2ShizukuForegroundApp(
+            shizukuTopTaskApp = shizukuTopTaskApp,
             ownPackageName = ownPackageName,
             knownNonAppPackages = knownNonAppPackages,
         )
@@ -1419,26 +1692,38 @@ internal fun resolveLiveExternalForegroundPackage(
     }
 
     if (pendingLaunch != null && pendingLaunch.isActiveAt(nowUptimeMs, pendingLaunchTtlMs)) {
-        val pendingPkg = normalizeTier1ExternalForeground(
-            currentForegroundPackage = pendingLaunch.targetPackage,
+        val pendingApp = normalizeTier1ExternalForegroundApp(
+            currentForegroundApp = safeProfileKeyOrNull(
+                pendingLaunch.targetPackage,
+                pendingLaunch.targetUserId,
+            ),
             knownNonAppPackages = knownNonAppPackages,
         )
-        if (pendingPkg != null) {
+        val originApp = safeProfileKeyOrNull(
+            pendingLaunch.originPackage,
+            pendingLaunch.originUserId,
+        )
+        if (pendingApp != null) {
             if (tier1 != null &&
-                tier1 != pendingPkg &&
-                tier1 != pendingLaunch.originPackage &&
+                tier1 != pendingApp &&
+                tier1 != originApp &&
                 tier1UpdatedAtUptimeMs > pendingLaunch.launchedAtUptimeMs
             ) {
                 return tier1
             }
-            if (tier2 != null &&
-                tier2 != pendingPkg &&
-                tier2 != pendingLaunch.originPackage &&
+            val blockChromeMaskingPendingWebApk =
+                WebApkIdentityResolver.isWebApkPackage(pendingApp.packageName) &&
+                    tier2?.packageName == WebApkIdentityResolver.CHROME_PACKAGE &&
+                    (tier1TrackedWebApkWindowPresent || shizukuTopTaskIsWebApkHost)
+            if (!blockChromeMaskingPendingWebApk &&
+                tier2 != null &&
+                tier2 != pendingApp &&
+                tier2 != originApp &&
                 shizukuCapturedAtUptimeMs > pendingLaunch.launchedAtUptimeMs
             ) {
                 return tier2
             }
-            return pendingPkg
+            return pendingApp
         }
     }
 
@@ -1450,6 +1735,13 @@ internal fun resolveLiveExternalForegroundPackage(
     }
 
     if (tier1 != null && tier2 != null) {
+        val blockChromeMaskingWebApk =
+            WebApkIdentityResolver.isWebApkPackage(tier1.packageName) &&
+                tier2.packageName == WebApkIdentityResolver.CHROME_PACKAGE &&
+                (tier1TrackedWebApkWindowPresent || shizukuTopTaskIsWebApkHost)
+        if (blockChromeMaskingWebApk) {
+            return tier1
+        }
         return if (shizukuCapturedAtUptimeMs > tier1UpdatedAtUptimeMs) {
             tier2
         } else {
@@ -1463,10 +1755,9 @@ internal fun resolveLiveExternalForegroundPackage(
         return tier2
     }
     val normalizedOwn = ownPackageName.trim()
-    return mruExternalForegroundPackage?.trim()?.takeIf { pkg ->
-        pkg.isNotEmpty() &&
-            pkg != normalizedOwn &&
-            pkg != WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE &&
-            pkg !in knownNonAppPackages
+    return mruExternalForegroundApp?.takeIf { app ->
+        app.packageName != normalizedOwn &&
+            app.packageName != WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE &&
+            app.packageName !in knownNonAppPackages
     }
 }

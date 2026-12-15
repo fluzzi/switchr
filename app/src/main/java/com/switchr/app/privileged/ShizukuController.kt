@@ -1,5 +1,7 @@
 package com.switchr.app.privileged
 
+import com.switchr.app.model.AppProfileKey
+import com.switchr.app.model.WebApkIdentityResolver
 import java.lang.reflect.InvocationTargetException
 import java.util.IdentityHashMap
 import kotlinx.coroutines.CancellationException
@@ -66,10 +68,12 @@ fun interface PrivilegedClock {
 data class ResolvedComponentTarget(
     val packageName: String,
     val activityClassName: String,
+    val userId: Int = AppProfileKey.PERSONAL_USER_ID,
 ) {
     init {
         require(packageName.isNotBlank()) { "packageName must not be blank" }
         require(activityClassName.isNotBlank()) { "activityClassName must not be blank" }
+        require(userId >= 0) { "userId must be >= 0" }
     }
 }
 
@@ -78,10 +82,13 @@ data class ObservedRunningTask(
     val packageName: String,
     val isVisible: Boolean = true,
     val hasLiveActivities: Boolean = true,
+    val userId: Int = AppProfileKey.PERSONAL_USER_ID,
+    val topActivityIsWebApkHost: Boolean = false,
 ) {
     init {
         require(taskId >= 0) { "taskId ($taskId) must be >= 0" }
         require(packageName.isNotBlank()) { "packageName must not be blank" }
+        require(userId >= 0) { "userId ($userId) must be >= 0" }
     }
 }
 
@@ -102,6 +109,16 @@ interface ShizukuRuntimeGateway {
     fun requestPermission(requestCode: Int): Boolean
 
     fun resolveLaunchComponent(packageName: String): ResolvedComponentTarget?
+
+    fun resolveLaunchComponent(
+        packageName: String,
+        userId: Int,
+        preferredActivityName: String? = null,
+    ): ResolvedComponentTarget? = if (userId == AppProfileKey.PERSONAL_USER_ID) {
+        resolveLaunchComponent(packageName)
+    } else {
+        null
+    }
 }
 
 interface ShizukuBinderPort {
@@ -119,6 +136,15 @@ interface ShizukuBinderPort {
     fun getRunningTasks(maxTasks: Int): List<ObservedRunningTask>
 
     fun forceStopPackage(packageName: String): Boolean
+
+    fun forceStopPackage(
+        packageName: String,
+        userId: Int,
+    ): Boolean = if (userId == AppProfileKey.PERSONAL_USER_ID) {
+        forceStopPackage(packageName)
+    } else {
+        throw ShizukuHiddenApiRestrictedException("forceStopPackage(userId) unavailable on legacy binder port")
+    }
 
     fun removeTask(taskId: Int): Boolean
 }
@@ -666,6 +692,19 @@ class ShizukuController(
         transitionMode = transitionMode,
     )
 
+    override fun launchApp(
+        packageName: String,
+        transitionMode: AppLaunchTransitionMode,
+        userId: Int,
+        activityName: String?,
+    ): LaunchAppResult = launchInternal(
+        packageName = packageName,
+        adjacent = false,
+        transitionMode = transitionMode,
+        userId = userId,
+        activityName = activityName,
+    )
+
     override fun launchAppAdjacent(packageName: String): LaunchAppResult =
         launchInternal(
             packageName = packageName,
@@ -682,33 +721,56 @@ class ShizukuController(
         transitionMode = transitionMode,
     )
 
+    override fun launchAppAdjacent(
+        packageName: String,
+        transitionMode: AppLaunchTransitionMode,
+        userId: Int,
+        activityName: String?,
+    ): LaunchAppResult = launchInternal(
+        packageName = packageName,
+        adjacent = true,
+        transitionMode = transitionMode,
+        userId = userId,
+        activityName = activityName,
+    )
+
     private fun launchInternal(
         packageName: String,
         adjacent: Boolean,
         transitionMode: AppLaunchTransitionMode,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
+        activityName: String? = null,
     ): LaunchAppResult {
         val trimmed = packageName.trim()
         if (trimmed.isEmpty()) {
             return LaunchAppResult.FailedSafe(packageName, "blank_package_name")
         }
+        if (userId < 0) {
+            return LaunchAppResult.FailedSafe(trimmed, "invalid_user_id")
+        }
         if (publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady) {
-            return delegateLaunchToStandard(trimmed, adjacent, transitionMode)
+            return delegateLaunchToStandard(trimmed, adjacent, transitionMode, userId, activityName)
         }
         if (!PackageTokenValidator.isValidPackageName(trimmed)) {
             return LaunchAppResult.FailedSafe(trimmed, "invalid_package_token")
         }
 
         val target = try {
-            gateway.resolveLaunchComponent(trimmed)
+            gateway.resolveLaunchComponent(trimmed, userId, activityName)
         } catch (t: Throwable) {
             val chain = causalChain(t)
             rethrowVmErrors(chain)
-            tripCircuitBreaker(reasonFromChain(chain), t)
-            return delegateLaunchToStandard(trimmed, adjacent, transitionMode)
+            if (isCrossProfileRestrictedFailure(userId, chain)) {
+                onErrorLogger("Cross-profile component resolution restricted for ${trimmed}@u$userId", t)
+            } else {
+                tripCircuitBreaker(reasonFromChain(chain), t)
+            }
+            return delegateLaunchToStandard(trimmed, adjacent, transitionMode, userId, activityName)
         } ?: return LaunchAppResult.NotFound(trimmed)
 
         if (!PackageTokenValidator.isValidPackageName(target.packageName) ||
-            !PackageTokenValidator.isValidClassName(target.activityClassName)
+            !PackageTokenValidator.isValidClassName(target.activityClassName) ||
+            target.userId < 0
         ) {
             return LaunchAppResult.FailedSafe(trimmed, "invalid_component_token")
         }
@@ -726,19 +788,26 @@ class ShizukuController(
 
         val binderChain = causalChain(binderOutcome)
         rethrowVmErrors(binderChain)
+        if (isCrossProfileRestrictedFailure(target.userId, binderChain)) {
+            onErrorLogger(
+                "Cross-profile Binder startActivity restricted for ${target.packageName}@u${target.userId}; falling back to standard",
+                binderOutcome,
+            )
+            return delegateLaunchToStandard(trimmed, adjacent, transitionMode, target.userId, activityName)
+        }
         if (isFatalBinderOrPermissionFailure(binderChain)) {
             tripCircuitBreaker(reasonFromChain(binderChain), binderOutcome)
-            return delegateLaunchToStandard(trimmed, adjacent, transitionMode)
+            return delegateLaunchToStandard(trimmed, adjacent, transitionMode, target.userId, activityName)
         }
         if (!isBinderFallbackEligible(binderChain)) {
             tripCircuitBreaker(reasonFromChain(binderChain), binderOutcome)
-            return delegateLaunchToStandard(trimmed, adjacent, transitionMode)
+            return delegateLaunchToStandard(trimmed, adjacent, transitionMode, target.userId, activityName)
         }
 
         val shell = shellPort
         if (shell == null) {
             tripCircuitBreaker(reasonFromChain(binderChain), binderOutcome)
-            return delegateLaunchToStandard(trimmed, adjacent, transitionMode)
+            return delegateLaunchToStandard(trimmed, adjacent, transitionMode, target.userId, activityName)
         }
 
         val baseFlags = if (adjacent) ADJACENT_LAUNCH_FLAGS else LAUNCH_FLAGS
@@ -752,7 +821,7 @@ class ShizukuController(
             "activity",
             "start-activity",
             "--user",
-            "0",
+            target.userId.toString(),
             "-a",
             "android.intent.action.MAIN",
             "-c",
@@ -764,6 +833,17 @@ class ShizukuController(
         )
         return try {
             val res = shell.executeCommand(argv, shellTimeoutMs)
+            val hasCrossProfileDenial = !res.timedOut &&
+                isCrossProfileRestrictedFailure(target.userId, emptyList(), res)
+            if (hasCrossProfileDenial) {
+                onErrorLogger(
+                    "Cross-profile shell startActivity denied for ${target.packageName}@u${target.userId}; falling back to standard",
+                    ShizukuRemoteExecutionException(
+                        res.stderr.ifBlank { res.stdout }.ifBlank { CROSS_PROFILE_RESTRICTED_REASON }.take(200),
+                    ),
+                )
+                return delegateLaunchToStandard(trimmed, adjacent, transitionMode, target.userId, activityName)
+            }
             val hasSecurityErr = res.stdout.contains("SecurityException", ignoreCase = true) ||
                 res.stderr.contains("SecurityException", ignoreCase = true)
             if (res.timedOut || res.exitCode != 0 || hasSecurityErr) {
@@ -773,13 +853,13 @@ class ShizukuController(
                     else -> "shell_launch_security_exception"
                 }
                 tripCircuitBreaker(reason, null)
-                delegateLaunchToStandard(trimmed, adjacent, transitionMode)
+                delegateLaunchToStandard(trimmed, adjacent, transitionMode, target.userId, activityName)
             } else if (containsShellError(res.stdout, res.stderr)) {
                 val errDetail = ShizukuRemoteExecutionException(
                     "shell_launch_app_error for $trimmed: ${res.stdout.ifBlank { res.stderr }.take(200)}",
                 )
                 onErrorLogger("Shizuku 4A shell launch error (non-fatal)", errDetail)
-                delegateLaunchToStandard(trimmed, adjacent, transitionMode)
+                delegateLaunchToStandard(trimmed, adjacent, transitionMode, target.userId, activityName)
             } else {
                 updateActiveBackend(ShizukuBackendKind.SHELL_FALLBACK)
                 LaunchAppResult.Launched(usedPrivilegedBypass = true)
@@ -787,8 +867,15 @@ class ShizukuController(
         } catch (t: Throwable) {
             val chain = causalChain(t)
             rethrowVmErrors(chain)
-            tripCircuitBreaker(reasonFromChain(chain), t)
-            delegateLaunchToStandard(trimmed, adjacent, transitionMode)
+            if (isCrossProfileRestrictedFailure(target.userId, chain)) {
+                onErrorLogger(
+                    "Cross-profile shell launch exception for ${target.packageName}@u${target.userId}",
+                    t,
+                )
+            } else {
+                tripCircuitBreaker(reasonFromChain(chain), t)
+            }
+            delegateLaunchToStandard(trimmed, adjacent, transitionMode, target.userId, activityName)
         }
     }
 
@@ -800,13 +887,17 @@ class ShizukuController(
             runningTasksCacheEpoch++
             runningTasksCacheValid = false
             val prev = cachedRunningTasksSnapshot
-            if (prev.topTaskPackage != null || prev.isTopTaskVisible) {
+            if (prev.topTaskPackage != null || prev.isTopTaskVisible || prev.topTaskIsWebApkHost) {
                 cachedRunningTasksSnapshot = RunningTasksSnapshot(
                     runningPackages = prev.runningPackages,
                     taskIdsByPackage = prev.taskIdsByPackage,
                     topTaskPackage = null,
                     capturedAtUptimeMs = prev.capturedAtUptimeMs,
                     isTopTaskVisible = false,
+                    runningApps = prev.runningApps,
+                    taskIdsByApp = prev.taskIdsByApp,
+                    topTaskUserId = AppProfileKey.PERSONAL_USER_ID,
+                    topTaskIsWebApkHost = false,
                 )
             }
         }
@@ -901,10 +992,16 @@ class ShizukuController(
         }
     }
 
-    override fun closeApp(packageName: String, taskId: Int?): CloseAppResult {
+    override fun closeApp(packageName: String, taskId: Int?): CloseAppResult =
+        closeApp(packageName, taskId, AppProfileKey.PERSONAL_USER_ID)
+
+    override fun closeApp(packageName: String, taskId: Int?, userId: Int): CloseAppResult {
         val trimmed = packageName.trim()
         if (trimmed.isEmpty()) {
             return CloseAppResult.FailedSafe(packageName, "blank_package_name")
+        }
+        if (userId < 0) {
+            return CloseAppResult.FailedSafe(trimmed, "invalid_user_id")
         }
         if (publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady) {
             return CloseAppResult.UnsupportedInStandardMode(trimmed)
@@ -922,12 +1019,18 @@ class ShizukuController(
             return CloseAppResult.FailedSafe(trimmed, "invalid_package_token")
         }
 
+        val targetKey = AppProfileKey(trimmed, userId)
         val effectiveTaskId = taskId?.takeIf { it >= 0 }
-            ?: cachedRunningTasksSnapshot.taskIdsByPackage[trimmed]
+            ?: cachedRunningTasksSnapshot.taskIdsByApp[targetKey]
+            ?: if (userId == AppProfileKey.PERSONAL_USER_ID) {
+                cachedRunningTasksSnapshot.taskIdsByPackage[trimmed]
+            } else {
+                null
+            }
 
         var forceStopBackend: ShizukuBackendKind? = null
         val forceStopError = try {
-            val stopped = binderPort.forceStopPackage(trimmed)
+            val stopped = binderPort.forceStopPackage(trimmed, userId)
             if (stopped) {
                 forceStopBackend = ShizukuBackendKind.BINDER
                 null
@@ -941,6 +1044,10 @@ class ShizukuController(
         if (forceStopError != null) {
             val chain = causalChain(forceStopError)
             rethrowVmErrors(chain)
+            if (isCrossProfileRestrictedFailure(userId, chain)) {
+                onErrorLogger("Cross-profile forceStop restricted for ${targetKey.toDiagnosticToken()}", forceStopError)
+                return CloseAppResult.FailedSafe(trimmed, CROSS_PROFILE_RESTRICTED_REASON)
+            }
             if (isFatalBinderOrPermissionFailure(chain) || !isBinderFallbackEligible(chain)) {
                 val reason = reasonFromChain(chain)
                 tripCircuitBreaker(reason, forceStopError)
@@ -954,10 +1061,18 @@ class ShizukuController(
             }
             val shellOutcome = try {
                 val res = shell.executeCommand(
-                    listOf("cmd", "activity", "force-stop", "--user", "0", trimmed),
+                    listOf("cmd", "activity", "force-stop", "--user", userId.toString(), trimmed),
                     shellTimeoutMs,
                 )
-                if (!res.timedOut && res.exitCode == 0) {
+                if (!res.timedOut && isCrossProfileRestrictedFailure(userId, emptyList(), res)) {
+                    onErrorLogger(
+                        "Cross-profile shell forceStop denied for ${targetKey.toDiagnosticToken()}",
+                        ShizukuRemoteExecutionException(
+                            res.stderr.ifBlank { res.stdout }.ifBlank { CROSS_PROFILE_RESTRICTED_REASON }.take(200),
+                        ),
+                    )
+                    CloseAppResult.FailedSafe(trimmed, CROSS_PROFILE_RESTRICTED_REASON)
+                } else if (!res.timedOut && res.exitCode == 0) {
                     forceStopBackend = ShizukuBackendKind.SHELL_FALLBACK
                     null
                 } else {
@@ -972,9 +1087,14 @@ class ShizukuController(
             } catch (t: Throwable) {
                 val sChain = causalChain(t)
                 rethrowVmErrors(sChain)
-                val reason = reasonFromChain(sChain)
-                tripCircuitBreaker(reason, t)
-                CloseAppResult.FailedSafe(trimmed, reason)
+                if (isCrossProfileRestrictedFailure(userId, sChain)) {
+                    onErrorLogger("Cross-profile shell forceStop exception for ${targetKey.toDiagnosticToken()}", t)
+                    CloseAppResult.FailedSafe(trimmed, CROSS_PROFILE_RESTRICTED_REASON)
+                } else {
+                    val reason = reasonFromChain(sChain)
+                    tripCircuitBreaker(reason, t)
+                    CloseAppResult.FailedSafe(trimmed, reason)
+                }
             }
             if (shellOutcome != null) {
                 return shellOutcome
@@ -987,7 +1107,7 @@ class ShizukuController(
             if (!isCircuitOpen && publishedCapabilityState is PrivilegedCapabilityState.ShizukuReady) {
                 activeBackend = resolvedForceBackend
             }
-            invalidateCacheRemovingPackageLocked(trimmed)
+            invalidateCacheRemovingAppLocked(targetKey)
         }
 
         var removedFromRecents = false
@@ -1005,7 +1125,12 @@ class ShizukuController(
             if (removeErr != null) {
                 val rChain = causalChain(removeErr)
                 rethrowVmErrors(rChain)
-                if (isFatalBinderOrPermissionFailure(rChain)) {
+                if (isCrossProfileRestrictedFailure(userId, rChain)) {
+                    onErrorLogger(
+                        "Cross-profile removeTask restricted for ${targetKey.toDiagnosticToken()}",
+                        removeErr,
+                    )
+                } else if (isFatalBinderOrPermissionFailure(rChain)) {
                     tripCircuitBreaker(reasonFromChain(rChain), removeErr)
                 } else if (isBinderFallbackEligible(rChain)) {
                     val shell = shellPort
@@ -1018,13 +1143,25 @@ class ShizukuController(
                             if (!res.timedOut && res.exitCode == 0) {
                                 removedFromRecents = true
                                 updateActiveBackend(ShizukuBackendKind.SHELL_FALLBACK)
+                            } else if (!res.timedOut && isCrossProfileRestrictedFailure(userId, emptyList(), res)) {
+                                onErrorLogger(
+                                    "Cross-profile shell removeTask denied for ${targetKey.toDiagnosticToken()}",
+                                    ShizukuRemoteExecutionException(
+                                        res.stderr.ifBlank { res.stdout }.ifBlank { CROSS_PROFILE_RESTRICTED_REASON }.take(200),
+                                    ),
+                                )
                             } else {
                                 markRemoveTaskUnsupported()
                             }
                         } catch (t: Throwable) {
                             val sChain = causalChain(t)
                             rethrowVmErrors(sChain)
-                            if (isFatalBinderOrPermissionFailure(sChain)) {
+                            if (isCrossProfileRestrictedFailure(userId, sChain)) {
+                                onErrorLogger(
+                                    "Cross-profile shell removeTask exception for ${targetKey.toDiagnosticToken()}",
+                                    t,
+                                )
+                            } else if (isFatalBinderOrPermissionFailure(sChain)) {
                                 tripCircuitBreaker(reasonFromChain(sChain), t)
                             } else {
                                 markRemoveTaskUnsupported()
@@ -1348,10 +1485,12 @@ class ShizukuController(
         packageName: String,
         adjacent: Boolean,
         transitionMode: AppLaunchTransitionMode,
+        userId: Int = AppProfileKey.PERSONAL_USER_ID,
+        activityName: String? = null,
     ): LaunchAppResult = if (adjacent) {
-        standardFallback.launchAppAdjacent(packageName, transitionMode)
+        standardFallback.launchAppAdjacent(packageName, transitionMode, userId, activityName)
     } else {
-        standardFallback.launchApp(packageName, transitionMode)
+        standardFallback.launchApp(packageName, transitionMode, userId, activityName)
     }
 
     private fun updateActiveBackend(backend: ShizukuBackendKind) {
@@ -1410,22 +1549,37 @@ class ShizukuController(
         }
     }
 
-    private fun invalidateCacheRemovingPackageLocked(packageName: String) {
+    private fun invalidateCacheRemovingAppLocked(appKey: AppProfileKey) {
         runningTasksCacheEpoch++
         runningTasksCacheValid = false
         val prev = cachedRunningTasksSnapshot
-        if (packageName in prev.runningPackages || packageName in prev.taskIdsByPackage || prev.topTaskPackage == packageName) {
-            val nextPkgs = LinkedHashSet(prev.runningPackages).apply { remove(packageName) }
-            val nextTasks = LinkedHashMap(prev.taskIdsByPackage).apply { remove(packageName) }
-            val topRemoved = prev.topTaskPackage == packageName
-            val nextTop = if (topRemoved) nextPkgs.firstOrNull() else prev.topTaskPackage
+        if (appKey in prev.runningApps ||
+            appKey in prev.taskIdsByApp ||
+            prev.topTaskApp == appKey
+        ) {
+            val nextApps = LinkedHashSet(prev.runningApps).apply { remove(appKey) }
+            val nextAppTasks = LinkedHashMap(prev.taskIdsByApp).apply { remove(appKey) }
+            val nextPkgs = nextApps.mapTo(LinkedHashSet()) { it.packageName }
+            val nextPkgTasks = LinkedHashMap<String, Int>()
+            for ((k, tid) in nextAppTasks) {
+                if (k.userId == AppProfileKey.PERSONAL_USER_ID || k.packageName !in nextPkgTasks) {
+                    nextPkgTasks[k.packageName] = tid
+                }
+            }
+            val topRemoved = prev.topTaskApp == appKey
+            val nextTop = if (topRemoved) nextApps.firstOrNull() else prev.topTaskApp
             val nextTopVisible = if (topRemoved) false else prev.isTopTaskVisible
+            val nextTopWebApkHost = if (topRemoved) false else prev.topTaskIsWebApkHost
             cachedRunningTasksSnapshot = RunningTasksSnapshot(
                 runningPackages = nextPkgs,
-                taskIdsByPackage = nextTasks,
-                topTaskPackage = nextTop,
+                taskIdsByPackage = nextPkgTasks,
+                topTaskPackage = nextTop?.packageName,
                 capturedAtUptimeMs = prev.capturedAtUptimeMs,
                 isTopTaskVisible = nextTopVisible,
+                runningApps = nextApps,
+                taskIdsByApp = nextAppTasks,
+                topTaskUserId = nextTop?.userId ?: AppProfileKey.PERSONAL_USER_ID,
+                topTaskIsWebApkHost = nextTopWebApkHost,
             )
         }
     }
@@ -1471,7 +1625,7 @@ class ShizukuController(
     private fun publishSnapshotLocked() {
         val cap = publishedCapabilityState
         val cachedCount = if (cap is PrivilegedCapabilityState.ShizukuReady) {
-            cachedRunningTasksSnapshot.runningPackages.size
+            cachedRunningTasksSnapshot.runningApps.size
         } else {
             0
         }
@@ -1501,43 +1655,60 @@ class ShizukuController(
         capturedAtUptimeMs: Long,
     ): RunningTasksSnapshot {
         val packages = LinkedHashSet<String>(tasks.size)
+        val apps = LinkedHashSet<AppProfileKey>(tasks.size)
         val taskIds = LinkedHashMap<String, Int>(tasks.size)
-        val taskIdFromLive = HashMap<String, Boolean>(tasks.size)
-        var firstVisibleLivePkg: String? = null
-        var firstAnyLivePkg: String? = null
+        val appTaskIds = LinkedHashMap<AppProfileKey, Int>(tasks.size)
+        val pkgTaskQuality = HashMap<String, Int>(tasks.size) // 3=u0+live, 2=u0, 1=live, 0=other
+        val appTaskFromLive = HashMap<AppProfileKey, Boolean>(tasks.size)
+        var firstVisibleLiveTask: ObservedRunningTask? = null
+        var firstAnyLiveTask: ObservedRunningTask? = null
         for (task in tasks) {
             val pkg = task.packageName.trim()
             if (pkg.isEmpty() || pkg == ownPackageName || pkg == SYSTEM_UI_PACKAGE) {
                 continue
             }
-            if (!PackageTokenValidator.isValidPackageName(pkg)) {
+            if (!PackageTokenValidator.isValidPackageName(pkg) || task.userId < 0) {
                 continue
             }
+            val appKey = AppProfileKey(pkg, task.userId)
             if (task.taskId >= 0) {
-                val existingWasLive = taskIdFromLive[pkg] ?: false
-                if (pkg !in taskIds || (!existingWasLive && task.hasLiveActivities)) {
+                val existingAppLive = appTaskFromLive[appKey] ?: false
+                if (appKey !in appTaskIds || (!existingAppLive && task.hasLiveActivities)) {
+                    appTaskIds[appKey] = task.taskId
+                    appTaskFromLive[appKey] = task.hasLiveActivities
+                }
+                val quality = (if (task.userId == AppProfileKey.PERSONAL_USER_ID) 2 else 0) +
+                    (if (task.hasLiveActivities) 1 else 0)
+                val existingQuality = pkgTaskQuality[pkg] ?: -1
+                if (quality > existingQuality) {
                     taskIds[pkg] = task.taskId
-                    taskIdFromLive[pkg] = task.hasLiveActivities
+                    pkgTaskQuality[pkg] = quality
                 }
             }
             if (task.hasLiveActivities) {
-                if (task.isVisible && firstVisibleLivePkg == null) {
-                    firstVisibleLivePkg = pkg
+                val candidate = if (pkg != task.packageName) task.copy(packageName = pkg) else task
+                if (task.isVisible && firstVisibleLiveTask == null) {
+                    firstVisibleLiveTask = candidate
                 }
-                if (firstAnyLivePkg == null) {
-                    firstAnyLivePkg = pkg
+                if (firstAnyLiveTask == null) {
+                    firstAnyLiveTask = candidate
                 }
+                apps.add(appKey)
                 packages.add(pkg)
             }
         }
-        val topPkg = firstVisibleLivePkg ?: firstAnyLivePkg
-        val topVisible = firstVisibleLivePkg != null
+        val topTask = firstVisibleLiveTask ?: firstAnyLiveTask
+        val topVisible = firstVisibleLiveTask != null
         return RunningTasksSnapshot(
             runningPackages = packages,
             taskIdsByPackage = taskIds,
-            topTaskPackage = topPkg,
+            topTaskPackage = topTask?.packageName,
             capturedAtUptimeMs = capturedAtUptimeMs,
             isTopTaskVisible = topVisible,
+            runningApps = apps,
+            taskIdsByApp = appTaskIds,
+            topTaskUserId = topTask?.userId ?: AppProfileKey.PERSONAL_USER_ID,
+            topTaskIsWebApkHost = topTask?.topActivityIsWebApkHost ?: false,
         )
     }
 
@@ -1565,6 +1736,29 @@ class ShizukuController(
                 throw node
             }
         }
+    }
+
+    private fun isCrossProfileRestrictedFailure(
+        userId: Int,
+        chain: List<Throwable>,
+        shellOut: ShellCommandResult? = null,
+    ): Boolean {
+        if (userId == AppProfileKey.PERSONAL_USER_ID) return false
+        for (i in chain.indices) {
+            val node = chain[i]
+            if (node is ShizukuDeadBinderException || node.javaClass.simpleName == "DeadObjectException") {
+                return false
+            }
+        }
+        val hasSecurityInChain = chain.any { it is SecurityException }
+        val hasSecurityInShell = shellOut != null && (
+            containsCrossProfileRestrictionText(shellOut.stdout) ||
+                containsCrossProfileRestrictionText(shellOut.stderr)
+            )
+        if (!hasSecurityInChain && !hasSecurityInShell) return false
+        return runCatching {
+            gateway.pingBinder() && gateway.isPermissionGranted()
+        }.getOrDefault(false)
     }
 
     private fun isFatalBinderOrPermissionFailure(chain: List<Throwable>): Boolean {
@@ -1646,14 +1840,38 @@ class ShizukuController(
         const val SETTING_BACK_GESTURE_DISABLED_VALUE: String = "-1"
         private const val MAX_CAUSAL_CHAIN_DEPTH: Int = 16
 
-        private val TASK_ID_LINE_REGEX = Regex("""\btaskId=(\d+):\s*([^\s/]+)/""")
+        private val TASK_ID_LINE_REGEX = Regex("""\btaskId=(\d+):\s*([^\s/]+)/([^\s]+)""")
+        private val TOP_ACTIVITY_COMP_REGEX = Regex("""\btopActivity=ComponentInfo\{([^\s/}]+)/([^\s}]+)\}""")
+        private val USER_ID_PROP_REGEX = Regex("""\buserId=(\d+)\b""")
         private val TASK_BLOCK_REGEX = Regex("""Task\{([^}]*)\}""")
         private val HASH_TASK_ID_REGEX = Regex("""#(\d+)\b""")
-        private val A_TOKEN_REGEX = Regex("""\bA=(?:\d+:)?([^\s}]+)""")
-        private val I_TOKEN_REGEX = Regex("""\bI=([^\s/}]+)/""")
+        private val U_TOKEN_REGEX = Regex("""\bU=(\d+)\b""")
+        private val A_TOKEN_REGEX = Regex("""\bA=([^\s}]+)""")
+        private val I_TOKEN_REGEX = Regex("""\bI=([^\s/}]+)/([^\s}]+)""")
+        private val CMP_TOKEN_REGEX = Regex("""\bcmp=([^\s/}]+)/([^\s}]+)""")
         private val SZ_REGEX = Regex("""\bsz=(\d+)\b""")
         private val VISIBLE_REGEX = Regex("""\bvisible=(true|false)\b""")
         private val FIELD_ASSIGNED_TASK_REGEX = Regex("""[A-Za-z0-9_]+\s*=\s*Task\{""")
+        internal const val CROSS_PROFILE_RESTRICTED_REASON = "cross_profile_restricted"
+
+        private fun containsCrossProfileRestrictionText(text: String): Boolean {
+            if (text.isEmpty()) return false
+            return text.contains("SecurityException", ignoreCase = true) ||
+                text.contains("Permission Denial", ignoreCase = true) ||
+                text.contains("does not have permission to access user", ignoreCase = true) ||
+                text.contains("INTERACT_ACROSS_USERS", ignoreCase = false)
+        }
+
+        private fun stripNumericUserPrefix(rawToken: String?): String? {
+            val trimmed = rawToken?.trim() ?: return null
+            if (trimmed.isEmpty()) return null
+            val colonIdx = trimmed.indexOf(':')
+            return if (colonIdx > 0 && trimmed.substring(0, colonIdx).all { it in '0'..'9' }) {
+                trimmed.substring(colonIdx + 1)
+            } else {
+                trimmed
+            }
+        }
 
         internal fun parseBackGestureInsetValue(stdout: String): Pair<String?, Boolean> {
             val trimmed = stdout.trim()
@@ -1689,6 +1907,10 @@ class ShizukuController(
             var insideHiddenTasksBlock = false
             var inRecentTasks = !hasRecentTasksSection
             var recentHeaderIndent = 2
+            var activeRecentTaskIdx = -1
+            var activeRecentTaskIndent = Int.MAX_VALUE
+            var activeRecentHasExplicitU = false
+            var activeRecentIsWebApkPkg = false
 
             for (line in stdout.lineSequence()) {
                 val firstNonWs = line.indexOfFirst { !it.isWhitespace() }
@@ -1710,12 +1932,17 @@ class ShizukuController(
                     }
                     continue
                 }
+                if (trimmed.startsWith("RootTask", ignoreCase = true)) {
+                    activeRecentTaskIdx = -1
+                    continue
+                }
 
                 if (hasRecentTasksSection) {
                     if (!inRecentTasks) {
                         if (trimmed.equals("Recent tasks:", ignoreCase = true)) {
                             inRecentTasks = true
                             recentHeaderIndent = leadingSpaces
+                            activeRecentTaskIdx = -1
                         }
                         continue
                     } else {
@@ -1725,6 +1952,7 @@ class ShizukuController(
                             !trimmed.equals("Recent tasks:", ignoreCase = true)
                         ) {
                             inRecentTasks = false
+                            activeRecentTaskIdx = -1
                             continue
                         }
                         if (FIELD_ASSIGNED_TASK_REGEX.containsMatchIn(trimmed)) {
@@ -1734,6 +1962,34 @@ class ShizukuController(
                             trimmed.startsWith("* Task{") ||
                             (leadingSpaces <= recentHeaderIndent && trimmed.startsWith("Task{"))
                         if (!isRecentEntryLine) {
+                            if (activeRecentTaskIdx >= 0 && leadingSpaces > activeRecentTaskIndent) {
+                                val current = tasks[activeRecentTaskIdx]
+                                if (!activeRecentHasExplicitU) {
+                                    val childUid = USER_ID_PROP_REGEX.find(trimmed)
+                                        ?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it >= 0 }
+                                    if (childUid != null) {
+                                        tasks[activeRecentTaskIdx] = current.copy(userId = childUid)
+                                        activeRecentHasExplicitU = true
+                                    }
+                                }
+                                if (!activeRecentIsWebApkPkg &&
+                                    (trimmed.contains("intent=", ignoreCase = true) ||
+                                        trimmed.contains("baseIntent", ignoreCase = true) ||
+                                        trimmed.contains("origActivity=", ignoreCase = true))
+                                ) {
+                                    val cmpMatch = CMP_TOKEN_REGEX.find(trimmed)
+                                    val cmpPkg = cmpMatch?.groupValues?.getOrNull(1)?.trim()
+                                    if (cmpPkg != null &&
+                                        WebApkIdentityResolver.isWebApkPackage(cmpPkg) &&
+                                        PackageTokenValidator.isValidPackageName(cmpPkg)
+                                    ) {
+                                        tasks[activeRecentTaskIdx] = tasks[activeRecentTaskIdx].copy(packageName = cmpPkg)
+                                        activeRecentIsWebApkPkg = true
+                                    }
+                                }
+                            } else {
+                                activeRecentTaskIdx = -1
+                            }
                             continue
                         }
                     }
@@ -1753,40 +2009,77 @@ class ShizukuController(
                     val body = taskBlockMatch.groupValues[1]
                     val tid = HASH_TASK_ID_REGEX.find(body)?.groupValues?.get(1)?.toIntOrNull()
                     if (tid != null && tid >= 0) {
-                        val aCandidate = A_TOKEN_REGEX.find(body)?.groupValues?.get(1)?.trim()
+                        val rawAToken = A_TOKEN_REGEX.find(body)?.groupValues?.get(1)?.trim()
+                        val affinityWebApk = WebApkIdentityResolver.extractWebApkPackageFromAffinity(rawAToken)
+                        val aCandidate = affinityWebApk ?: stripNumericUserPrefix(rawAToken)
                             ?.takeIf { PackageTokenValidator.isValidPackageName(it) }
-                        val iCandidate = if (aCandidate == null) {
-                            I_TOKEN_REGEX.find(body)?.groupValues?.get(1)?.trim()
-                                ?.takeIf { PackageTokenValidator.isValidPackageName(it) }
-                        } else {
-                            null
-                        }
-                        val pkg = aCandidate ?: iCandidate
+                        val iMatch = I_TOKEN_REGEX.find(body)
+                        val iPkg = iMatch?.groupValues?.get(1)?.trim()
+                            ?.takeIf { PackageTokenValidator.isValidPackageName(it) }
+                        val iCls = iMatch?.groupValues?.get(2)?.trim()
+                        val cmpMatch = CMP_TOKEN_REGEX.find(trimmed)
+                        val cmpPkg = cmpMatch?.groupValues?.get(1)?.trim()
+                            ?.takeIf { PackageTokenValidator.isValidPackageName(it) }
+                        val cmpCls = cmpMatch?.groupValues?.get(2)?.trim()
+                        val pkg = affinityWebApk ?: aCandidate ?: iPkg ?: cmpPkg
                         if (pkg != null && seenTaskIds.add(tid)) {
                             val szVal = SZ_REGEX.find(body)?.groupValues?.get(1)?.toIntOrNull()
                             val hasLive = szVal == null || szVal > 0
                             val explicitVisible = VISIBLE_REGEX.find(body)?.groupValues?.get(1)?.toBooleanStrictOrNull()
                             val isVisible = hasLive && (explicitVisible ?: true)
+                            val explicitUidMatch = U_TOKEN_REGEX.find(body)
+                            val taskUserId = explicitUidMatch?.groupValues?.get(1)?.toIntOrNull()
+                                ?.takeIf { it >= 0 }
+                                ?: USER_ID_PROP_REGEX.find(trimmed)?.groupValues?.get(1)?.toIntOrNull()
+                                    ?.takeIf { it >= 0 }
+                                ?: AppProfileKey.PERSONAL_USER_ID
+                            val isWebApkHost = WebApkIdentityResolver.isWebApkHostActivityClass(iCls) ||
+                                WebApkIdentityResolver.isWebApkHostActivityClass(cmpCls)
                             tasks += ObservedRunningTask(
                                 taskId = tid,
                                 packageName = pkg,
                                 isVisible = isVisible,
                                 hasLiveActivities = hasLive,
+                                userId = taskUserId,
+                                topActivityIsWebApkHost = isWebApkHost,
                             )
+                            activeRecentTaskIdx = tasks.lastIndex
+                            activeRecentTaskIndent = leadingSpaces
+                            activeRecentHasExplicitU = explicitUidMatch != null
+                            activeRecentIsWebApkPkg = WebApkIdentityResolver.isWebApkPackage(pkg)
                             continue
                         }
                     }
+                    activeRecentTaskIdx = -1
                 }
                 val legacyMatch = TASK_ID_LINE_REGEX.find(trimmed) ?: continue
                 val tid = legacyMatch.groupValues[1].toIntOrNull() ?: continue
-                val pkg = legacyMatch.groupValues[2].trim()
+                val taskPkgRaw = legacyMatch.groupValues[2].trim()
+                val taskClsRaw = legacyMatch.groupValues[3].trim()
+                val topCompMatch = TOP_ACTIVITY_COMP_REGEX.find(trimmed)
+                val topPkgRaw = topCompMatch?.groupValues?.get(1)?.trim()
+                val topClsRaw = topCompMatch?.groupValues?.get(2)?.trim()
+                val pkg = when {
+                    WebApkIdentityResolver.isWebApkPackage(taskPkgRaw) -> taskPkgRaw
+                    topPkgRaw != null &&
+                        WebApkIdentityResolver.isWebApkPackage(topPkgRaw) &&
+                        PackageTokenValidator.isValidPackageName(topPkgRaw) -> topPkgRaw
+                    else -> taskPkgRaw
+                }
                 if (tid >= 0 && PackageTokenValidator.isValidPackageName(pkg) && seenTaskIds.add(tid)) {
                     val explicitVisible = VISIBLE_REGEX.find(trimmed)?.groupValues?.get(1)?.toBooleanStrictOrNull() ?: true
+                    val taskUserId = USER_ID_PROP_REGEX.find(trimmed)?.groupValues?.get(1)?.toIntOrNull()
+                        ?.takeIf { it >= 0 }
+                        ?: AppProfileKey.PERSONAL_USER_ID
+                    val isWebApkHost = WebApkIdentityResolver.isWebApkHostActivityClass(topClsRaw) ||
+                        WebApkIdentityResolver.isWebApkHostActivityClass(taskClsRaw)
                     tasks += ObservedRunningTask(
                         taskId = tid,
                         packageName = pkg,
                         isVisible = explicitVisible,
                         hasLiveActivities = true,
+                        userId = taskUserId,
+                        topActivityIsWebApkHost = isWebApkHost,
                     )
                 }
             }

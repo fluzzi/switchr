@@ -1,5 +1,10 @@
 package com.switchr.app.service
 
+import com.switchr.app.model.AppProfileKey
+import com.switchr.app.privileged.PrivilegedCapabilityState
+import com.switchr.app.privileged.PrivilegedController
+import com.switchr.app.privileged.RunningTasksSnapshot
+import com.switchr.app.privileged.ShizukuBackendKind
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -276,6 +281,51 @@ class DebugTraceBufferTest {
         assertFalse(recorded.message.contains('\r'))
         assertEquals("line1 line2  line3", recorded.message)
         assertEquals("#1 [+0ms] [GESTURE_DOWN] line1 line2  line3", recorded.formatLine())
+    }
+
+    @Test
+    fun tracingPrivilegedControllerDeduplicatesPerProfileAndFormatsUserToken() {
+        val hub = DebugTraceHub(capacity = 20).apply { setEnabled(true) }
+        val tracer = ServiceDebugTracer(
+            hub = hub,
+            clock = { 500L },
+            logSink = {},
+            isSessionValid = { true },
+        )
+        var nextSnap = RunningTasksSnapshot(
+            runningPackages = setOf("com.slack"),
+            topTaskPackage = "com.slack",
+            isTopTaskVisible = true,
+            runningApps = setOf(AppProfileKey("com.slack", 0)),
+            topTaskUserId = 0,
+        )
+        val delegate = object : PrivilegedController {
+            override val capabilityState: PrivilegedCapabilityState = PrivilegedCapabilityState.ShizukuReady
+            override val isForceCloseSupported: Boolean = true
+            override fun launchApp(packageName: String) = throw UnsupportedOperationException()
+            override fun launchAppAdjacent(packageName: String) = throw UnsupportedOperationException()
+            override fun queryRunningPackages(): Set<String> = nextSnap.runningPackages
+            override fun queryRunningTasksSnapshot(): RunningTasksSnapshot = nextSnap
+            override fun closeApp(packageName: String, taskId: Int?) = throw UnsupportedOperationException()
+        }
+        val tracing = TracingPrivilegedController(
+            delegate = delegate,
+            activeBackendProvider = { ShizukuBackendKind.BINDER },
+            tracer = tracer,
+        )
+
+        tracing.queryRunningTasksSnapshot()
+        // Switching active foreground from (com.slack, 0) to (com.slack, 10) MUST emit a new trace entry!
+        nextSnap = nextSnap.copy(
+            runningApps = setOf(AppProfileKey("com.slack", 10)),
+            topTaskUserId = 10,
+        )
+        tracing.queryRunningTasksSnapshot()
+
+        val messages = hub.snapshot().entries.map { it.message }
+        assertEquals(2, messages.size)
+        assertTrue(messages[0].contains("topTask=com.slack "))
+        assertTrue(messages[1].contains("topTask=com.slack@u10 "))
     }
 
     private fun assertThrowsIllegalArgument(caseName: String, block: () -> Unit) {
