@@ -2543,4 +2543,76 @@ class ShizukuControllerTest {
         assertFalse(deadWmShell.splitConfirmed)
         assertTrue(controller.capabilityState is PrivilegedCapabilityState.Degraded)
     }
+
+    @Test
+    fun runningTasksSnapshotPopulatesOrderedVisibleAppsAndClearsOnInvalidateAndCapabilityLoss() {
+        var nowMs = 5_000L
+        val appA = AppProfileKey("com.app.a", 0)
+        val appBWork = AppProfileKey("com.app.b", 10)
+        val appC = AppProfileKey("com.app.c", 0)
+        val appNonLive = AppProfileKey("com.app.nonlive", 0)
+
+        var ready = true
+        val currentTasks = mutableListOf(
+            ObservedRunningTask(10, appA.packageName, isVisible = true, hasLiveActivities = true, userId = appA.userId),
+            ObservedRunningTask(11, appNonLive.packageName, isVisible = true, hasLiveActivities = false, userId = appNonLive.userId),
+            ObservedRunningTask(12, appBWork.packageName, isVisible = true, hasLiveActivities = true, userId = appBWork.userId),
+            ObservedRunningTask(13, appC.packageName, isVisible = false, hasLiveActivities = true, userId = appC.userId),
+        )
+
+        val fallback = RecordingFallbackController()
+        val gateway = object : ShizukuRuntimeGateway {
+            override fun isShizukuInstalled(): Boolean = true
+            override fun pingBinder(): Boolean = ready
+            override fun isPermissionGranted(): Boolean = ready
+            override fun requestPermission(requestCode: Int): Boolean = true
+            override fun resolveLaunchComponent(packageName: String): ResolvedComponentTarget? = null
+        }
+        val binder = object : ShizukuBinderPort {
+            override fun startActivityPrivileged(target: ResolvedComponentTarget, adjacent: Boolean): Int = 0
+            override fun getRunningTasks(maxTasks: Int): List<ObservedRunningTask> = currentTasks.toList()
+            override fun forceStopPackage(packageName: String): Boolean = true
+            override fun forceStopPackage(packageName: String, userId: Int): Boolean = true
+            override fun removeTask(taskId: Int): Boolean = true
+        }
+        val controller = ShizukuController(
+            standardFallback = fallback,
+            gateway = gateway,
+            binderPort = binder,
+            shellPort = FakeShellPort { _, _ -> ShellCommandResult(0, "") },
+            clock = PrivilegedClock { nowMs },
+            ownPackageName = "com.switchr.app",
+            homePackagesProvider = { setOf("com.google.android.apps.nexuslauncher") },
+        )
+        controller.setOptInEnabled(true)
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
+
+        val snap = controller.queryRunningTasksSnapshot()
+        assertEquals(listOf(appA, appBWork), snap.visibleApps.toList())
+        assertTrue(appNonLive !in snap.visibleApps)
+        assertTrue(appC !in snap.visibleApps)
+        assertEquals(appA, snap.topTaskApp)
+
+        // Default and copy semantics on RunningTasksSnapshot
+        val singleSnap = RunningTasksSnapshot(topTaskPackage = "com.solo.app", isTopTaskVisible = true)
+        assertEquals(setOf(AppProfileKey("com.solo.app", 0)), singleSnap.visibleApps)
+        assertEquals(emptySet<AppProfileKey>(), singleSnap.copy(topTaskPackage = null, isTopTaskVisible = false).visibleApps)
+        val multiCopy = singleSnap.copy(visibleApps = linkedSetOf(appA, appBWork))
+        assertEquals(listOf(appA, appBWork), multiCopy.visibleApps.toList())
+
+        // Closing one visible split app prunes it from visibleApps synchronously
+        assertTrue(controller.closeApp(appA.packageName, 10, appA.userId) is CloseAppResult.Closed)
+        assertEquals(listOf(appBWork), controller.peekCachedRunningTasksSnapshot().visibleApps.toList())
+
+        // Cache invalidation must clear visibleApps immediately
+        controller.invalidateRunningTasksCache()
+        val afterInvalidate = controller.peekCachedRunningTasksSnapshot()
+        assertEquals(emptySet<AppProfileKey>(), afterInvalidate.visibleApps)
+        assertFalse(afterInvalidate.isTopTaskVisible)
+
+        // Leaving ShizukuReady drops all running/visible state cleanly
+        ready = false
+        controller.refreshStatus()
+        assertEquals(emptySet<AppProfileKey>(), controller.queryRunningTasksSnapshot().visibleApps)
+    }
 }

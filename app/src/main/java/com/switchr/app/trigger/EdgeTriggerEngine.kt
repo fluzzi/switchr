@@ -3,6 +3,7 @@ package com.switchr.app.trigger
 import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.EdgeSide
 import com.switchr.app.model.WebApkIdentityResolver
+import java.util.Collections
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -108,6 +109,73 @@ object WindowSnapshotAnalyzer {
         return if (appCount == 1) soleInactive else null
     }
 
+    private class SplitCandidateWindow(
+        val window: ObservedWindow,
+        val bounds: ScreenRect,
+        val area: Long,
+    )
+
+    /**
+     * Resolves visible split-screen application window IDs sorted by active/top layer/area while
+     * ignoring PiP windows, floating overlays (< 15% of screen area), and stacked full-overlap dialogs.
+     */
+    fun resolveVisibleSplitScreenWindowIds(
+        screenBounds: ScreenRect,
+        windows: List<ObservedWindow>,
+    ): List<Int> {
+        if (screenBounds.width < 2 || screenBounds.height < 2) return emptyList()
+        val screenArea = screenBounds.width.toLong() * screenBounds.height.toLong()
+        if (screenArea <= 0L) return emptyList()
+
+        val candidates = ArrayList<SplitCandidateWindow>(4)
+        for (i in 0 until windows.size) {
+            val w = windows[i]
+            if (w.kind != WindowKind.APPLICATION || w.isInPictureInPicture || w.id < 0) continue
+            val clipped = w.bounds.intersect(screenBounds) ?: continue
+            val area = clipped.width.toLong() * clipped.height.toLong()
+            if (area * 100L >= screenArea * 15L) {
+                candidates += SplitCandidateWindow(window = w, bounds = clipped, area = area)
+            }
+        }
+        if (candidates.size < 2) return emptyList()
+
+        candidates.sortWith(
+            compareByDescending<SplitCandidateWindow> { it.window.isActive }
+                .thenByDescending { it.window.layer }
+                .thenByDescending { it.area },
+        )
+
+        val participatingIds = ArrayList<Int>(candidates.size)
+        val seenIds = HashSet<Int>(candidates.size)
+        for (i in 0 until candidates.size) {
+            val a = candidates[i]
+            var hasSplitPartner = false
+            for (j in 0 until candidates.size) {
+                if (i == j) continue
+                val b = candidates[j]
+                val overlap = a.bounds.intersect(b.bounds)
+                val overlapArea = if (overlap != null) {
+                    overlap.width.toLong() * overlap.height.toLong()
+                } else {
+                    0L
+                }
+                val smallerArea = minOf(a.area, b.area)
+                if (overlapArea * 2L < smallerArea) {
+                    hasSplitPartner = true
+                    break
+                }
+            }
+            if (hasSplitPartner && seenIds.add(a.window.id)) {
+                participatingIds += a.window.id
+            }
+        }
+        return if (participatingIds.size >= 2) {
+            Collections.unmodifiableList(participatingIds)
+        } else {
+            emptyList()
+        }
+    }
+
     /**
      * Detects active split-screen multi-window from window metadata while ignoring PiP windows
      * and small floating overlays (< 15% of screen area) as well as stacked full-overlap dialogs.
@@ -115,44 +183,7 @@ object WindowSnapshotAnalyzer {
     fun isSplitScreenMultiWindowActive(
         screenBounds: ScreenRect,
         windows: List<ObservedWindow>,
-    ): Boolean {
-        if (screenBounds.width < 2 || screenBounds.height < 2) return false
-        val screenArea = screenBounds.width.toLong() * screenBounds.height.toLong()
-        if (screenArea <= 0L) return false
-
-        val candidateBounds = ArrayList<ScreenRect>(4)
-        val candidateAreas = ArrayList<Long>(4)
-        for (i in 0 until windows.size) {
-            val w = windows[i]
-            if (w.kind != WindowKind.APPLICATION || w.isInPictureInPicture || w.id < 0) continue
-            val clipped = w.bounds.intersect(screenBounds) ?: continue
-            val area = clipped.width.toLong() * clipped.height.toLong()
-            if (area * 100L >= screenArea * 15L) {
-                candidateBounds += clipped
-                candidateAreas += area
-            }
-        }
-        if (candidateBounds.size < 2) return false
-        for (i in 0 until candidateBounds.size) {
-            val a = candidateBounds[i]
-            val areaA = candidateAreas[i]
-            for (j in i + 1 until candidateBounds.size) {
-                val b = candidateBounds[j]
-                val areaB = candidateAreas[j]
-                val overlap = a.intersect(b)
-                val overlapArea = if (overlap != null) {
-                    overlap.width.toLong() * overlap.height.toLong()
-                } else {
-                    0L
-                }
-                val smallerArea = minOf(areaA, areaB)
-                if (overlapArea * 2L < smallerArea) {
-                    return true
-                }
-            }
-        }
-        return false
-    }
+    ): Boolean = resolveVisibleSplitScreenWindowIds(screenBounds, windows).size >= 2
 
     fun analyze(
         screenBounds: ScreenRect,
@@ -561,6 +592,23 @@ class WindowPackageTracker(
         }
     }
 
+    fun appForApplicationWindow(windowId: Int): AppProfileKey? {
+        if (windowId < 0) return null
+        synchronized(lock) {
+            for (i in 0 until pkgCount) {
+                if (pkgIds[i] == windowId) {
+                    val pkg = pkgNames[i]?.trim()?.takeIf {
+                        it.isNotEmpty() && !it.contains('@') && it.none(Char::isWhitespace)
+                    } ?: return null
+                    val uid = pkgUserIds[i]
+                    if (uid < 0) return null
+                    return AppProfileKey(pkg, uid)
+                }
+            }
+            return null
+        }
+    }
+
     private fun touchSeenLocked(windowId: Int) {
         val tick = ++tickCounter
         for (i in 0 until seenCount) {
@@ -828,6 +876,9 @@ class ForegroundResolutionCoordinator(
 
     fun peekLatestTrackedWindowPackage(windowId: Int): String? =
         windowTracker.packageForApplicationWindow(windowId)
+
+    fun peekTrackedWindowApp(windowId: Int): AppProfileKey? =
+        windowTracker.appForApplicationWindow(windowId)
 
     fun isShizukuWebApkHostActive(): Boolean = synchronized(stateLock) {
         shizukuTopTaskVisible && shizukuTopTaskIsWebApkHost
@@ -1859,6 +1910,260 @@ class ForegroundResolutionCoordinator(
         const val DEFAULT_WEBAPK_HINT_TTL_MS: Long = 3_000L
         const val DEFAULT_SHIZUKU_FRESH_TTL_MS: Long = 2_500L
         private val EMPTY_INT_ARRAY = IntArray(0)
+    }
+}
+
+/**
+ * Pure JVM, lock-protected, O(1) RAM tracker resolving up to two distinct foreground apps
+ * concurrently visible in split-screen mode without performing Binder/IPC calls on the UI thread.
+ */
+class SplitScreenVisibleAppsTracker {
+    private val lock = Any()
+    private var optimisticPair: List<AppProfileKey> = emptyList()
+    private var confirmedAtUptimeMs: Long = -1L
+    private var lastResolvedPair: List<AppProfileKey> = emptyList()
+    private var pendingReplacedApp: AppProfileKey? = null
+    private var pendingReplacementTarget: AppProfileKey? = null
+    private var pendingReplacementAtUptimeMs: Long = 0L
+
+    fun onSplitPairConfirmed(
+        primary: AppProfileKey,
+        secondary: AppProfileKey,
+        nowUptimeMs: Long,
+    ) {
+        if (primary.userId < 0 || secondary.userId < 0) return
+        val safeNow = nowUptimeMs.coerceAtLeast(0L)
+        synchronized(lock) {
+            pendingReplacedApp = null
+            pendingReplacementTarget = null
+            pendingReplacementAtUptimeMs = 0L
+            if (primary != secondary) {
+                val pair = listOf(primary, secondary)
+                optimisticPair = pair
+                lastResolvedPair = pair
+                confirmedAtUptimeMs = safeNow
+            } else {
+                optimisticPair = emptyList()
+                lastResolvedPair = emptyList()
+                confirmedAtUptimeMs = -1L
+            }
+        }
+    }
+
+    fun onSingleAppLaunchedInContext(
+        target: AppProfileKey,
+        replacedOrigin: AppProfileKey?,
+        isSplitScreenActive: Boolean,
+        nowUptimeMs: Long,
+    ) {
+        if (target.userId < 0) return
+        val safeNow = nowUptimeMs.coerceAtLeast(0L)
+        synchronized(lock) {
+            if (!isSplitScreenActive) {
+                clearLocked()
+                return
+            }
+            val optimisticActive = optimisticPair.size == MAX_VISIBLE_SPLIT_PANES &&
+                confirmedAtUptimeMs >= 0L &&
+                (safeNow - confirmedAtUptimeMs) in 0L until OPTIMISTIC_SPLIT_TTL_MS
+            val basePair = when {
+                optimisticActive -> optimisticPair
+                lastResolvedPair.size == MAX_VISIBLE_SPLIT_PANES -> lastResolvedPair
+                else -> emptyList()
+            }
+
+            if (basePair.size == MAX_VISIBLE_SPLIT_PANES && target in basePair) {
+                pendingReplacedApp = null
+                pendingReplacementTarget = null
+                pendingReplacementAtUptimeMs = 0L
+                optimisticPair = basePair
+                lastResolvedPair = basePair
+                confirmedAtUptimeMs = safeNow
+                return
+            }
+
+            val sanitizedOrigin = replacedOrigin?.takeIf { it.userId >= 0 && it != target }
+            val effectiveReplaced = sanitizedOrigin
+                ?: basePair.firstOrNull()?.takeIf {
+                    basePair.size == MAX_VISIBLE_SPLIT_PANES && target !in basePair
+                }
+
+            if (effectiveReplaced != null) {
+                pendingReplacedApp = effectiveReplaced
+                pendingReplacementTarget = target
+                pendingReplacementAtUptimeMs = safeNow
+            } else {
+                pendingReplacedApp = null
+                pendingReplacementTarget = null
+                pendingReplacementAtUptimeMs = 0L
+            }
+
+            if (basePair.size == MAX_VISIBLE_SPLIT_PANES) {
+                val keptPane = basePair.firstOrNull { it != effectiveReplaced && it != target }
+                    ?: basePair.lastOrNull { it != target }
+                if (keptPane != null && keptPane != target) {
+                    val nextPair = listOf(target, keptPane)
+                    optimisticPair = nextPair
+                    lastResolvedPair = nextPair
+                    confirmedAtUptimeMs = safeNow
+                }
+            }
+        }
+    }
+
+    fun onAppsInvalidated(vararg removed: AppProfileKey) {
+        if (removed.isEmpty()) return
+        val removedSet = removed.toSet()
+        synchronized(lock) {
+            if (optimisticPair.isNotEmpty()) {
+                val filteredOpt = optimisticPair.filter { it !in removedSet }
+                if (filteredOpt.size < MAX_VISIBLE_SPLIT_PANES) {
+                    optimisticPair = emptyList()
+                    confirmedAtUptimeMs = -1L
+                } else {
+                    optimisticPair = filteredOpt
+                }
+            }
+            if (lastResolvedPair.isNotEmpty()) {
+                val filteredLast = lastResolvedPair.filter { it !in removedSet }
+                lastResolvedPair = if (filteredLast.size < MAX_VISIBLE_SPLIT_PANES) {
+                    emptyList()
+                } else {
+                    filteredLast
+                }
+            }
+            val currentSuppressed = pendingReplacedApp
+            val currentTarget = pendingReplacementTarget
+            if ((currentSuppressed != null && currentSuppressed in removedSet) ||
+                (currentTarget != null && currentTarget in removedSet)
+            ) {
+                pendingReplacedApp = null
+                pendingReplacementTarget = null
+                pendingReplacementAtUptimeMs = 0L
+            }
+        }
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            clearLocked()
+        }
+    }
+
+    fun resolveVisibleSplitApps(
+        screenBounds: ScreenRect,
+        windows: List<ObservedWindow>,
+        effectiveForegroundApp: AppProfileKey?,
+        windowAppLookup: (Int) -> AppProfileKey?,
+        shizukuVisibleApps: Set<AppProfileKey>,
+        ownPackageName: String,
+        homePackages: Set<String>,
+        knownNonAppPackages: Set<String>,
+        knownValidForegroundPackages: Set<String>?,
+        nowUptimeMs: Long,
+    ): Set<AppProfileKey> {
+        val splitWinIds = WindowSnapshotAnalyzer.resolveVisibleSplitScreenWindowIds(
+            screenBounds = screenBounds,
+            windows = windows,
+        )
+        if (splitWinIds.size < MAX_VISIBLE_SPLIT_PANES) {
+            synchronized(lock) {
+                clearLocked()
+            }
+            return emptySet()
+        }
+
+        val normOwn = ownPackageName.trim()
+        val safeNow = nowUptimeMs.coerceAtLeast(0L)
+        val resolved = LinkedHashSet<AppProfileKey>(MAX_VISIBLE_SPLIT_PANES)
+
+        fun isEligibleSplitApp(app: AppProfileKey): Boolean {
+            if (app.userId < 0) return false
+            val pkg = app.packageName.trim()
+            if (pkg.isEmpty() || pkg == SYSTEM_ANDROID_PACKAGE || pkg == WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE) {
+                return false
+            }
+            if (normOwn.isNotEmpty() && pkg == normOwn) return false
+            if (pkg in homePackages || pkg in knownNonAppPackages) return false
+            return knownValidForegroundPackages == null || pkg in knownValidForegroundPackages
+        }
+
+        synchronized(lock) {
+            val activeSuppressed = pendingReplacedApp
+            if (activeSuppressed != null) {
+                val expired = (safeNow - pendingReplacementAtUptimeMs) !in 0L until PENDING_REPLACEMENT_TTL_MS
+                val focusSwitchedElsewhere = effectiveForegroundApp != null &&
+                    effectiveForegroundApp != pendingReplacementTarget
+                if (expired || focusSwitchedElsewhere) {
+                    pendingReplacedApp = null
+                    pendingReplacementTarget = null
+                    pendingReplacementAtUptimeMs = 0L
+                }
+            }
+            val suppressedApp = pendingReplacedApp
+
+            if (effectiveForegroundApp != null && isEligibleSplitApp(effectiveForegroundApp)) {
+                resolved.add(effectiveForegroundApp)
+            }
+
+            if (resolved.size < MAX_VISIBLE_SPLIT_PANES) {
+                for (i in 0 until splitWinIds.size) {
+                    if (resolved.size >= MAX_VISIBLE_SPLIT_PANES) break
+                    val app = windowAppLookup(splitWinIds[i]) ?: continue
+                    if (app == suppressedApp) continue
+                    if (isEligibleSplitApp(app)) {
+                        resolved.add(app)
+                    }
+                }
+            }
+
+            if (resolved.size < MAX_VISIBLE_SPLIT_PANES && shizukuVisibleApps.isNotEmpty()) {
+                for (app in shizukuVisibleApps) {
+                    if (resolved.size >= MAX_VISIBLE_SPLIT_PANES) break
+                    if (app == suppressedApp) continue
+                    if (isEligibleSplitApp(app)) {
+                        resolved.add(app)
+                    }
+                }
+            }
+
+            if (resolved.size < MAX_VISIBLE_SPLIT_PANES &&
+                optimisticPair.size == MAX_VISIBLE_SPLIT_PANES &&
+                confirmedAtUptimeMs >= 0L &&
+                (safeNow - confirmedAtUptimeMs) in 0L until OPTIMISTIC_SPLIT_TTL_MS
+            ) {
+                for (app in optimisticPair) {
+                    if (resolved.size >= MAX_VISIBLE_SPLIT_PANES) break
+                    if (app == suppressedApp) continue
+                    if (isEligibleSplitApp(app)) {
+                        resolved.add(app)
+                    }
+                }
+            }
+
+            if (resolved.size >= MAX_VISIBLE_SPLIT_PANES) {
+                val snapshot = resolved.toList()
+                lastResolvedPair = snapshot
+                return Collections.unmodifiableSet(LinkedHashSet(resolved))
+            }
+        }
+        return emptySet()
+    }
+
+    private fun clearLocked() {
+        optimisticPair = emptyList()
+        confirmedAtUptimeMs = -1L
+        lastResolvedPair = emptyList()
+        pendingReplacedApp = null
+        pendingReplacementTarget = null
+        pendingReplacementAtUptimeMs = 0L
+    }
+
+    companion object {
+        const val OPTIMISTIC_SPLIT_TTL_MS: Long = 10_000L
+        const val PENDING_REPLACEMENT_TTL_MS: Long = 2_500L
+        const val MAX_VISIBLE_SPLIT_PANES: Int = 2
+        private const val SYSTEM_ANDROID_PACKAGE = "android"
     }
 }
 

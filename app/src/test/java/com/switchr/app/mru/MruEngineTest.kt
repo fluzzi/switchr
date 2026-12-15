@@ -1929,4 +1929,177 @@ class MruEngineTest {
         assertEquals(1, engine.state.value.pinnedApps.leftPinned.size)
         engine.close()
     }
+
+    @Test
+    fun dualSplitScreenDemotionPrioritizesThirdAppSupportsMultiProfileFallbackAndCleansOnExitOrHome() = runTest {
+        val slack0 = AppProfileKey("com.slack", 0)
+        val slack10 = AppProfileKey("com.slack", 10)
+        val chrome0 = AppProfileKey("com.android.chrome", 0)
+        val docs0 = AppProfileKey("com.google.android.apps.docs", 0)
+        val ownPkg = "com.switchr.app"
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val homeSet = setOf(homePkg)
+
+        val catalogMap = mapOf(
+            slack0 to LaunchableAppInfo("com.slack", "com.slack.Main", "Slack", userId = 0, isWorkProfile = false),
+            slack10 to LaunchableAppInfo("com.slack", "com.slack.Main", "Slack Work", userId = 10, isWorkProfile = true),
+            chrome0 to LaunchableAppInfo("com.android.chrome", "com.android.chrome.Main", "Chrome", userId = 0, isWorkProfile = false),
+            docs0 to LaunchableAppInfo("com.google.android.apps.docs", "com.google.android.apps.docs.Main", "Docs", userId = 0, isWorkProfile = false),
+        )
+        val catSnapshot = CatalogSnapshot.fromKeyedApps(catalogMap, isAuthoritative = true)
+        val fourEntries = listOf(
+            MruEntry(slack0.packageName, lastActiveEpochMs = 4000L, userId = slack0.userId),
+            MruEntry(slack10.packageName, lastActiveEpochMs = 3000L, userId = slack10.userId),
+            MruEntry(chrome0.packageName, lastActiveEpochMs = 2000L, userId = chrome0.userId),
+            MruEntry(docs0.packageName, lastActiveEpochMs = 1000L, userId = docs0.userId),
+        )
+
+        // 1. Happy path + Work Profile: {slack@0, slack@10} visible -> both demoted preserving relative order, Chrome first!
+        val splitItems = MruListCombiner.buildItems(
+            pinnedSlot = PinnedSetSlot.SHARED,
+            pinnedApps = PinnedAppsConfig(),
+            mruEntries = fourEntries,
+            blacklistedPackages = emptySet(),
+            catalog = emptyMap(),
+            ownPackageName = ownPkg,
+            homePackages = homeSet,
+            currentExternalForegroundPackage = slack0.packageName,
+            currentExternalForegroundUserId = slack0.userId,
+            catalogSnapshot = catSnapshot,
+            additionalVisibleForegroundApps = setOf(slack0, slack10),
+        )
+        assertEquals(listOf(chrome0, docs0, slack0, slack10), splitItems.map { it.primaryProfileKey })
+        val splitQuick = MruListCombiner.resolveQuickSwitchTarget(
+            mruEntries = fourEntries,
+            currentExternalForegroundPackage = slack0.packageName,
+            currentExternalForegroundUserId = slack0.userId,
+            blacklistedPackages = emptySet(),
+            catalog = emptyMap(),
+            ownPackageName = ownPkg,
+            homePackages = homeSet,
+            catalogSnapshot = catSnapshot,
+            additionalVisibleForegroundApps = setOf(slack0, slack10),
+        )
+        assertEquals(chrome0, splitQuick?.primaryProfileKey)
+
+        // Work profile offered as 3rd app when {slack@0, chrome0} are the 2 visible split apps
+        val crossProfileQuick = MruListCombiner.resolveQuickSwitchTarget(
+            mruEntries = fourEntries,
+            currentExternalForegroundPackage = slack0.packageName,
+            currentExternalForegroundUserId = slack0.userId,
+            blacklistedPackages = emptySet(),
+            catalog = emptyMap(),
+            ownPackageName = ownPkg,
+            homePackages = homeSet,
+            catalogSnapshot = catSnapshot,
+            additionalVisibleForegroundApps = setOf(slack0, chrome0),
+        )
+        assertEquals(slack10, crossProfileQuick?.primaryProfileKey)
+
+        // 2. Counterexample <= 2 eligible apps: falls back to demoting primary foreground only -> Slack@10 offered
+        val twoEntries = fourEntries.take(2)
+        val twoAppSplitItems = MruListCombiner.buildItems(
+            pinnedSlot = PinnedSetSlot.SHARED,
+            pinnedApps = PinnedAppsConfig(),
+            mruEntries = twoEntries,
+            blacklistedPackages = emptySet(),
+            catalog = emptyMap(),
+            ownPackageName = ownPkg,
+            homePackages = homeSet,
+            currentExternalForegroundPackage = slack0.packageName,
+            currentExternalForegroundUserId = slack0.userId,
+            catalogSnapshot = catSnapshot,
+            additionalVisibleForegroundApps = setOf(slack0, slack10),
+        )
+        assertEquals(listOf(slack10, slack0), twoAppSplitItems.map { it.primaryProfileKey })
+        assertEquals(
+            slack10,
+            MruListCombiner.resolveQuickSwitchTarget(
+                mruEntries = twoEntries,
+                currentExternalForegroundPackage = slack0.packageName,
+                currentExternalForegroundUserId = slack0.userId,
+                blacklistedPackages = emptySet(),
+                catalog = emptyMap(),
+                ownPackageName = ownPkg,
+                homePackages = homeSet,
+                catalogSnapshot = catSnapshot,
+                additionalVisibleForegroundApps = setOf(slack0, slack10),
+            )?.primaryProfileKey,
+        )
+
+        // 3. Reconcile two-phase synchronous recovery when exiting Split-Screen to Fullscreen slack@0 BEFORE MruEngine republishes
+        val reconciledOnExitToA = MruListCombiner.reconcileItemsForLiveForeground(
+            snapshotItems = splitItems,
+            snapshotForegroundPackage = slack0.packageName,
+            mostRecentChronologicalPackage = slack0.packageName,
+            effectiveForegroundPackage = slack0.packageName,
+            ownPackageName = ownPkg,
+            homePackages = homeSet,
+            snapshotForegroundUserId = slack0.userId,
+            mostRecentChronologicalUserId = slack0.userId,
+            effectiveForegroundUserId = slack0.userId,
+            additionalVisibleForegroundApps = emptySet(),
+            chronologicalMruOrder = listOf(slack0, slack10, chrome0, docs0),
+            snapshotAdditionalVisibleApps = setOf(slack0, slack10),
+        )
+        assertEquals(listOf(slack10, chrome0, docs0, slack0), reconciledOnExitToA.map { it.primaryProfileKey })
+
+        // resolveLiveQuickSwitchTargetKey preserves pinned App_B priority upon exit
+        val pinnedBKey = MruListCombiner.resolveLiveQuickSwitchTargetKey(
+            mruEntries = fourEntries,
+            effectiveForegroundPackage = slack0.packageName,
+            blacklistedPackages = emptySet(),
+            ownPackageName = ownPkg,
+            homePackages = homeSet,
+            effectiveForegroundUserId = slack0.userId,
+            additionalVisibleForegroundApps = emptySet(),
+        )
+        assertEquals(slack10, pinnedBKey)
+
+        // 4. MruEngine integration: updateVisibleSplitApps normalizes < 2 valid apps, updates snapshot, and clears on Home / force-close
+        val store = FakePersistenceStore(MruPersistedState(mruEntries = fourEntries))
+        val engine = MruEngine(
+            catalog = FakeCatalog(catSnapshot),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(homeSet),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = store,
+            engineScope = backgroundScope,
+        )
+        engine.hydrate()
+        engine.recordWindowStateChanged(
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 1,
+            eventPackageName = slack0.packageName,
+            eventUserId = slack0.userId,
+        )
+
+        // Only 1 valid app after filtering home/own -> normalized to emptySet()
+        engine.updateVisibleSplitApps(setOf(slack0, AppProfileKey(homePkg, 0)))
+        assertEquals(emptySet<AppProfileKey>(), engine.state.value.visibleSplitForegroundApps)
+
+        // Valid pair {slack0, slack10} demotes both and makes chrome0 quickSwitchTarget
+        engine.updateVisibleSplitApps(linkedSetOf(slack0, slack10))
+        assertEquals(setOf(slack0, slack10), engine.state.value.visibleSplitForegroundApps)
+        assertEquals(chrome0, engine.state.value.quickSwitchTarget?.primaryProfileKey)
+        assertEquals(listOf(chrome0, docs0, slack0, slack10), engine.state.value.leftSwitcherItems.map { it.primaryProfileKey })
+
+        // Returning Home clears visibleSplitForegroundApps cleanly and preserves newest chrome/slack0 in MRU
+        engine.recordHomeForeground(homePkg)
+        assertEquals(emptySet<AppProfileKey>(), engine.state.value.visibleSplitForegroundApps)
+        assertEquals(slack0, engine.state.value.leftSwitcherItems.first().primaryProfileKey)
+
+        // Re-arm split then force-close slack@10 -> drops below 2 -> normalized back to emptySet()
+        engine.recordWindowStateChanged(
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 1,
+            eventPackageName = slack0.packageName,
+            eventUserId = slack0.userId,
+        )
+        engine.updateVisibleSplitApps(linkedSetOf(slack0, slack10))
+        assertEquals(setOf(slack0, slack10), engine.state.value.visibleSplitForegroundApps)
+        engine.onAppForceClosed(slack10.packageName, slack10.userId)
+        assertEquals(emptySet<AppProfileKey>(), engine.state.value.visibleSplitForegroundApps)
+        engine.close()
+    }
 }

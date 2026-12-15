@@ -1,6 +1,7 @@
 package com.switchr.app.privileged
 
 import com.switchr.app.model.AppProfileKey
+import java.util.Collections
 
 sealed interface PrivilegedCapabilityState {
     data object StandardOnly : PrivilegedCapabilityState
@@ -31,6 +32,7 @@ class RunningTasksSnapshot private constructor(
     val taskIdsByApp: Map<AppProfileKey, Int>,
     val topTaskUserId: Int,
     val topTaskIsWebApkHost: Boolean,
+    val visibleApps: Set<AppProfileKey>,
 ) {
     val topTaskApp: AppProfileKey? =
         topTaskPackage?.let { AppProfileKey(it, topTaskUserId) }
@@ -62,6 +64,20 @@ class RunningTasksSnapshot private constructor(
         taskIdsByApp: Map<AppProfileKey, Int> = this.taskIdsByApp,
         topTaskUserId: Int = this.topTaskUserId,
         topTaskIsWebApkHost: Boolean = this.topTaskIsWebApkHost,
+        visibleApps: Set<AppProfileKey> =
+            if (
+                topTaskPackage != this.topTaskPackage ||
+                topTaskUserId != this.topTaskUserId ||
+                isTopTaskVisible != this.isTopTaskVisible
+            ) {
+                defaultVisibleApps(
+                    topTaskPackage = topTaskPackage,
+                    topTaskUserId = topTaskUserId,
+                    isTopTaskVisible = isTopTaskVisible,
+                )
+            } else {
+                this.visibleApps
+            },
     ): RunningTasksSnapshot {
         val nextRunningApps = if (runningApps == this.runningApps && runningPackages != this.runningPackages) {
             runningPackages.mapNotNullTo(LinkedHashSet()) { raw ->
@@ -97,6 +113,7 @@ class RunningTasksSnapshot private constructor(
             taskIdsByApp = nextTaskIdsByApp,
             topTaskUserId = topTaskUserId,
             topTaskIsWebApkHost = topTaskIsWebApkHost,
+            visibleApps = visibleApps,
         )
     }
 
@@ -111,7 +128,8 @@ class RunningTasksSnapshot private constructor(
             runningApps == other.runningApps &&
             taskIdsByApp == other.taskIdsByApp &&
             topTaskUserId == other.topTaskUserId &&
-            topTaskIsWebApkHost == other.topTaskIsWebApkHost
+            topTaskIsWebApkHost == other.topTaskIsWebApkHost &&
+            visibleApps == other.visibleApps
     }
 
     override fun hashCode(): Int {
@@ -124,6 +142,7 @@ class RunningTasksSnapshot private constructor(
         result = 31 * result + taskIdsByApp.hashCode()
         result = 31 * result + topTaskUserId
         result = 31 * result + topTaskIsWebApkHost.hashCode()
+        result = 31 * result + visibleApps.hashCode()
         return result
     }
 
@@ -131,9 +150,28 @@ class RunningTasksSnapshot private constructor(
         "RunningTasksSnapshot(runningPackages=$runningPackages, taskIdsByPackage=$taskIdsByPackage, " +
             "topTaskPackage=$topTaskPackage, topTaskUserId=$topTaskUserId, " +
             "topTaskIsWebApkHost=$topTaskIsWebApkHost, capturedAtUptimeMs=$capturedAtUptimeMs, " +
-            "isTopTaskVisible=$isTopTaskVisible, runningApps=$runningApps, taskIdsByApp=$taskIdsByApp)"
+            "isTopTaskVisible=$isTopTaskVisible, runningApps=$runningApps, taskIdsByApp=$taskIdsByApp, " +
+            "visibleApps=$visibleApps)"
 
     companion object {
+        private fun defaultVisibleApps(
+            topTaskPackage: String?,
+            topTaskUserId: Int,
+            isTopTaskVisible: Boolean,
+        ): Set<AppProfileKey> = if (
+            isTopTaskVisible &&
+            !topTaskPackage.isNullOrBlank() &&
+            topTaskUserId >= 0 &&
+            !topTaskPackage.contains('@') &&
+            topTaskPackage.trim().none(Char::isWhitespace)
+        ) {
+            Collections.unmodifiableSet(
+                LinkedHashSet(listOf(AppProfileKey(topTaskPackage.trim(), topTaskUserId))),
+            )
+        } else {
+            emptySet()
+        }
+
         operator fun invoke(
             runningPackages: Set<String> = emptySet(),
             taskIdsByPackage: Map<String, Int> = emptyMap(),
@@ -144,6 +182,11 @@ class RunningTasksSnapshot private constructor(
             taskIdsByApp: Map<AppProfileKey, Int> = emptyMap(),
             topTaskUserId: Int = AppProfileKey.PERSONAL_USER_ID,
             topTaskIsWebApkHost: Boolean = false,
+            visibleApps: Set<AppProfileKey> = defaultVisibleApps(
+                topTaskPackage = topTaskPackage,
+                topTaskUserId = topTaskUserId,
+                isTopTaskVisible = isTopTaskVisible,
+            ),
         ): RunningTasksSnapshot {
             require(topTaskUserId >= 0) { "topTaskUserId ($topTaskUserId) must be >= 0" }
             val normalizedPkgs = LinkedHashSet<String>(runningPackages.size + runningApps.size)
@@ -183,6 +226,11 @@ class RunningTasksSnapshot private constructor(
             val normalizedTop = topTaskPackage?.trim()?.takeIf { it.isNotEmpty() }
             val effectiveTopVisible = normalizedTop != null && isTopTaskVisible
             val effectiveTopUid = if (normalizedTop != null) topTaskUserId else AppProfileKey.PERSONAL_USER_ID
+            val normalizedVisibleApps = if (visibleApps.isEmpty()) {
+                emptySet()
+            } else {
+                Collections.unmodifiableSet(LinkedHashSet(visibleApps))
+            }
             return RunningTasksSnapshot(
                 runningPackages = java.util.Set.copyOf(normalizedPkgs),
                 taskIdsByPackage = java.util.Map.copyOf(normalizedTasks),
@@ -193,6 +241,7 @@ class RunningTasksSnapshot private constructor(
                 taskIdsByApp = java.util.Map.copyOf(normalizedAppTasks),
                 topTaskUserId = effectiveTopUid,
                 topTaskIsWebApkHost = normalizedTop != null && topTaskIsWebApkHost,
+                visibleApps = normalizedVisibleApps,
             )
         }
     }

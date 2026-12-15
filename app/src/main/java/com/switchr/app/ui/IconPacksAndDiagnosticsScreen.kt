@@ -76,6 +76,7 @@ import com.switchr.app.iconpack.CachedAppIcon
 import com.switchr.app.iconpack.ComponentInfoParser
 import com.switchr.app.iconpack.CustomCornerFamily
 import com.switchr.app.iconpack.CustomIconShapeSpec
+import com.switchr.app.iconpack.CustomShapeBaseMode
 import com.switchr.app.iconpack.IconPackRepository
 import com.switchr.app.iconpack.IconPackRuntimeSnapshot
 import com.switchr.app.iconpack.IconShapeGeometryGenerator
@@ -1119,121 +1120,153 @@ private fun CustomIconShapeDialog(
                     )
                 }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = stringResource(R.string.icons_shape_corners_linked),
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Switch(
-                        checked = draft.cornersLinked,
-                        onCheckedChange = { linked ->
-                            draft = if (!linked && draft.cornersLinked) {
-                                val g = draft.globalCornerSize
-                                draft.copy(
-                                    cornersLinked = false,
-                                    topLeft = g,
-                                    topRight = g,
-                                    bottomRight = g,
-                                    bottomLeft = g,
-                                    topLeftFamily = draft.topLeftFamily ?: draft.cornerFamily,
-                                    topRightFamily = draft.topRightFamily ?: draft.cornerFamily,
-                                    bottomRightFamily = draft.bottomRightFamily ?: draft.cornerFamily,
-                                    bottomLeftFamily = draft.bottomLeftFamily ?: draft.cornerFamily,
-                                )
-                            } else {
-                                draft.copy(cornersLinked = linked)
-                            }
-                        },
-                    )
-                }
+                BaseModeSelectorRow(
+                    selected = draft.baseMode,
+                    onSelect = { mode -> draft = draft.copy(baseMode = mode) },
+                )
 
-                if (draft.cornersLinked) {
-                    Text(
-                        text = stringResource(R.string.icons_shape_corner_family),
-                        style = MaterialTheme.typography.titleSmall,
-                    )
-                    CornerFamilySelectorRow(
-                        selected = draft.cornerFamily,
-                        onSelect = { family -> draft = draft.copy(cornerFamily = family) },
+                if (draft.baseMode == CustomShapeBaseMode.ORGANIC_PEBBLE) {
+                    CornerSizeSlider(
+                        label = stringResource(
+                            R.string.icons_shape_pebble_squash,
+                            (draft.organicSquash * 100f).roundToInt(),
+                        ),
+                        value = draft.organicSquash,
+                        onValueChange = { next -> draft = draft.copy(organicSquash = next) },
                     )
                     CornerSizeSlider(
                         label = stringResource(
-                            R.string.icons_shape_corner_all,
-                            (draft.globalCornerSize * 100f).roundToInt(),
+                            R.string.icons_shape_pebble_asymmetry,
+                            (draft.organicAsymmetry * 100f).roundToInt(),
                         ),
-                        value = draft.globalCornerSize,
-                        enabled = draft.cornerFamily != CustomCornerFamily.SQUARE,
-                        onValueChange = { next ->
-                            draft = draft.copy(
-                                globalCornerSize = next,
-                                topLeft = next,
-                                topRight = next,
-                                bottomRight = next,
-                                bottomLeft = next,
-                            )
-                        },
+                        value = draft.organicAsymmetry,
+                        onValueChange = { next -> draft = draft.copy(organicAsymmetry = next) },
+                    )
+                    CornerSizeSlider(
+                        label = stringResource(
+                            R.string.icons_shape_pebble_rotation,
+                            (draft.organicRotation * 360f).roundToInt(),
+                        ),
+                        value = draft.organicRotation,
+                        onValueChange = { next -> draft = draft.copy(organicRotation = next) },
                     )
                 } else {
-                    CornerShapeControlBlock(
-                        title = stringResource(R.string.icons_shape_corner_tl_title),
-                        sliderLabel = stringResource(
-                            R.string.icons_shape_corner_tl,
-                            (draft.topLeft * 100f).roundToInt(),
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.icons_shape_corners_linked),
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Switch(
+                            checked = draft.cornersLinked,
+                            onCheckedChange = { linked ->
+                                draft = if (!linked && draft.cornersLinked) {
+                                    val g = draft.globalCornerSize
+                                    draft.copy(
+                                        cornersLinked = false,
+                                        topLeft = g,
+                                        topRight = g,
+                                        bottomRight = g,
+                                        bottomLeft = g,
+                                        topLeftFamily = draft.topLeftFamily ?: draft.cornerFamily,
+                                        topRightFamily = draft.topRightFamily ?: draft.cornerFamily,
+                                        bottomRightFamily = draft.bottomRightFamily ?: draft.cornerFamily,
+                                        bottomLeftFamily = draft.bottomLeftFamily ?: draft.cornerFamily,
+                                    )
+                                } else {
+                                    draft.copy(cornersLinked = linked)
+                                }
+                            },
+                        )
+                    }
+
+                    if (draft.cornersLinked) {
+                        Text(
+                            text = stringResource(R.string.icons_shape_corner_family),
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        CornerFamilySelectorRow(
+                            selected = draft.cornerFamily,
+                            onSelect = { family -> draft = draft.copy(cornerFamily = family) },
+                        )
+                        CornerSizeSlider(
+                            label = stringResource(
+                                R.string.icons_shape_corner_all,
+                                (draft.globalCornerSize * 100f).roundToInt(),
+                            ),
+                            value = draft.globalCornerSize,
+                            enabled = draft.cornerFamily != CustomCornerFamily.SQUARE,
+                            onValueChange = { next ->
+                                draft = draft.copy(
+                                    globalCornerSize = next,
+                                    topLeft = next,
+                                    topRight = next,
+                                    bottomRight = next,
+                                    bottomLeft = next,
+                                )
+                            },
+                        )
+                    } else {
+                        CornerShapeControlBlock(
+                            title = stringResource(R.string.icons_shape_corner_tl_title),
+                            sliderLabel = stringResource(
+                                R.string.icons_shape_corner_tl,
+                                (draft.topLeft * 100f).roundToInt(),
+                            ),
+                            family = draft.effectiveTopLeftFamily,
+                            cornerSize = draft.topLeft,
+                            onFamilyChange = { family -> draft = draft.copy(topLeftFamily = family) },
+                            onSizeChange = { next -> draft = draft.copy(topLeft = next) },
+                        )
+                        CornerShapeControlBlock(
+                            title = stringResource(R.string.icons_shape_corner_tr_title),
+                            sliderLabel = stringResource(
+                                R.string.icons_shape_corner_tr,
+                                (draft.topRight * 100f).roundToInt(),
+                            ),
+                            family = draft.effectiveTopRightFamily,
+                            cornerSize = draft.topRight,
+                            onFamilyChange = { family -> draft = draft.copy(topRightFamily = family) },
+                            onSizeChange = { next -> draft = draft.copy(topRight = next) },
+                        )
+                        CornerShapeControlBlock(
+                            title = stringResource(R.string.icons_shape_corner_br_title),
+                            sliderLabel = stringResource(
+                                R.string.icons_shape_corner_br,
+                                (draft.bottomRight * 100f).roundToInt(),
+                            ),
+                            family = draft.effectiveBottomRightFamily,
+                            cornerSize = draft.bottomRight,
+                            onFamilyChange = { family -> draft = draft.copy(bottomRightFamily = family) },
+                            onSizeChange = { next -> draft = draft.copy(bottomRight = next) },
+                        )
+                        CornerShapeControlBlock(
+                            title = stringResource(R.string.icons_shape_corner_bl_title),
+                            sliderLabel = stringResource(
+                                R.string.icons_shape_corner_bl,
+                                (draft.bottomLeft * 100f).roundToInt(),
+                            ),
+                            family = draft.effectiveBottomLeftFamily,
+                            cornerSize = draft.bottomLeft,
+                            onFamilyChange = { family -> draft = draft.copy(bottomLeftFamily = family) },
+                            onSizeChange = { next -> draft = draft.copy(bottomLeft = next) },
+                        )
+                    }
+
+                    CornerSizeSlider(
+                        label = stringResource(
+                            R.string.icons_shape_curve_tension,
+                            (draft.curveTension * 100f).roundToInt(),
                         ),
-                        family = draft.effectiveTopLeftFamily,
-                        cornerSize = draft.topLeft,
-                        onFamilyChange = { family -> draft = draft.copy(topLeftFamily = family) },
-                        onSizeChange = { next -> draft = draft.copy(topLeft = next) },
-                    )
-                    CornerShapeControlBlock(
-                        title = stringResource(R.string.icons_shape_corner_tr_title),
-                        sliderLabel = stringResource(
-                            R.string.icons_shape_corner_tr,
-                            (draft.topRight * 100f).roundToInt(),
-                        ),
-                        family = draft.effectiveTopRightFamily,
-                        cornerSize = draft.topRight,
-                        onFamilyChange = { family -> draft = draft.copy(topRightFamily = family) },
-                        onSizeChange = { next -> draft = draft.copy(topRight = next) },
-                    )
-                    CornerShapeControlBlock(
-                        title = stringResource(R.string.icons_shape_corner_br_title),
-                        sliderLabel = stringResource(
-                            R.string.icons_shape_corner_br,
-                            (draft.bottomRight * 100f).roundToInt(),
-                        ),
-                        family = draft.effectiveBottomRightFamily,
-                        cornerSize = draft.bottomRight,
-                        onFamilyChange = { family -> draft = draft.copy(bottomRightFamily = family) },
-                        onSizeChange = { next -> draft = draft.copy(bottomRight = next) },
-                    )
-                    CornerShapeControlBlock(
-                        title = stringResource(R.string.icons_shape_corner_bl_title),
-                        sliderLabel = stringResource(
-                            R.string.icons_shape_corner_bl,
-                            (draft.bottomLeft * 100f).roundToInt(),
-                        ),
-                        family = draft.effectiveBottomLeftFamily,
-                        cornerSize = draft.bottomLeft,
-                        onFamilyChange = { family -> draft = draft.copy(bottomLeftFamily = family) },
-                        onSizeChange = { next -> draft = draft.copy(bottomLeft = next) },
+                        value = draft.curveTension,
+                        enabled = draft.hasAnyRoundedCorner,
+                        onValueChange = { next -> draft = draft.copy(curveTension = next) },
                     )
                 }
-
-                CornerSizeSlider(
-                    label = stringResource(
-                        R.string.icons_shape_curve_tension,
-                        (draft.curveTension * 100f).roundToInt(),
-                    ),
-                    value = draft.curveTension,
-                    enabled = draft.hasAnyRoundedCorner,
-                    onValueChange = { next -> draft = draft.copy(curveTension = next) },
-                )
             }
         },
         dismissButton = {
@@ -1247,6 +1280,33 @@ private fun CustomIconShapeDialog(
             }
         },
     )
+}
+
+@Composable
+private fun BaseModeSelectorRow(
+    selected: CustomShapeBaseMode,
+    onSelect: (CustomShapeBaseMode) -> Unit,
+) {
+    val modes = CustomShapeBaseMode.entries
+    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+        modes.forEachIndexed { idx, mode ->
+            SegmentedButton(
+                selected = selected == mode,
+                onClick = { onSelect(mode) },
+                shape = SegmentedButtonDefaults.itemShape(index = idx, count = modes.size),
+            ) {
+                Text(
+                    text = stringResource(
+                        when (mode) {
+                            CustomShapeBaseMode.CORNERS -> R.string.icons_shape_base_mode_corners
+                            CustomShapeBaseMode.ORGANIC_PEBBLE -> R.string.icons_shape_base_mode_pebble
+                        },
+                    ),
+                    maxLines = 1,
+                )
+            }
+        }
+    }
 }
 
 @Composable

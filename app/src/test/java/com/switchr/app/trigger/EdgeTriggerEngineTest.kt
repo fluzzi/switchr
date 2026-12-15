@@ -2350,4 +2350,180 @@ class EdgeTriggerEngineTest {
         )
         assertFalse(WindowSnapshotAnalyzer.isSplitScreenMultiWindowActive(portrait, listOf(fullApp, imeWindow)))
     }
+
+    @Test
+    fun splitWindowIdsOrderingAndVisibleAppsTrackerHandlePanelReplacementWorkProfilesAndInstantExit() {
+        val portrait = ScreenRect(0, 0, 1080, 2424)
+        val ownPkg = "com.switchr.app"
+        val homePkgs = setOf("com.google.android.apps.nexuslauncher")
+        val nonApps = setOf("com.android.systemui", "com.google.android.inputmethod.latin")
+
+        val splitBottomInactive = ObservedWindow(101, WindowKind.APPLICATION, ScreenRect(0, 1224, 1080, 2424), layer = 2, isActive = false)
+        val splitTopActive = ObservedWindow(100, WindowKind.APPLICATION, ScreenRect(0, 0, 1080, 1200), layer = 1, isActive = true)
+        val pipWin = ObservedWindow(102, WindowKind.APPLICATION, ScreenRect(600, 1300, 1060, 2150), layer = 5, isActive = false, isInPictureInPicture = true)
+        val tinyFloat = ObservedWindow(103, WindowKind.APPLICATION, ScreenRect(800, 200, 1050, 500), layer = 6, isActive = false)
+
+        // Ordering prioritizes active split window (100) then inactive split partner (101), filtering PiP/tiny windows
+        val splitWindows = listOf(splitBottomInactive, pipWin, tinyFloat, splitTopActive)
+        assertEquals(listOf(100, 101), WindowSnapshotAnalyzer.resolveVisibleSplitScreenWindowIds(portrait, splitWindows))
+
+        // Counterexample: stacked full-overlap dialog alongside 1 full window yields empty list
+        val fullBase = ObservedWindow(200, WindowKind.APPLICATION, portrait, layer = 1, isActive = false)
+        val dialog = ObservedWindow(201, WindowKind.APPLICATION, ScreenRect(40, 200, 1040, 2200), layer = 3, isActive = true)
+        assertEquals(emptyList<Int>(), WindowSnapshotAnalyzer.resolveVisibleSplitScreenWindowIds(portrait, listOf(fullBase, dialog)))
+
+        // WindowPackageTracker.appForApplicationWindow & ForegroundResolutionCoordinator.peekTrackedWindowApp
+        val windowTracker = WindowPackageTracker()
+        val fgCoordinator = ForegroundResolutionCoordinator(windowTracker = windowTracker)
+        val appA = AppProfileKey("com.app.a", 0)
+        val appBWork = AppProfileKey("com.app.a", 10) // homonym Work profile
+        val appC = AppProfileKey("com.app.c", 0)
+        windowTracker.recordApplicationWindow(100, appA.packageName, appA.userId)
+        windowTracker.recordApplicationWindow(101, appBWork.packageName, appBWork.userId)
+        assertEquals(appA, fgCoordinator.peekTrackedWindowApp(100))
+        assertEquals(appBWork, fgCoordinator.peekTrackedWindowApp(101))
+
+        val tracker = SplitScreenVisibleAppsTracker()
+
+        // Variant (i): Entered via onSplitPairConfirmed(App_A, App_B@10), then App_A -> App_C while windowLookup & Shizuku are stale!
+        tracker.onSplitPairConfirmed(appA, appBWork, nowUptimeMs = 1_000L)
+        tracker.onSingleAppLaunchedInContext(
+            target = appC,
+            replacedOrigin = appA,
+            isSplitScreenActive = true,
+            nowUptimeMs = 2_000L,
+        )
+        val resolvedReplacedConfirmed = tracker.resolveVisibleSplitApps(
+            screenBounds = portrait,
+            windows = splitWindows,
+            effectiveForegroundApp = appC,
+            windowAppLookup = { winId -> fgCoordinator.peekTrackedWindowApp(winId) },
+            shizukuVisibleApps = setOf(appA, appBWork),
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            knownNonAppPackages = nonApps,
+            knownValidForegroundPackages = null,
+            nowUptimeMs = 2_100L,
+        )
+        assertEquals(listOf(appC, appBWork), resolvedReplacedConfirmed.toList())
+
+        // Focusing already-visible pane (App_C -> App_BWork) preserves {App_C, App_BWork} cleanly without clearing!
+        tracker.onSingleAppLaunchedInContext(
+            target = appBWork,
+            replacedOrigin = appC,
+            isSplitScreenActive = true,
+            nowUptimeMs = 2_300L,
+        )
+        windowTracker.recordApplicationWindow(100, appC.packageName, appC.userId)
+        val resolvedFocusOtherPane = tracker.resolveVisibleSplitApps(
+            screenBounds = portrait,
+            windows = splitWindows,
+            effectiveForegroundApp = appBWork,
+            windowAppLookup = { winId -> fgCoordinator.peekTrackedWindowApp(winId) },
+            shizukuVisibleApps = setOf(appC, appBWork),
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            knownNonAppPackages = nonApps,
+            knownValidForegroundPackages = null,
+            nowUptimeMs = 2_350L,
+        )
+        assertEquals(setOf(appBWork, appC), resolvedFocusOtherPane)
+
+        // Variant (ii): Entering from Recents / after > 10_000ms (optimisticPair expired), using lastResolvedPair!
+        val trackerRecents = SplitScreenVisibleAppsTracker()
+        val initialRecents = trackerRecents.resolveVisibleSplitApps(
+            screenBounds = portrait,
+            windows = splitWindows,
+            effectiveForegroundApp = appA,
+            windowAppLookup = { winId -> if (winId == 100) appA else appBWork },
+            shizukuVisibleApps = setOf(appA, appBWork),
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            knownNonAppPackages = nonApps,
+            knownValidForegroundPackages = null,
+            nowUptimeMs = 5_000L,
+        )
+        assertEquals(listOf(appA, appBWork), initialRecents.toList())
+        // 20 seconds later (> OPTIMISTIC_SPLIT_TTL_MS), replace App_A -> App_C with null replacedOrigin
+        trackerRecents.onSingleAppLaunchedInContext(
+            target = appC,
+            replacedOrigin = null,
+            isSplitScreenActive = true,
+            nowUptimeMs = 25_000L,
+        )
+        val resolvedFromRecents = trackerRecents.resolveVisibleSplitApps(
+            screenBounds = portrait,
+            windows = splitWindows,
+            effectiveForegroundApp = appC,
+            windowAppLookup = { winId -> if (winId == 100) appA else appBWork },
+            shizukuVisibleApps = setOf(appA, appBWork),
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            knownNonAppPackages = nonApps,
+            knownValidForegroundPackages = null,
+            nowUptimeMs = 25_200L,
+        )
+        assertEquals(listOf(appC, appBWork), resolvedFromRecents.toList())
+
+        // Counterexample: if effectiveForegroundApp genuinely returns to App_A while still < 2500ms, suppression clears immediately!
+        val returnedToA = trackerRecents.resolveVisibleSplitApps(
+            screenBounds = portrait,
+            windows = splitWindows,
+            effectiveForegroundApp = appA,
+            windowAppLookup = { winId -> if (winId == 100) appA else appBWork },
+            shizukuVisibleApps = setOf(appA, appBWork),
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            knownNonAppPackages = nonApps,
+            knownValidForegroundPackages = null,
+            nowUptimeMs = 25_400L,
+        )
+        assertEquals(setOf(appA, appBWork), returnedToA)
+
+        // Counterexample: onAppsInvalidated drops invalidated app without leaving a 1-element pair
+        tracker.onAppsInvalidated(appBWork)
+        val afterInvalidated = tracker.resolveVisibleSplitApps(
+            screenBounds = portrait,
+            windows = splitWindows,
+            effectiveForegroundApp = appC,
+            windowAppLookup = { null },
+            shizukuVisibleApps = emptySet(),
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            knownNonAppPackages = nonApps,
+            knownValidForegroundPackages = null,
+            nowUptimeMs = 2_450L,
+        )
+        assertTrue(afterInvalidated.isEmpty())
+
+        // Counterexample: immediate exit to Fullscreen / PiP clears all tracked state within < 1s
+        tracker.onSplitPairConfirmed(appA, appBWork, nowUptimeMs = 3_000L)
+        val afterExit = tracker.resolveVisibleSplitApps(
+            screenBounds = portrait,
+            windows = listOf(fullBase, pipWin),
+            effectiveForegroundApp = appA,
+            windowAppLookup = { appA },
+            shizukuVisibleApps = setOf(appA, appBWork),
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            knownNonAppPackages = nonApps,
+            knownValidForegroundPackages = null,
+            nowUptimeMs = 3_100L,
+        )
+        assertTrue(afterExit.isEmpty())
+        // Re-opening two split windows right after exit must NOT resurrect old optimisticPair
+        val reopenedEmptyLookups = tracker.resolveVisibleSplitApps(
+            screenBounds = portrait,
+            windows = splitWindows,
+            effectiveForegroundApp = appC,
+            windowAppLookup = { null },
+            shizukuVisibleApps = emptySet(),
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            knownNonAppPackages = nonApps,
+            knownValidForegroundPackages = null,
+            nowUptimeMs = 3_200L,
+        )
+        assertTrue(reopenedEmptyLookups.isEmpty())
+    }
 }

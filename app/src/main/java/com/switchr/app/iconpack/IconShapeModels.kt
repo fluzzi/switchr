@@ -65,6 +65,11 @@ enum class CustomCornerFamily {
     CUT,
 }
 
+enum class CustomShapeBaseMode {
+    CORNERS,
+    ORGANIC_PEBBLE,
+}
+
 data class CustomIconShapeSpec(
     val cornerFamily: CustomCornerFamily = CustomCornerFamily.ROUNDED,
     val cornersLinked: Boolean = true,
@@ -78,6 +83,10 @@ data class CustomIconShapeSpec(
     val bottomRightFamily: CustomCornerFamily? = null,
     val bottomLeftFamily: CustomCornerFamily? = null,
     val curveTension: Float = DEFAULT_CURVE_TENSION,
+    val baseMode: CustomShapeBaseMode = CustomShapeBaseMode.CORNERS,
+    val organicSquash: Float = DEFAULT_ORGANIC_SQUASH,
+    val organicAsymmetry: Float = DEFAULT_ORGANIC_ASYMMETRY,
+    val organicRotation: Float = DEFAULT_ORGANIC_ROTATION,
 ) {
     init {
         validateUnitFraction(globalCornerSize, "globalCornerSize")
@@ -86,6 +95,9 @@ data class CustomIconShapeSpec(
         validateUnitFraction(bottomRight, "bottomRight")
         validateUnitFraction(bottomLeft, "bottomLeft")
         validateUnitFraction(curveTension, "curveTension")
+        validateUnitFraction(organicSquash, "organicSquash")
+        validateUnitFraction(organicAsymmetry, "organicAsymmetry")
+        validateUnitFraction(organicRotation, "organicRotation")
     }
 
     val effectiveTopLeftFamily: CustomCornerFamily
@@ -143,6 +155,12 @@ data class CustomIconShapeSpec(
             effectiveBottomLeftFamily == CustomCornerFamily.ROUNDED
 
     fun cacheToken(): String {
+        if (baseMode == CustomShapeBaseMode.ORGANIC_PEBBLE) {
+            val s = quantizeUnit(organicSquash)
+            val a = quantizeUnit(organicAsymmetry)
+            val r = quantizeUnit(organicRotation)
+            return "CUSTOM_PEBBLE_S${s}_A${a}_R${r}"
+        }
         val fTl = familyCode(effectiveTopLeftFamily)
         val fTr = familyCode(effectiveTopRightFamily)
         val fBr = familyCode(effectiveBottomRightFamily)
@@ -157,8 +175,14 @@ data class CustomIconShapeSpec(
 
     companion object {
         const val DEFAULT_CURVE_TENSION: Float = 0.5f
+        const val DEFAULT_ORGANIC_SQUASH: Float = 0.55f
+        const val DEFAULT_ORGANIC_ASYMMETRY: Float = 0.55f
+        const val DEFAULT_ORGANIC_ROTATION: Float = 0f
 
         val DEFAULT = CustomIconShapeSpec()
+
+        fun sanitizeUnitFraction(raw: Float?, default: Float): Float =
+            if (raw != null && raw.isFinite()) raw.coerceIn(0f, 1f) else default
 
         fun fromShape(current: IconShapeSpec): CustomIconShapeSpec = when (current.preset) {
             IconShapePreset.CUSTOM -> current.custom
@@ -183,18 +207,10 @@ data class CustomIconShapeSpec(
             IconShapePreset.CROP -> uniformSeed(CustomCornerFamily.CUT, 0.21f, 0.50f)
             IconShapePreset.OCTAGON -> uniformSeed(CustomCornerFamily.CUT, 0.293f, 0.50f)
             IconShapePreset.PEBBLE -> CustomIconShapeSpec(
-                cornerFamily = CustomCornerFamily.ROUNDED,
-                cornersLinked = false,
-                globalCornerSize = 0.45f,
-                topLeft = 0.56f,
-                topRight = 0.38f,
-                bottomRight = 0.52f,
-                bottomLeft = 0.34f,
-                topLeftFamily = CustomCornerFamily.ROUNDED,
-                topRightFamily = CustomCornerFamily.ROUNDED,
-                bottomRightFamily = CustomCornerFamily.ROUNDED,
-                bottomLeftFamily = CustomCornerFamily.ROUNDED,
-                curveTension = 0.62f,
+                baseMode = CustomShapeBaseMode.ORGANIC_PEBBLE,
+                organicSquash = DEFAULT_ORGANIC_SQUASH,
+                organicAsymmetry = DEFAULT_ORGANIC_ASYMMETRY,
+                organicRotation = DEFAULT_ORGANIC_ROTATION,
             )
             IconShapePreset.VESSEL -> CustomIconShapeSpec(
                 cornerFamily = CustomCornerFamily.ROUNDED,
@@ -427,17 +443,25 @@ object IconShapeGeometryGenerator {
         )
         IconShapePreset.CUSTOM -> {
             val c = spec.custom
-            buildCornerSquareCommands(
-                tlFamily = c.effectiveTopLeftFamily,
-                trFamily = c.effectiveTopRightFamily,
-                brFamily = c.effectiveBottomRightFamily,
-                blFamily = c.effectiveBottomLeftFamily,
-                tl = c.effectiveTopLeft,
-                tr = c.effectiveTopRight,
-                br = c.effectiveBottomRight,
-                bl = c.effectiveBottomLeft,
-                kappa = kappaForTension(c.curveTension),
-            )
+            if (c.baseMode == CustomShapeBaseMode.ORGANIC_PEBBLE) {
+                buildOrganicPebbleCommands(
+                    squash = c.organicSquash,
+                    asymmetry = c.organicAsymmetry,
+                    rotation = c.organicRotation,
+                )
+            } else {
+                buildCornerSquareCommands(
+                    tlFamily = c.effectiveTopLeftFamily,
+                    trFamily = c.effectiveTopRightFamily,
+                    brFamily = c.effectiveBottomRightFamily,
+                    blFamily = c.effectiveBottomLeftFamily,
+                    tl = c.effectiveTopLeft,
+                    tr = c.effectiveTopRight,
+                    br = c.effectiveBottomRight,
+                    bl = c.effectiveBottomLeft,
+                    kappa = kappaForTension(c.curveTension),
+                )
+            }
         }
     }
 
@@ -597,6 +621,70 @@ object IconShapeGeometryGenerator {
         }
         cmds += NormalizedPathCommand.Close
         return cmds
+    }
+
+    /**
+     * Generates a C1-continuous organic pebble closed spline with analytical containment inside
+     * [0f..1f] x [0f..1f] and bit-exact equivalence to [IconShapePreset.PEBBLE] at (0.55f, 0.55f, 0f).
+     */
+    private fun buildOrganicPebbleCommands(
+        squash: Float,
+        asymmetry: Float,
+        rotation: Float,
+    ): List<NormalizedPathCommand> {
+        val s = squash.coerceIn(0f, 1f)
+        val a = asymmetry.coerceIn(0f, 1f)
+        val rot = rotation.coerceIn(0f, 1f)
+
+        val squashScale = when {
+            abs(s - CustomIconShapeSpec.DEFAULT_ORGANIC_SQUASH) < 1e-6f -> 1.0
+            s < CustomIconShapeSpec.DEFAULT_ORGANIC_SQUASH ->
+                (s / CustomIconShapeSpec.DEFAULT_ORGANIC_SQUASH).toDouble()
+            else -> 1.0 + ((s - CustomIconShapeSpec.DEFAULT_ORGANIC_SQUASH) / 0.45f).toDouble() * 0.85
+        }
+        val asymScale = when {
+            abs(a - CustomIconShapeSpec.DEFAULT_ORGANIC_ASYMMETRY) < 1e-6f -> 1.0
+            a < CustomIconShapeSpec.DEFAULT_ORGANIC_ASYMMETRY ->
+                (a / CustomIconShapeSpec.DEFAULT_ORGANIC_ASYMMETRY).toDouble()
+            else -> 1.0 + ((a - CustomIconShapeSpec.DEFAULT_ORGANIC_ASYMMETRY) / 0.45f).toDouble() * 0.85
+        }
+        val baseOffset = when {
+            abs(s - CustomIconShapeSpec.DEFAULT_ORGANIC_SQUASH) < 1e-6f -> 0.0
+            s < CustomIconShapeSpec.DEFAULT_ORGANIC_SQUASH ->
+                ((CustomIconShapeSpec.DEFAULT_ORGANIC_SQUASH - s) / CustomIconShapeSpec.DEFAULT_ORGANIC_SQUASH).toDouble() * 0.042
+            else ->
+                -((s - CustomIconShapeSpec.DEFAULT_ORGANIC_SQUASH) / 0.45f).toDouble() * 0.012
+        }
+        val baseR = 0.415 + baseOffset
+        val rotRad = if (abs(rot) < 1e-6f) 0.0 else rot.toDouble() * 2.0 * PI
+
+        fun rawRadius(theta: Double): Double {
+            val pAngle = theta - rotRad
+            return baseR +
+                (0.042 * squashScale) * cos(2.0 * pAngle - 0.65) +
+                (0.022 * asymScale) * sin(3.0 * pAngle + 0.30) -
+                (0.014 * asymScale) * cos(pAngle + 0.40)
+        }
+
+        val safeHalfExtent = 0.485
+        var peakHalfExtent = 0.0
+        for (k in 0 until 112) {
+            val thetaK = 2.0 * PI * k / 112.0
+            val rK = rawRadius(thetaK)
+            val hx = abs(rK * cos(thetaK))
+            val hy = abs(rK * sin(thetaK))
+            if (hx > peakHalfExtent) peakHalfExtent = hx
+            if (hy > peakHalfExtent) peakHalfExtent = hy
+        }
+        val fitScale = if (peakHalfExtent <= safeHalfExtent) 1.0 else (safeHalfExtent / peakHalfExtent)
+
+        return buildPolarParametricCommands(segmentCount = 28) { theta ->
+            val t = theta.toDouble()
+            val r = rawRadius(t) * fitScale
+            val x = 0.5 + r * cos(t)
+            val y = 0.5 + r * sin(t)
+            x.toFloat() to y.toFloat()
+        }
     }
 
     private fun buildRoundedRegularPolygonCommands(

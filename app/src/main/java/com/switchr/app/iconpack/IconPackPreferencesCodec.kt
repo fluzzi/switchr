@@ -13,6 +13,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.Base64
+import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.first
 
@@ -33,6 +34,10 @@ object IconPackPreferencesCodec {
     val KEY_CUSTOM_FAMILY_BR: Preferences.Key<String> = stringPreferencesKey("icon_shape_custom_family_br_v2")
     val KEY_CUSTOM_FAMILY_BL: Preferences.Key<String> = stringPreferencesKey("icon_shape_custom_family_bl_v2")
     val KEY_CUSTOM_CURVE_TENSION: Preferences.Key<Float> = floatPreferencesKey("icon_shape_custom_curve_tension_v2")
+    val KEY_CUSTOM_BASE_MODE: Preferences.Key<String> = stringPreferencesKey("icon_shape_custom_base_mode_v3")
+    val KEY_CUSTOM_ORGANIC_SQUASH: Preferences.Key<Float> = floatPreferencesKey("icon_shape_custom_organic_squash_v3")
+    val KEY_CUSTOM_ORGANIC_ASYMMETRY: Preferences.Key<Float> = floatPreferencesKey("icon_shape_custom_organic_asymmetry_v3")
+    val KEY_CUSTOM_ORGANIC_ROTATION: Preferences.Key<Float> = floatPreferencesKey("icon_shape_custom_organic_rotation_v3")
     val KEY_LEGACY_RESHAPE_MODE: Preferences.Key<String> = stringPreferencesKey("legacy_icon_reshape_mode_v1")
 
     private const val KIND_PACK = "PACK"
@@ -100,9 +105,16 @@ object IconPackPreferencesCodec {
 
     private fun decodeCornerFamilyOrNull(raw: String?): CustomCornerFamily? = raw
         ?.trim()
-        ?.uppercase()
+        ?.uppercase(Locale.ROOT)
         ?.takeIf { it.isNotEmpty() }
         ?.let { name -> runCatching { CustomCornerFamily.valueOf(name) }.getOrNull() }
+
+    private fun decodeBaseMode(raw: String?): CustomShapeBaseMode = raw
+        ?.trim()
+        ?.uppercase(Locale.ROOT)
+        ?.takeIf { it.isNotEmpty() }
+        ?.let { name -> runCatching { CustomShapeBaseMode.valueOf(name) }.getOrNull() }
+        ?: CustomShapeBaseMode.CORNERS
 
     fun decodeConfig(prefs: Preferences): IconPackPersistedConfig {
         val activePack = prefs[KEY_ACTIVE_ICON_PACK]
@@ -112,7 +124,7 @@ object IconPackPreferencesCodec {
         val overrides = decodeOverrides(prefs[KEY_APP_OVERRIDES])
         val preset = prefs[KEY_ICON_SHAPE_PRESET]
             ?.trim()
-            ?.uppercase()
+            ?.uppercase(Locale.ROOT)
             ?.let { name -> runCatching { IconShapePreset.valueOf(name) }.getOrNull() }
             ?: IconShapePreset.ROUND
         val cornerFamily = decodeCornerFamilyOrNull(prefs[KEY_CUSTOM_CORNER_FAMILY])
@@ -130,10 +142,23 @@ object IconPackPreferencesCodec {
             bottomRightFamily = decodeCornerFamilyOrNull(prefs[KEY_CUSTOM_FAMILY_BR]),
             bottomLeftFamily = decodeCornerFamilyOrNull(prefs[KEY_CUSTOM_FAMILY_BL]),
             curveTension = decodeCurveTension(prefs[KEY_CUSTOM_CURVE_TENSION]),
+            baseMode = decodeBaseMode(prefs[KEY_CUSTOM_BASE_MODE]),
+            organicSquash = CustomIconShapeSpec.sanitizeUnitFraction(
+                prefs[KEY_CUSTOM_ORGANIC_SQUASH],
+                CustomIconShapeSpec.DEFAULT_ORGANIC_SQUASH,
+            ),
+            organicAsymmetry = CustomIconShapeSpec.sanitizeUnitFraction(
+                prefs[KEY_CUSTOM_ORGANIC_ASYMMETRY],
+                CustomIconShapeSpec.DEFAULT_ORGANIC_ASYMMETRY,
+            ),
+            organicRotation = CustomIconShapeSpec.sanitizeUnitFraction(
+                prefs[KEY_CUSTOM_ORGANIC_ROTATION],
+                CustomIconShapeSpec.DEFAULT_ORGANIC_ROTATION,
+            ),
         )
         val legacyMode = prefs[KEY_LEGACY_RESHAPE_MODE]
             ?.trim()
-            ?.uppercase()
+            ?.uppercase(Locale.ROOT)
             ?.let { name -> runCatching { LegacyIconReshapeMode.valueOf(name) }.getOrNull() }
             ?: LegacyIconReshapeMode.OFF
         return IconPackPersistedConfig(
@@ -168,6 +193,10 @@ object IconPackPreferencesCodec {
         writeOptionalCornerFamily(prefs, KEY_CUSTOM_FAMILY_BR, custom.bottomRightFamily)
         writeOptionalCornerFamily(prefs, KEY_CUSTOM_FAMILY_BL, custom.bottomLeftFamily)
         prefs[KEY_CUSTOM_CURVE_TENSION] = custom.curveTension
+        prefs[KEY_CUSTOM_BASE_MODE] = custom.baseMode.name
+        prefs[KEY_CUSTOM_ORGANIC_SQUASH] = custom.organicSquash
+        prefs[KEY_CUSTOM_ORGANIC_ASYMMETRY] = custom.organicAsymmetry
+        prefs[KEY_CUSTOM_ORGANIC_ROTATION] = custom.organicRotation
         prefs[KEY_LEGACY_RESHAPE_MODE] = config.legacyReshapeMode.name
     }
 

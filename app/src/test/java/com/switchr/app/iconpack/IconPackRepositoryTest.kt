@@ -22,6 +22,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -1619,5 +1620,121 @@ class IconPackRepositoryTest {
         assertEquals(linkedConfig, reloadedLinked)
         assertNull(reloadedLinked.iconShape.custom.topLeftFamily)
         assertEquals(CustomCornerFamily.ROUNDED, IconPackPreferencesCodec.decodeConfig(emptyPreferences()).iconShape.custom.cornerFamily)
+    }
+
+    @Test
+    fun customShapePreferencesCodecPreservesV2ToCornersAndRoundtripsV3OrganicPebbleUnderTurkishLocale() = runTest {
+        val v2PrefsNoV3Keys = mutablePreferencesOf(
+            IconPackPreferencesCodec.KEY_ICON_SHAPE_PRESET to IconShapePreset.CUSTOM.name,
+            IconPackPreferencesCodec.KEY_CUSTOM_CORNER_FAMILY to CustomCornerFamily.ROUNDED.name,
+            IconPackPreferencesCodec.KEY_CUSTOM_CORNERS_LINKED to false,
+            IconPackPreferencesCodec.KEY_CUSTOM_CORNER_GLOBAL to 0.35f,
+            IconPackPreferencesCodec.KEY_CUSTOM_CORNER_TL to 0.80f,
+            IconPackPreferencesCodec.KEY_CUSTOM_CORNER_TR to 0.25f,
+            IconPackPreferencesCodec.KEY_CUSTOM_CORNER_BR to 0.70f,
+            IconPackPreferencesCodec.KEY_CUSTOM_CORNER_BL to 0.15f,
+            IconPackPreferencesCodec.KEY_CUSTOM_FAMILY_TL to CustomCornerFamily.CUT.name,
+            IconPackPreferencesCodec.KEY_CUSTOM_CURVE_TENSION to 0.72f,
+        )
+        val decodedV2 = IconPackPreferencesCodec.decodeConfig(v2PrefsNoV3Keys)
+        assertEquals(CustomShapeBaseMode.CORNERS, decodedV2.iconShape.custom.baseMode)
+        assertEquals(CustomIconShapeSpec.DEFAULT_ORGANIC_SQUASH, decodedV2.iconShape.custom.organicSquash, 0.0001f)
+        assertEquals(CustomIconShapeSpec.DEFAULT_ORGANIC_ASYMMETRY, decodedV2.iconShape.custom.organicAsymmetry, 0.0001f)
+        assertEquals(CustomIconShapeSpec.DEFAULT_ORGANIC_ROTATION, decodedV2.iconShape.custom.organicRotation, 0.0001f)
+        assertTrue(decodedV2.iconShape.cacheToken.startsWith("CUSTOM_C800_"))
+
+        val corruptedV3Prefs = mutablePreferencesOf(
+            IconPackPreferencesCodec.KEY_ICON_SHAPE_PRESET to IconShapePreset.CUSTOM.name,
+            IconPackPreferencesCodec.KEY_CUSTOM_BASE_MODE to "not_a_mode",
+            IconPackPreferencesCodec.KEY_CUSTOM_ORGANIC_SQUASH to Float.NaN,
+            IconPackPreferencesCodec.KEY_CUSTOM_ORGANIC_ASYMMETRY to 2.5f,
+            IconPackPreferencesCodec.KEY_CUSTOM_ORGANIC_ROTATION to -1.2f,
+        )
+        val sanitized = IconPackPreferencesCodec.decodeConfig(corruptedV3Prefs).iconShape.custom
+        assertEquals(CustomShapeBaseMode.CORNERS, sanitized.baseMode)
+        assertEquals(CustomIconShapeSpec.DEFAULT_ORGANIC_SQUASH, sanitized.organicSquash, 0.0001f)
+        assertEquals(1.0f, sanitized.organicAsymmetry, 0.0001f)
+        assertEquals(0.0f, sanitized.organicRotation, 0.0001f)
+
+        val previousLocale = Locale.getDefault()
+        Locale.setDefault(Locale.forLanguageTag("tr"))
+        try {
+            val v3PebbleConfig = IconPackPersistedConfig(
+                iconShape = IconShapeSpec(
+                    preset = IconShapePreset.CUSTOM,
+                    custom = CustomIconShapeSpec(
+                        cornerFamily = CustomCornerFamily.CUT,
+                        cornersLinked = false,
+                        globalCornerSize = 0.30f,
+                        topLeft = 0.65f,
+                        topRight = 0.25f,
+                        bottomRight = 0.55f,
+                        bottomLeft = 0.15f,
+                        curveTension = 0.77f,
+                        baseMode = CustomShapeBaseMode.ORGANIC_PEBBLE,
+                        organicSquash = 0.18f,
+                        organicAsymmetry = 0.82f,
+                        organicRotation = 0.37f,
+                    ),
+                ),
+            )
+            val dsFile = File(tempFolder.root, "icon_pack_v3_pebble.preferences_pb")
+            val dataStore = createFileBackedIconPackDataStore(dsFile, backgroundScope)
+            val persistence = DataStoreIconPackPersistence(dataStore)
+            persistence.writeConfig(v3PebbleConfig)
+            val reloaded = persistence.readConfig()
+            assertEquals(v3PebbleConfig, reloaded)
+            assertEquals(CustomShapeBaseMode.ORGANIC_PEBBLE, reloaded.iconShape.custom.baseMode)
+            assertEquals("CUSTOM_PEBBLE_S180_A820_R370", reloaded.iconShape.cacheToken)
+        } finally {
+            Locale.setDefault(previousLocale)
+        }
+    }
+
+    @Test
+    fun setIconShapeOrganicPebbleRollsBackRamAndDiskCacheOnPersistenceError() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val diskDir = File(tempFolder.root, "pebble_rollback_disk")
+        val codec = FakeBitmapCodec()
+        val appPkg = "com.example.pebble.rollback"
+        val appAct = "com.example.pebble.rollback.Main"
+        val sysGateway = FakeSystemGateway().apply {
+            versionCodes[appPkg] = 3L
+            icons[appPkg] = solidBitmapData("pebble_rb", 0xFF3399CC.toInt())
+        }
+        val persistence = FakePersistence(IconPackPersistedConfig())
+        val diskCache = FileIconDiskCache(diskDir, codec)
+        val repo = IconPackRepository(
+            packGateway = FakePackGateway(),
+            systemGateway = sysGateway,
+            bitmapCodec = codec,
+            iconCompositor = PureJvmArgbIconCompositor { w, h, px -> FakeBitmap("c", w, h, px) },
+            persistence = persistence,
+            diskCache = diskCache,
+            repositoryScope = backgroundScope,
+            ioDispatcher = dispatcher,
+            computeDispatcher = dispatcher,
+        )
+
+        assertNotNull(repo.resolveAppIcon(appPkg, appAct))
+        val cachedFilesBefore = diskDir.listFiles { _, n -> n.endsWith(".icache") }?.toList().orEmpty()
+        assertFalse(cachedFilesBefore.isEmpty())
+
+        persistence.writeError = IOException("simulated disk failure")
+        val pebbleSpec = IconShapeSpec(
+            preset = IconShapePreset.CUSTOM,
+            custom = CustomIconShapeSpec(
+                baseMode = CustomShapeBaseMode.ORGANIC_PEBBLE,
+                organicSquash = 0.15f,
+                organicAsymmetry = 0.70f,
+                organicRotation = 0.40f,
+            ),
+        )
+        val result = repo.setIconShape(pebbleSpec)
+        assertTrue(result is IconPackMutationResult.PersistenceFailed)
+        assertEquals(IconShapeSpec.DEFAULT, repo.state.value.iconShape)
+        assertNotNull(repo.peekMemoryIcon(appPkg, appAct))
+        val cachedFilesAfter = diskDir.listFiles { _, n -> n.endsWith(".icache") }?.toList().orEmpty()
+        assertEquals(cachedFilesBefore.map { it.name }.sorted(), cachedFilesAfter.map { it.name }.sorted())
     }
 }

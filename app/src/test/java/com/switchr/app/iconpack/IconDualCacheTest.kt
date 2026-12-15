@@ -480,4 +480,64 @@ class IconDualCacheTest {
             IconCacheFilenameEncoder.encodeFilename(workShapedKey),
         )
     }
+
+    @Test
+    fun customOrganicPebbleGeneratesDistinctColonFreeCacheTokenAndIsolatesWorkProfileDiskKeys() {
+        val cornersSpec = IconShapeSpec(
+            preset = IconShapePreset.CUSTOM,
+            custom = CustomIconShapeSpec(baseMode = CustomShapeBaseMode.CORNERS),
+        )
+        val pebbleDefault = IconShapeSpec(
+            preset = IconShapePreset.CUSTOM,
+            custom = CustomIconShapeSpec.fromShape(IconShapeSpec(preset = IconShapePreset.PEBBLE)),
+        )
+        val pebbleCustom = IconShapeSpec(
+            preset = IconShapePreset.CUSTOM,
+            custom = pebbleDefault.custom.copy(
+                organicSquash = 0.25f,
+                organicAsymmetry = 0.80f,
+                organicRotation = 0.50f,
+            ),
+        )
+
+        assertTrue(pebbleDefault.cacheToken.startsWith("CUSTOM_PEBBLE_S"))
+        assertEquals("CUSTOM_PEBBLE_S550_A550_R0", pebbleDefault.cacheToken)
+        assertEquals("CUSTOM_PEBBLE_S250_A800_R500", pebbleCustom.cacheToken)
+        assertNotEquals(cornersSpec.cacheToken, pebbleDefault.cacheToken)
+        assertNotEquals(pebbleDefault.cacheToken, pebbleCustom.cacheToken)
+        assertFalse(pebbleCustom.cacheToken.contains(':'))
+        assertFalse(pebbleCustom.cacheToken.contains('|'))
+
+        val monoPalette = MonochromePalette(0xFF102030.toInt(), 0xFFDDEEFF.toInt())
+        val packIdentity = IconCacheKey.buildPackIdentity(
+            activePackPackageName = "com.pack.pebble",
+            activePackVersionCode = 9L,
+            scaleFactorRawBits = 1f.toRawBits(),
+            forceSystemOverride = false,
+            themedMonochromeFallback = true,
+            monochromePalette = monoPalette,
+            iconShape = pebbleCustom,
+            legacyReshapeMode = LegacyIconReshapeMode.AUTO,
+        )
+        assertEquals(monoPalette.cacheToken, IconCacheKey.extractMonochromeToken(packIdentity))
+        assertEquals(pebbleCustom.cacheToken, IconCacheKey.extractShapeToken(packIdentity))
+        assertEquals(LegacyIconReshapeMode.AUTO.name, IconCacheKey.extractLegacyModeToken(packIdentity))
+
+        val personalKey = IconCacheKey(
+            packageName = "com.example.app",
+            activityName = "com.example.app.Main",
+            targetAppVersionCode = 3L,
+            packIdentity = packIdentity,
+            overrideIdentity = IconCacheKey.OVERRIDE_AUTO,
+            targetSizePx = 96,
+            userId = 0,
+        )
+        val workKey = personalKey.copy(userId = 10)
+        assertTrue(workKey.canonicalString().endsWith("|4:u=10|"))
+        assertEquals(7, personalKey.canonicalString().trimEnd('|').split('|').size)
+        assertNotEquals(
+            IconCacheFilenameEncoder.encodeFilename(personalKey),
+            IconCacheFilenameEncoder.encodeFilename(workKey),
+        )
+    }
 }

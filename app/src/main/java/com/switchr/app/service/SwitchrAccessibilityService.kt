@@ -79,6 +79,7 @@ import com.switchr.app.trigger.ForegroundResolutionCoordinator
 import com.switchr.app.trigger.ObservedWindow
 import com.switchr.app.trigger.PendingLaunchState
 import com.switchr.app.trigger.ScreenRect
+import com.switchr.app.trigger.SplitScreenVisibleAppsTracker
 import com.switchr.app.trigger.SwitchrEdgeTriggerStoreProvider
 import com.switchr.app.trigger.WindowKind
 import com.switchr.app.trigger.WindowManagerEdgeTriggerController
@@ -292,7 +293,17 @@ class SwitchrAccessibilityService : AccessibilityService() {
     @Volatile
     private var latestObservedWindows: List<ObservedWindow> = emptyList()
 
+    @Volatile
+    private var lastObservedScreenBounds: ScreenRect = ScreenRect.EMPTY
+
+    @Volatile
+    private var lastDispatchedVisibleSplitApps: Set<AppProfileKey>? = null
+
+    @Volatile
+    private var lastObservedShizukuVisibleApps: Set<AppProfileKey> = emptySet()
+
     private val foregroundCoordinator = ForegroundResolutionCoordinator()
+    private val splitVisibleAppsTracker = SplitScreenVisibleAppsTracker()
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -301,6 +312,10 @@ class SwitchrAccessibilityService : AccessibilityService() {
         val sessionId = coordinator.onConnected()
         instanceSessionId = sessionId
         foregroundCoordinator.clear()
+        splitVisibleAppsTracker.clear()
+        lastObservedScreenBounds = ScreenRect.EMPTY
+        lastDispatchedVisibleSplitApps = null
+        lastObservedShizukuVisibleApps = emptySet()
         latestObservedWindows = emptyList()
         sessionObservedImePackages.clear()
         refreshKnownNonAppPackages()
@@ -455,38 +470,11 @@ class SwitchrAccessibilityService : AccessibilityService() {
                 }
             },
             ownPackageName = resolvedOwnPackage,
-            liveForegroundAppProvider = {
-                val fgState = foregroundCoordinator.state
-                val shizukuSnap = shizukuController?.peekCachedRunningTasksSnapshot()
-                val fgApp = fgState.currentForegroundApp
-                var tier1TrackedWebApkWindowPresent = false
-                if (fgApp != null && WebApkIdentityResolver.isWebApkPackage(fgApp.packageName)) {
-                    val obs = latestObservedWindows
-                    for (i in 0 until obs.size) {
-                        val win = obs[i]
-                        if (win.kind == WindowKind.APPLICATION &&
-                            foregroundCoordinator.peekLatestTrackedWindowPackage(win.id) == fgApp.packageName
-                        ) {
-                            tier1TrackedWebApkWindowPresent = true
-                            break
-                        }
-                    }
-                }
-                resolveLiveExternalForegroundApp(
-                    currentForegroundApp = fgApp,
-                    shizukuTopTaskApp = shizukuSnap?.topTaskApp,
-                    mruExternalForegroundApp = engine.state.value.currentExternalForegroundApp,
-                    ownPackageName = resolvedOwnPackage,
-                    knownNonAppPackages = knownNonAppPackages,
-                    tier1UpdatedAtUptimeMs = fgState.tier1UpdatedAtUptimeMs,
-                    shizukuCapturedAtUptimeMs = shizukuSnap?.capturedAtUptimeMs ?: 0L,
-                    shizukuTopTaskIsVisible = shizukuSnap?.isTopTaskVisible ?: false,
-                    pendingLaunch = fgState.pendingLaunch,
-                    nowUptimeMs = SystemClock.uptimeMillis(),
-                    tier1IsConfirmedHomeWithoutPackage = fgState.isConfirmedHomeWithoutPackage,
-                    tier1TrackedWebApkWindowPresent = tier1TrackedWebApkWindowPresent,
-                    shizukuTopTaskIsWebApkHost = (shizukuSnap?.topTaskIsWebApkHost == true) ||
-                        foregroundCoordinator.isShizukuWebApkHostActive(),
+            liveForegroundAppProvider = { resolveEffectiveLiveForegroundApp() },
+            liveVisibleForegroundAppsProvider = {
+                computeLiveVisibleSplitApps(
+                    screenBounds = cachedScreenBoundsOrRead(),
+                    windowsList = latestObservedWindows,
                 )
             },
             onGestureStarted = {
@@ -503,10 +491,19 @@ class SwitchrAccessibilityService : AccessibilityService() {
                         closedItem.primaryProfileKey,
                         secondaryKey,
                     )
+                    splitVisibleAppsTracker.onAppsInvalidated(
+                        closedItem.primaryProfileKey,
+                        secondaryKey,
+                    )
                 } else {
                     foregroundCoordinator.onAppsInvalidated(closedItem.primaryProfileKey)
+                    splitVisibleAppsTracker.onAppsInvalidated(closedItem.primaryProfileKey)
                 }
                 shizukuController?.invalidateRunningTasksCache()
+                syncVisibleSplitAppsWithMru(
+                    screenBounds = cachedScreenBoundsOrRead(),
+                    windowsList = latestObservedWindows,
+                )
                 scope.launch(Dispatchers.IO) {
                     if (instanceSessionId == sessionId) {
                         engine.onAppForceClosed(closedItem.packageName, closedItem.userId)
@@ -554,7 +551,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
                     fgState.currentForegroundPackage == null &&
                     !tier2VisibleAndNewer
             },
-            onLaunchAttemptConfirmedApp = { primaryApp, secondaryApp, attemptStartedAtUptimeMs ->
+            onLaunchAttemptConfirmedWithOriginApp = { primaryApp, secondaryApp, originApp, attemptStartedAtUptimeMs, isConfirmedSplitEntry ->
                 if (instanceSessionId == sessionId) {
                     handleConfirmedLaunch(
                         primaryPackage = primaryApp.packageName,
@@ -562,6 +559,8 @@ class SwitchrAccessibilityService : AccessibilityService() {
                         attemptStartedAtUptimeMs = attemptStartedAtUptimeMs,
                         primaryUserId = primaryApp.userId,
                         secondaryUserId = secondaryApp?.userId ?: AppProfileKey.PERSONAL_USER_ID,
+                        originForegroundApp = originApp,
+                        isConfirmedSplitEntry = isConfirmedSplitEntry,
                     )
                 }
             },
@@ -571,7 +570,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
                 }
             },
             isSplitScreenActiveProvider = {
-                val bounds = readScreenBoundsAndStatusBarInset().first
+                val bounds = cachedScreenBoundsOrRead()
                 WindowSnapshotAnalyzer.isSplitScreenMultiWindowActive(bounds, latestObservedWindows)
             },
             onTogglePinItem = { edge, targetItem ->
@@ -610,6 +609,47 @@ class SwitchrAccessibilityService : AccessibilityService() {
             },
             onSplitScreenLaunchResult = { splitOutcome ->
                 Log.i(MRU_TAG, "splitScreenLaunch=$splitOutcome")
+            },
+            onSplitScreenLaunchResultDetailed = { splitOutcome, primaryApp, secondaryApp, originApp ->
+                if (instanceSessionId == sessionId && splitOutcome.splitEntryConfirmed) {
+                    val nowMs = SystemClock.uptimeMillis()
+                    if (secondaryApp != null && primaryApp != secondaryApp) {
+                        splitVisibleAppsTracker.onSplitPairConfirmed(
+                            primary = primaryApp,
+                            secondary = secondaryApp,
+                            nowUptimeMs = nowMs,
+                        )
+                        syncVisibleSplitAppsWithMru(
+                            screenBounds = cachedScreenBoundsOrRead(),
+                            windowsList = latestObservedWindows,
+                            nowUptimeMs = nowMs,
+                            effectiveForegroundOverride = secondaryApp,
+                        )
+                    } else if (secondaryApp == null) {
+                        val resolvedOrigin = originApp?.takeIf {
+                            it != primaryApp &&
+                                it.packageName != resolvedOwnPackage &&
+                                it.packageName !in cachedHomePackages
+                        } ?: resolveEffectiveLiveForegroundApp(nowMs)?.takeIf {
+                            it != primaryApp &&
+                                it.packageName != resolvedOwnPackage &&
+                                it.packageName !in cachedHomePackages
+                        }
+                        if (resolvedOrigin != null) {
+                            splitVisibleAppsTracker.onSplitPairConfirmed(
+                                primary = resolvedOrigin,
+                                secondary = primaryApp,
+                                nowUptimeMs = nowMs,
+                            )
+                            syncVisibleSplitAppsWithMru(
+                                screenBounds = cachedScreenBoundsOrRead(),
+                                windowsList = latestObservedWindows,
+                                nowUptimeMs = nowMs,
+                                effectiveForegroundOverride = primaryApp,
+                            )
+                        }
+                    }
+                }
             },
         )
         switcherCoordinator = localSwitcherCoordinator
@@ -704,6 +744,17 @@ class SwitchrAccessibilityService : AccessibilityService() {
                         mainHandler.post {
                             if (instanceSessionId == sessionId) {
                                 refreshOverlayEnvironment()
+                            }
+                        }
+                    }
+                    if (snap.visibleApps != lastObservedShizukuVisibleApps) {
+                        lastObservedShizukuVisibleApps = snap.visibleApps
+                        mainHandler.post {
+                            if (instanceSessionId == sessionId) {
+                                syncVisibleSplitAppsWithMru(
+                                    screenBounds = cachedScreenBoundsOrRead(),
+                                    windowsList = latestObservedWindows,
+                                )
                             }
                         }
                     }
@@ -858,6 +909,8 @@ class SwitchrAccessibilityService : AccessibilityService() {
                                         secondaryPackage = null,
                                         attemptStartedAtUptimeMs = attemptUptimeMs,
                                         primaryUserId = command.userId,
+                                        isConfirmedSplitEntry = result.splitScreenAttempted &&
+                                            result.splitScreenResult is SystemActionResult.Performed,
                                     )
                                 }
                                 Log.i(
@@ -1105,7 +1158,9 @@ class SwitchrAccessibilityService : AccessibilityService() {
                     val uid = AndroidUserHandleBridge.extractUserId(user)
                     val trimmed = packageName.trim()
                     if (trimmed.isNotEmpty() && !trimmed.contains('@') && trimmed.none(Char::isWhitespace)) {
-                        foregroundCoordinator.onAppsInvalidated(AppProfileKey(trimmed, uid))
+                        val removedKey = AppProfileKey(trimmed, uid)
+                        foregroundCoordinator.onAppsInvalidated(removedKey)
+                        splitVisibleAppsTracker.onAppsInvalidated(removedKey)
                     }
                     refreshHomePackagesCache()
                     val retainOverrides = engine.state.value.launchableApps.any {
@@ -1175,6 +1230,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
                         }
                         if (keys.isNotEmpty()) {
                             foregroundCoordinator.onAppsInvalidated(*keys.toTypedArray())
+                            splitVisibleAppsTracker.onAppsInvalidated(*keys.toTypedArray())
                         }
                     }
                     refreshHomePackagesCache()
@@ -1373,7 +1429,10 @@ class SwitchrAccessibilityService : AccessibilityService() {
         attemptStartedAtUptimeMs: Long,
         primaryUserId: Int = AppProfileKey.PERSONAL_USER_ID,
         secondaryUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+        originForegroundApp: AppProfileKey? = null,
+        isConfirmedSplitEntry: Boolean = false,
     ) {
+        val preConfirmFg = foregroundCoordinator.state.currentForegroundApp
         val prevUidBeforeConfirm = foregroundCoordinator.state.currentForegroundUserId
         val outcome = foregroundCoordinator.onLaunchConfirmed(
             primaryPackage = primaryPackage,
@@ -1385,6 +1444,36 @@ class SwitchrAccessibilityService : AccessibilityService() {
             primaryUserId = primaryUserId,
             secondaryUserId = secondaryUserId,
         )
+        val launchConfirmedMs = outcome?.confirmedAtUptimeMs ?: SystemClock.uptimeMillis()
+        val targetApp = safeProfileKeyOrNull(primaryPackage, primaryUserId)
+        val windowsNow = latestObservedWindows
+        val boundsNow = cachedScreenBoundsOrRead()
+        if (secondaryPackage == null && !isConfirmedSplitEntry && targetApp != null) {
+            val isSplitActive = WindowSnapshotAnalyzer.isSplitScreenMultiWindowActive(boundsNow, windowsNow)
+            val replacedOrigin = originForegroundApp?.takeIf {
+                it != targetApp && it.packageName != resolvedOwnPackage && it.packageName !in cachedHomePackages
+            } ?: preConfirmFg?.takeIf {
+                it != targetApp && it.packageName != resolvedOwnPackage && it.packageName !in cachedHomePackages
+            }
+            splitVisibleAppsTracker.onSingleAppLaunchedInContext(
+                target = targetApp,
+                replacedOrigin = replacedOrigin,
+                isSplitScreenActive = isSplitActive,
+                nowUptimeMs = launchConfirmedMs,
+            )
+            syncVisibleSplitAppsWithMru(
+                screenBounds = boundsNow,
+                windowsList = windowsNow,
+                nowUptimeMs = launchConfirmedMs,
+                effectiveForegroundOverride = targetApp,
+            )
+        } else if (secondaryPackage != null) {
+            syncVisibleSplitAppsWithMru(
+                screenBounds = boundsNow,
+                windowsList = windowsNow,
+                nowUptimeMs = launchConfirmedMs,
+            )
+        }
         if (outcome != null) {
             val activeTracer = sessionDebugTracer
             if (activeTracer != null && activeTracer.isEnabled) {
@@ -1439,6 +1528,8 @@ class SwitchrAccessibilityService : AccessibilityService() {
     }
 
     private fun handleGlobalHomeConfirmed(attemptStartedAtUptimeMs: Long) {
+        splitVisibleAppsTracker.clear()
+        lastDispatchedVisibleSplitApps = null
         val outcome = foregroundCoordinator.onGlobalHomeConfirmed(
             homePackage = cachedHomePackages.firstOrNull(),
             attemptStartedAtUptimeMs = attemptStartedAtUptimeMs,
@@ -1530,9 +1621,98 @@ class SwitchrAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun cachedScreenBoundsOrRead(): ScreenRect =
+        lastObservedScreenBounds.takeIf { !it.isEmpty } ?: readScreenBoundsAndStatusBarInset().first
+
+    private fun resolveEffectiveLiveForegroundApp(
+        nowUptimeMs: Long = SystemClock.uptimeMillis(),
+    ): AppProfileKey? {
+        val fgState = foregroundCoordinator.state
+        val shizukuSnap = shizukuController?.peekCachedRunningTasksSnapshot()
+        val fgApp = fgState.currentForegroundApp
+        var tier1TrackedWebApkWindowPresent = false
+        if (fgApp != null && WebApkIdentityResolver.isWebApkPackage(fgApp.packageName)) {
+            val obs = latestObservedWindows
+            for (i in 0 until obs.size) {
+                val win = obs[i]
+                if (win.kind == WindowKind.APPLICATION &&
+                    foregroundCoordinator.peekLatestTrackedWindowPackage(win.id) == fgApp.packageName
+                ) {
+                    tier1TrackedWebApkWindowPresent = true
+                    break
+                }
+            }
+        }
+        return resolveLiveExternalForegroundApp(
+            currentForegroundApp = fgApp,
+            shizukuTopTaskApp = shizukuSnap?.topTaskApp,
+            mruExternalForegroundApp = mruEngine?.state?.value?.currentExternalForegroundApp,
+            ownPackageName = resolvedOwnPackage,
+            knownNonAppPackages = knownNonAppPackages,
+            tier1UpdatedAtUptimeMs = fgState.tier1UpdatedAtUptimeMs,
+            shizukuCapturedAtUptimeMs = shizukuSnap?.capturedAtUptimeMs ?: 0L,
+            shizukuTopTaskIsVisible = shizukuSnap?.isTopTaskVisible ?: false,
+            pendingLaunch = fgState.pendingLaunch,
+            nowUptimeMs = nowUptimeMs,
+            tier1IsConfirmedHomeWithoutPackage = fgState.isConfirmedHomeWithoutPackage,
+            tier1TrackedWebApkWindowPresent = tier1TrackedWebApkWindowPresent,
+            shizukuTopTaskIsWebApkHost = (shizukuSnap?.topTaskIsWebApkHost == true) ||
+                foregroundCoordinator.isShizukuWebApkHostActive(),
+        )
+    }
+
+    private fun computeLiveVisibleSplitApps(
+        screenBounds: ScreenRect,
+        windowsList: List<ObservedWindow>,
+        nowUptimeMs: Long = SystemClock.uptimeMillis(),
+        effectiveForegroundOverride: AppProfileKey? = null,
+    ): Set<AppProfileKey> = resolveServiceVisibleSplitApps(
+        tracker = splitVisibleAppsTracker,
+        foregroundCoordinator = foregroundCoordinator,
+        screenBounds = screenBounds,
+        windows = windowsList,
+        effectiveForegroundApp = effectiveForegroundOverride ?: resolveEffectiveLiveForegroundApp(nowUptimeMs),
+        shizukuVisibleApps = shizukuController?.peekCachedRunningTasksSnapshot()?.visibleApps.orEmpty(),
+        ownPackageName = resolvedOwnPackage,
+        homePackages = cachedHomePackages,
+        knownNonAppPackages = knownNonAppPackages,
+        knownValidForegroundPackages = cachedValidForegroundPackages,
+        nowUptimeMs = nowUptimeMs,
+    )
+
+    private fun syncVisibleSplitAppsWithMru(
+        screenBounds: ScreenRect,
+        windowsList: List<ObservedWindow>,
+        nowUptimeMs: Long = SystemClock.uptimeMillis(),
+        effectiveForegroundOverride: AppProfileKey? = null,
+    ) {
+        val engine = mruEngine ?: return
+        val scope = serviceScope ?: return
+        val capturedSession = instanceSessionId
+        if (capturedSession == 0L) return
+        val visibleSplit = computeLiveVisibleSplitApps(
+            screenBounds = screenBounds,
+            windowsList = windowsList,
+            nowUptimeMs = nowUptimeMs,
+            effectiveForegroundOverride = effectiveForegroundOverride,
+        )
+        if (visibleSplit == engine.state.value.visibleSplitForegroundApps &&
+            visibleSplit == lastDispatchedVisibleSplitApps
+        ) {
+            return
+        }
+        lastDispatchedVisibleSplitApps = visibleSplit
+        scope.launch {
+            if (instanceSessionId == capturedSession) {
+                engine.updateVisibleSplitApps(visibleSplit)
+            }
+        }
+    }
+
     private fun refreshOverlayEnvironment(preloadedWindows: List<ObservedWindow>? = null) {
         val activeCoordinator = overlayCoordinator ?: return
         val (screenBounds, statusBarInsetVisible) = readScreenBoundsAndStatusBarInset()
+        lastObservedScreenBounds = screenBounds
         val density = resources.displayMetrics.density
         val windowsList = preloadedWindows ?: snapshotWindows()
         val fgState = foregroundCoordinator.state
@@ -1543,6 +1723,10 @@ class SwitchrAccessibilityService : AccessibilityService() {
             windows = windowsList,
             statusBarInsetVisible = statusBarInsetVisible,
             foregroundUserId = fgState.currentForegroundUserId,
+        )
+        syncVisibleSplitAppsWithMru(
+            screenBounds = env.screenBounds,
+            windowsList = windowsList,
         )
         val config = runtimeHub.configFlow.value
         val activeSwitcher = switcherCoordinator
@@ -1597,6 +1781,10 @@ class SwitchrAccessibilityService : AccessibilityService() {
         val closingId = instanceSessionId
         instanceSessionId = 0L
         foregroundCoordinator.clear()
+        splitVisibleAppsTracker.clear()
+        lastObservedScreenBounds = ScreenRect.EMPTY
+        lastDispatchedVisibleSplitApps = null
+        lastObservedShizukuVisibleApps = emptySet()
         latestObservedWindows = emptyList()
         cachedValidForegroundPackages = null
         cachedUniqueProfileUserIds = emptyMap()
@@ -1884,6 +2072,31 @@ internal fun resolveLiveExternalForegroundApp(
             app.packageName !in knownNonAppPackages
     }
 }
+
+internal fun resolveServiceVisibleSplitApps(
+    tracker: SplitScreenVisibleAppsTracker,
+    foregroundCoordinator: ForegroundResolutionCoordinator,
+    screenBounds: ScreenRect,
+    windows: List<ObservedWindow>,
+    effectiveForegroundApp: AppProfileKey?,
+    shizukuVisibleApps: Set<AppProfileKey>,
+    ownPackageName: String,
+    homePackages: Set<String>,
+    knownNonAppPackages: Set<String>,
+    knownValidForegroundPackages: Set<String>?,
+    nowUptimeMs: Long,
+): Set<AppProfileKey> = tracker.resolveVisibleSplitApps(
+    screenBounds = screenBounds,
+    windows = windows,
+    effectiveForegroundApp = effectiveForegroundApp,
+    windowAppLookup = { winId -> foregroundCoordinator.peekTrackedWindowApp(winId) },
+    shizukuVisibleApps = shizukuVisibleApps,
+    ownPackageName = ownPackageName,
+    homePackages = homePackages,
+    knownNonAppPackages = knownNonAppPackages,
+    knownValidForegroundPackages = knownValidForegroundPackages,
+    nowUptimeMs = nowUptimeMs,
+)
 
 internal fun shouldIgnoreAccessibilityEventDuringQuickSearch(
     isQuickSearchOpen: Boolean,

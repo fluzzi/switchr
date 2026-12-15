@@ -571,6 +571,7 @@ class MruRuntimeSnapshot private constructor(
     val rightSwitcherItems: List<SwitcherItemModel>,
     val launchableApps: List<LaunchableAppInfo>,
     val currentExternalForegroundUserId: Int,
+    val visibleSplitForegroundApps: Set<AppProfileKey>,
 ) {
     val currentExternalForegroundApp: AppProfileKey? =
         currentExternalForegroundPackage
@@ -596,6 +597,7 @@ class MruRuntimeSnapshot private constructor(
         rightSwitcherItems: List<SwitcherItemModel> = this.rightSwitcherItems,
         launchableApps: List<LaunchableAppInfo> = this.launchableApps,
         currentExternalForegroundUserId: Int = this.currentExternalForegroundUserId,
+        visibleSplitForegroundApps: Set<AppProfileKey> = this.visibleSplitForegroundApps,
     ): MruRuntimeSnapshot = invoke(
         isHydrated = isHydrated,
         isPersistenceDegraded = isPersistenceDegraded,
@@ -613,6 +615,7 @@ class MruRuntimeSnapshot private constructor(
         rightSwitcherItems = rightSwitcherItems,
         launchableApps = launchableApps,
         currentExternalForegroundUserId = currentExternalForegroundUserId,
+        visibleSplitForegroundApps = visibleSplitForegroundApps,
     )
 
     override fun equals(other: Any?): Boolean {
@@ -633,7 +636,8 @@ class MruRuntimeSnapshot private constructor(
             lastBootstrapMergedCount == other.lastBootstrapMergedCount &&
             leftSwitcherItems == other.leftSwitcherItems &&
             rightSwitcherItems == other.rightSwitcherItems &&
-            launchableApps == other.launchableApps
+            launchableApps == other.launchableApps &&
+            visibleSplitForegroundApps == other.visibleSplitForegroundApps
     }
 
     override fun hashCode(): Int {
@@ -653,6 +657,7 @@ class MruRuntimeSnapshot private constructor(
         result = 31 * result + leftSwitcherItems.hashCode()
         result = 31 * result + rightSwitcherItems.hashCode()
         result = 31 * result + launchableApps.hashCode()
+        result = 31 * result + visibleSplitForegroundApps.hashCode()
         return result
     }
 
@@ -666,7 +671,7 @@ class MruRuntimeSnapshot private constructor(
             "usageStatsPermission=$usageStatsPermission, " +
             "lastBootstrapMergedCount=$lastBootstrapMergedCount, " +
             "leftSwitcherItems=$leftSwitcherItems, rightSwitcherItems=$rightSwitcherItems, " +
-            "launchableApps=$launchableApps)"
+            "launchableApps=$launchableApps, visibleSplitForegroundApps=$visibleSplitForegroundApps)"
 
     companion object {
         operator fun invoke(
@@ -686,9 +691,15 @@ class MruRuntimeSnapshot private constructor(
             rightSwitcherItems: List<SwitcherItemModel> = emptyList(),
             launchableApps: List<LaunchableAppInfo> = emptyList(),
             currentExternalForegroundUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+            visibleSplitForegroundApps: Set<AppProfileKey> = emptySet(),
         ): MruRuntimeSnapshot {
             require(currentExternalForegroundUserId >= 0) {
                 "currentExternalForegroundUserId must be >= 0"
+            }
+            val normalizedVisibleSplit = if (visibleSplitForegroundApps.isEmpty()) {
+                emptySet()
+            } else {
+                java.util.Collections.unmodifiableSet(LinkedHashSet(visibleSplitForegroundApps))
             }
             return MruRuntimeSnapshot(
                 isHydrated = isHydrated,
@@ -707,6 +718,7 @@ class MruRuntimeSnapshot private constructor(
                 rightSwitcherItems = java.util.List.copyOf(rightSwitcherItems),
                 launchableApps = java.util.List.copyOf(launchableApps),
                 currentExternalForegroundUserId = currentExternalForegroundUserId,
+                visibleSplitForegroundApps = normalizedVisibleSplit,
             )
         }
     }

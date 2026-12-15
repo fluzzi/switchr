@@ -1339,7 +1339,11 @@ class ShizukuController(
             runningTasksCacheEpoch++
             runningTasksCacheValid = false
             val prev = cachedRunningTasksSnapshot
-            if (prev.topTaskPackage != null || prev.isTopTaskVisible || prev.topTaskIsWebApkHost) {
+            if (prev.topTaskPackage != null ||
+                prev.isTopTaskVisible ||
+                prev.topTaskIsWebApkHost ||
+                prev.visibleApps.isNotEmpty()
+            ) {
                 cachedRunningTasksSnapshot = RunningTasksSnapshot(
                     runningPackages = prev.runningPackages,
                     taskIdsByPackage = prev.taskIdsByPackage,
@@ -1350,6 +1354,7 @@ class ShizukuController(
                     taskIdsByApp = prev.taskIdsByApp,
                     topTaskUserId = AppProfileKey.PERSONAL_USER_ID,
                     topTaskIsWebApkHost = false,
+                    visibleApps = emptySet(),
                 )
             }
         }
@@ -2007,9 +2012,11 @@ class ShizukuController(
         val prev = cachedRunningTasksSnapshot
         if (appKey in prev.runningApps ||
             appKey in prev.taskIdsByApp ||
-            prev.topTaskApp == appKey
+            prev.topTaskApp == appKey ||
+            appKey in prev.visibleApps
         ) {
             val nextApps = LinkedHashSet(prev.runningApps).apply { remove(appKey) }
+            val nextVisibleApps = LinkedHashSet(prev.visibleApps).apply { remove(appKey) }
             val nextAppTasks = LinkedHashMap(prev.taskIdsByApp).apply { remove(appKey) }
             val nextPkgs = nextApps.mapTo(LinkedHashSet()) { it.packageName }
             val nextPkgTasks = LinkedHashMap<String, Int>()
@@ -2032,6 +2039,7 @@ class ShizukuController(
                 taskIdsByApp = nextAppTasks,
                 topTaskUserId = nextTop?.userId ?: AppProfileKey.PERSONAL_USER_ID,
                 topTaskIsWebApkHost = nextTopWebApkHost,
+                visibleApps = java.util.Collections.unmodifiableSet(nextVisibleApps),
             )
         }
     }
@@ -2108,6 +2116,7 @@ class ShizukuController(
     ): RunningTasksSnapshot {
         val packages = LinkedHashSet<String>(tasks.size)
         val apps = LinkedHashSet<AppProfileKey>(tasks.size)
+        val visibleApps = LinkedHashSet<AppProfileKey>(tasks.size)
         val taskIds = LinkedHashMap<String, Int>(tasks.size)
         val appTaskIds = LinkedHashMap<AppProfileKey, Int>(tasks.size)
         val pkgTaskQuality = HashMap<String, Int>(tasks.size) // 3=u0+live, 2=u0, 1=live, 0=other
@@ -2139,8 +2148,11 @@ class ShizukuController(
             }
             if (task.hasLiveActivities) {
                 val candidate = if (pkg != task.packageName) task.copy(packageName = pkg) else task
-                if (task.isVisible && firstVisibleLiveTask == null) {
-                    firstVisibleLiveTask = candidate
+                if (task.isVisible) {
+                    if (firstVisibleLiveTask == null) {
+                        firstVisibleLiveTask = candidate
+                    }
+                    visibleApps.add(appKey)
                 }
                 if (firstAnyLiveTask == null) {
                     firstAnyLiveTask = candidate
@@ -2161,6 +2173,7 @@ class ShizukuController(
             taskIdsByApp = appTaskIds,
             topTaskUserId = topTask?.userId ?: AppProfileKey.PERSONAL_USER_ID,
             topTaskIsWebApkHost = topTask?.topActivityIsWebApkHost ?: false,
+            visibleApps = java.util.Collections.unmodifiableSet(visibleApps),
         )
     }
 

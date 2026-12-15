@@ -1754,6 +1754,7 @@ class SwitcherStateMachine(
     private val liveForegroundAppProvider: (() -> AppProfileKey?)? = null,
     private val onCancelRollbackApp: ((originForegroundApp: AppProfileKey?, originIsHome: Boolean, hadLiveSwitch: Boolean) -> Unit)? = null,
     private val onCloseUnsupportedFeedback: (EdgeSide, SwitcherItemModel) -> Unit = { _, _ -> },
+    private val liveVisibleForegroundAppsProvider: (() -> Set<AppProfileKey>)? = null,
 ) {
     private enum class LatchedPointerMode {
         NONE,
@@ -1808,7 +1809,11 @@ class SwitcherStateMachine(
 
     private var originForegroundPackage: String? = null
     private var originForegroundApp: AppProfileKey? = null
+    private var originVisibleSplitApps: Set<AppProfileKey> = emptySet()
     private var originIsHome: Boolean = false
+
+    val activeOriginForegroundApp: AppProfileKey?
+        get() = originForegroundApp?.takeIf { !originIsHome }
     private var downRawX: Float = 0f
     private var downRawY: Float = 0f
     private var downTimeMs: Long = 0L
@@ -1909,7 +1914,28 @@ class SwitcherStateMachine(
         val snapshotFg = snapshotApp?.packageName
         val effectiveApp = if (confirmedLiveHome) null else (rawLiveApp ?: snapshotApp)
         val effectiveFg = effectiveApp?.packageName
+        val effectiveIsHome = confirmedLiveHome ||
+            (effectiveFg != null && (effectiveFg == ownPackageName || effectiveFg in homePackages))
+        val snapshotVisibleSplitApps = mruSnapshot.visibleSplitForegroundApps
+        val rawLiveVisibleSplitApps = if (effectiveIsHome) {
+            emptySet()
+        } else if (liveVisibleForegroundAppsProvider != null) {
+            liveVisibleForegroundAppsProvider.invoke()
+        } else {
+            snapshotVisibleSplitApps
+        }
+        val effectiveVisibleSplitApps = if (effectiveIsHome || rawLiveVisibleSplitApps.size < 2) {
+            emptySet()
+        } else if (effectiveApp != null && effectiveApp !in rawLiveVisibleSplitApps) {
+            val combined = LinkedHashSet<AppProfileKey>(1 + rawLiveVisibleSplitApps.size)
+            combined.add(effectiveApp)
+            combined.addAll(rawLiveVisibleSplitApps)
+            java.util.Collections.unmodifiableSet(combined)
+        } else {
+            rawLiveVisibleSplitApps
+        }
         val newestChrono = mruSnapshot.mruHistory.firstOrNull()
+        val chronoOrder = mruSnapshot.mruHistory.map { it.profileKey }
         val reconciledItems = MruListCombiner.reconcileItemsForLiveForeground(
             snapshotItems = mruSnapshot.itemsForEdge(edge),
             snapshotForegroundPackage = snapshotFg,
@@ -1920,19 +1946,43 @@ class SwitcherStateMachine(
             snapshotForegroundUserId = snapshotApp?.userId ?: AppProfileKey.PERSONAL_USER_ID,
             mostRecentChronologicalUserId = newestChrono?.userId ?: AppProfileKey.PERSONAL_USER_ID,
             effectiveForegroundUserId = effectiveApp?.userId ?: AppProfileKey.PERSONAL_USER_ID,
+            additionalVisibleForegroundApps = effectiveVisibleSplitApps,
+            chronologicalMruOrder = chronoOrder,
+            snapshotAdditionalVisibleApps = snapshotVisibleSplitApps,
         )
         gestureItems = reconciledItems
         originForegroundApp = effectiveApp
         originForegroundPackage = effectiveFg
-        originIsHome = confirmedLiveHome || (effectiveFg != null && effectiveFg in homePackages)
-        val quickSwitchIsStale = confirmedLiveHome || (rawLiveApp != null && rawLiveApp != snapshotApp)
-        val effectiveQuickSwitchTarget = if (quickSwitchIsStale) null else mruSnapshot.quickSwitchTarget
+        originVisibleSplitApps = effectiveVisibleSplitApps
+        originIsHome = effectiveIsHome
+        val quickSwitchIsStale = confirmedLiveHome ||
+            (rawLiveApp != null && rawLiveApp != snapshotApp) ||
+            (effectiveVisibleSplitApps != snapshotVisibleSplitApps)
+        val effectiveQuickSwitchTarget = if (quickSwitchIsStale) {
+            val liveTargetKey = MruListCombiner.resolveLiveQuickSwitchTargetKey(
+                mruEntries = mruSnapshot.mruHistory,
+                effectiveForegroundPackage = if (originIsHome) null else effectiveFg,
+                blacklistedPackages = mruSnapshot.blacklistedPackages,
+                ownPackageName = ownPackageName,
+                homePackages = homePackages,
+                effectiveForegroundUserId = effectiveApp?.userId ?: AppProfileKey.PERSONAL_USER_ID,
+                additionalVisibleForegroundApps = effectiveVisibleSplitApps,
+            )
+            if (liveTargetKey != null) {
+                reconciledItems.firstOrNull { !it.isAppPair && it.primaryProfileKey == liveTargetKey }
+            } else {
+                null
+            }
+        } else {
+            mruSnapshot.quickSwitchTarget
+        }
         selectedIndex = resolveInitialSelectedIndex(
             items = reconciledItems,
             originForegroundPackage = originForegroundPackage,
             quickSwitchTarget = effectiveQuickSwitchTarget,
             originIsHome = originIsHome,
             originForegroundUserId = effectiveApp?.userId ?: AppProfileKey.PERSONAL_USER_ID,
+            visibleForegroundApps = effectiveVisibleSplitApps,
         )
 
         val sink = gestureTraceSink
@@ -3399,6 +3449,7 @@ class SwitcherStateMachine(
         gestureItems = emptyList()
         originForegroundPackage = null
         originForegroundApp = null
+        originVisibleSplitApps = emptySet()
         originIsHome = false
         shuffleCount = 0
         peakInwardDx = 0f
@@ -3666,7 +3717,10 @@ class SwitcherStateMachine(
 
     private fun resolveQuickFlipTarget(): SwitcherItemModel? {
         val candidate = gestureItems.getOrNull(selectedIndex) ?: return null
-        return candidate.takeIf { it.isAppPair || it.primaryProfileKey != originForegroundApp }
+        if (!candidate.isAppPair && candidate.primaryProfileKey == originForegroundApp) {
+            return null
+        }
+        return candidate
     }
 
     private fun computeInwardDx(rawX: Float): Float =
@@ -3725,6 +3779,7 @@ class SwitcherStateMachine(
             quickSwitchTarget: SwitcherItemModel?,
             originIsHome: Boolean = false,
             originForegroundUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+            visibleForegroundApps: Set<AppProfileKey> = emptySet(),
         ): Int {
             if (items.isEmpty()) return -1
             if (items.size == 1) return 0
@@ -3735,6 +3790,43 @@ class SwitcherStateMachine(
                     ?.let { AppProfileKey(it, originForegroundUserId) }
             } else {
                 null
+            }
+            val allVisible = if (originIsHome) {
+                emptySet()
+            } else {
+                LinkedHashSet<AppProfileKey>(1 + visibleForegroundApps.size).apply {
+                    if (activeFgApp != null) add(activeFgApp)
+                    for (app in visibleForegroundApps) {
+                        if (app.userId >= 0) add(app)
+                    }
+                }
+            }
+            if (allVisible.size >= 2) {
+                fun isSameVisiblePair(item: SwitcherItemModel): Boolean {
+                    if (!item.isAppPair || allVisible.size != 2) return false
+                    val sec = item.secondaryProfileKey ?: return false
+                    return item.primaryProfileKey in allVisible && sec in allVisible
+                }
+                if (quickSwitchTarget != null) {
+                    val splitQuickIdx = items.indexOfFirst {
+                        !it.isAppPair &&
+                            it.primaryProfileKey == quickSwitchTarget.primaryProfileKey &&
+                            it.primaryProfileKey !in allVisible
+                    }
+                    if (splitQuickIdx >= 0) return splitQuickIdx
+                }
+                val firstSplitUnpinned = items.indexOfFirst {
+                    !it.isPinned && !it.isAppPair && it.primaryProfileKey !in allVisible
+                }
+                if (firstSplitUnpinned >= 0) return firstSplitUnpinned
+                val firstAnyOutsideSplit = items.indexOfFirst { item ->
+                    if (item.isAppPair) {
+                        !isSameVisiblePair(item)
+                    } else {
+                        item.primaryProfileKey !in allVisible
+                    }
+                }
+                if (firstAnyOutsideSplit >= 0) return firstAnyOutsideSplit
             }
             if (quickSwitchTarget != null) {
                 val exactIdx = items.indexOfFirst {
@@ -3978,6 +4070,20 @@ internal class SwitcherSessionCoordinator(
     private val onRemoveMruItem: (SwitcherItemModel) -> Unit = {},
     private val onOpenAppInfo: (SwitcherItemModel) -> Unit = {},
     private val onSplitScreenLaunchResult: (SplitScreenLaunchOutcome) -> Unit = {},
+    private val liveVisibleForegroundAppsProvider: (() -> Set<AppProfileKey>)? = null,
+    private val onSplitScreenLaunchResultDetailed: ((
+        outcome: SplitScreenLaunchOutcome,
+        primaryApp: AppProfileKey,
+        secondaryApp: AppProfileKey?,
+        originApp: AppProfileKey?,
+    ) -> Unit)? = null,
+    private val onLaunchAttemptConfirmedWithOriginApp: ((
+        primaryApp: AppProfileKey,
+        secondaryApp: AppProfileKey?,
+        originApp: AppProfileKey?,
+        attemptStartedAtUptimeMs: Long,
+        isConfirmedSplitEntry: Boolean,
+    ) -> Unit)? = null,
 ) {
     private val gestureGeneration = AtomicLong(0L)
     @Volatile
@@ -4064,6 +4170,7 @@ internal class SwitcherSessionCoordinator(
         onCloseUnsupportedFeedback = { edge, targetItem ->
             renderer.triggerCloseUnsupportedFeedback(edge, targetItem)
         },
+        liveVisibleForegroundAppsProvider = liveVisibleForegroundAppsProvider,
     )
 
     private var activeTargetZone: SwipeTargetZone? = null
@@ -4387,7 +4494,14 @@ internal class SwitcherSessionCoordinator(
         primary: AppProfileKey,
         secondary: AppProfileKey?,
         attemptUptimeMs: Long,
+        originApp: AppProfileKey? = null,
+        isConfirmedSplitEntry: Boolean = false,
     ) {
+        val originAware = onLaunchAttemptConfirmedWithOriginApp
+        if (originAware != null) {
+            originAware(primary, secondary, originApp, attemptUptimeMs, isConfirmedSplitEntry)
+            return
+        }
         val appCallback = onLaunchAttemptConfirmedApp
         if (appCallback != null) {
             appCallback(primary, secondary, attemptUptimeMs)
@@ -4429,6 +4543,7 @@ internal class SwitcherSessionCoordinator(
     private fun executeCancelRollback(originForegroundApp: AppProfileKey?, originIsHome: Boolean) {
         if (isTornDown || !isSessionStillValid()) return
         val transitionMode = currentConfig.appLaunchTransitionMode
+        val replacedByRollback = confirmedLiveSwitchedGenApp?.second?.takeIf { it != originForegroundApp }
         actionExecutor.enqueue {
             if (isTornDown || !isSessionStillValid()) return@enqueue
             val attemptUptimeMs = clock.nowUptimeMs()
@@ -4445,7 +4560,12 @@ internal class SwitcherSessionCoordinator(
                         userId = originForegroundApp.userId,
                     )
                     if (res is LaunchAppResult.Launched) {
-                        notifyLaunchAttemptConfirmed(originForegroundApp, null, attemptUptimeMs)
+                        notifyLaunchAttemptConfirmed(
+                            primary = originForegroundApp,
+                            secondary = null,
+                            attemptUptimeMs = attemptUptimeMs,
+                            originApp = replacedByRollback,
+                        )
                     }
                 }
             } catch (e: Exception) {
@@ -4480,6 +4600,7 @@ internal class SwitcherSessionCoordinator(
         }
         val gen = gestureGeneration.get()
         val transitionMode = currentConfig.appLaunchTransitionMode
+        val gestureOriginApp = stateMachine.activeOriginForegroundApp
         when (action) {
             SwitcherCommitAction.None -> Unit
 
@@ -4498,12 +4619,14 @@ internal class SwitcherSessionCoordinator(
                                 targetItem = action.targetItem,
                                 splitOutcome = splitOutcome,
                                 attemptUptimeMs = attemptUptimeMs,
+                                originApp = gestureOriginApp,
                             )
                         } else if (actionCoordinator.switchToItem(action.targetItem, transitionMode) is LaunchAppResult.Launched) {
                             notifyLaunchAttemptConfirmed(
                                 primary = action.targetItem.primaryProfileKey,
                                 secondary = null,
                                 attemptUptimeMs = attemptUptimeMs,
+                                originApp = gestureOriginApp,
                             )
                         }
                     } catch (e: Exception) {
@@ -4533,12 +4656,14 @@ internal class SwitcherSessionCoordinator(
                                     targetItem = action.item,
                                     splitOutcome = splitOutcome,
                                     attemptUptimeMs = attemptUptimeMs,
+                                    originApp = gestureOriginApp,
                                 )
                             } else if (actionCoordinator.switchToItem(action.item, transitionMode) is LaunchAppResult.Launched) {
                                 notifyLaunchAttemptConfirmed(
                                     primary = action.item.primaryProfileKey,
                                     secondary = null,
                                     attemptUptimeMs = attemptUptimeMs,
+                                    originApp = gestureOriginApp,
                                 )
                             }
                         } catch (e: Exception) {
@@ -4549,6 +4674,7 @@ internal class SwitcherSessionCoordinator(
                             primary = action.item.primaryProfileKey,
                             secondary = null,
                             attemptUptimeMs = commitAtUptimeMs,
+                            originApp = gestureOriginApp,
                         )
                     }
                     recordSummary(
@@ -4646,6 +4772,7 @@ internal class SwitcherSessionCoordinator(
                             targetItem = action.targetItem,
                             splitOutcome = splitOutcome,
                             attemptUptimeMs = attemptUptimeMs,
+                            originApp = action.originForegroundApp ?: gestureOriginApp,
                         )
                     }
                     recordSummary("SPLIT_SCREEN(${action.targetItem.primaryProfileKey.toDiagnosticToken()}) -> ${splitOutcome?.degradationReason?.name}")
@@ -4672,6 +4799,7 @@ internal class SwitcherSessionCoordinator(
                             primary = action.targetItem.primaryProfileKey,
                             secondary = action.targetItem.secondaryProfileKey,
                             attemptUptimeMs = attemptUptimeMs,
+                            originApp = gestureOriginApp,
                         )
                     }
                     recordSummary("QUICK_SEARCH -> ${action.targetItem.primaryProfileKey.toDiagnosticToken()}")
@@ -4739,8 +4867,15 @@ internal class SwitcherSessionCoordinator(
         targetItem: SwitcherItemModel,
         splitOutcome: SplitScreenLaunchOutcome,
         attemptUptimeMs: Long,
+        originApp: AppProfileKey? = null,
     ) {
         onSplitScreenLaunchResult(splitOutcome)
+        onSplitScreenLaunchResultDetailed?.invoke(
+            splitOutcome,
+            targetItem.primaryProfileKey,
+            targetItem.secondaryProfileKey,
+            originApp,
+        )
         if (splitOutcome.degradationReason == SplitScreenDegradationReason.TOGGLE_SPLIT_REJECTED_FROM_FULLSCREEN) {
             uiThreadPoster {
                 if (!isTornDown && isSessionStillValid()) {
@@ -4756,6 +4891,8 @@ internal class SwitcherSessionCoordinator(
                 primary = targetItem.primaryProfileKey,
                 secondary = confirmedSecondary,
                 attemptUptimeMs = attemptUptimeMs,
+                originApp = originApp,
+                isConfirmedSplitEntry = splitOutcome.splitEntryConfirmed,
             )
         }
     }

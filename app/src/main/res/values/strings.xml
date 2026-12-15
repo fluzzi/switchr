@@ -309,6 +309,11 @@
     <string name="icons_shape_custom_btn">Personalizar</string>
     <string name="icons_shape_more_title">Elegir forma de ícono</string>
     <string name="icons_shape_custom_title">Forma personalizada</string>
+    <string name="icons_shape_base_mode_corners">Esquinas</string>
+    <string name="icons_shape_base_mode_pebble">Pebble</string>
+    <string name="icons_shape_pebble_squash">Aplastamiento (%1$d%%)</string>
+    <string name="icons_shape_pebble_asymmetry">Asimetría (%1$d%%)</string>
+    <string name="icons_shape_pebble_rotation">Rotación (%1$d°)</string>
     <string name="icons_shape_corner_family">Tipo de esquina</string>
     <string name="icons_shape_family_square">Cuadrada</string>
     <string name="icons_shape_family_rounded">Circular</string>

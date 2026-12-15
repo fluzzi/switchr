@@ -241,6 +241,127 @@ class IconShapeModelsTest {
         )
     }
 
+    @Test
+    fun customOrganicPebbleMatchesPresetPebbleExactCommandByCommandAtDefaultParams() {
+        val seeded = CustomIconShapeSpec.fromShape(IconShapeSpec(preset = IconShapePreset.PEBBLE))
+        assertEquals(CustomShapeBaseMode.ORGANIC_PEBBLE, seeded.baseMode)
+        assertEquals(CustomIconShapeSpec.DEFAULT_ORGANIC_SQUASH, seeded.organicSquash, 0.0001f)
+        assertEquals(CustomIconShapeSpec.DEFAULT_ORGANIC_ASYMMETRY, seeded.organicAsymmetry, 0.0001f)
+        assertEquals(CustomIconShapeSpec.DEFAULT_ORGANIC_ROTATION, seeded.organicRotation, 0.0001f)
+
+        val presetCmds = IconShapeGeometryGenerator.generateNormalizedCommands(
+            IconShapeSpec(preset = IconShapePreset.PEBBLE),
+        )
+        val customPebbleCmds = IconShapeGeometryGenerator.generateNormalizedCommands(
+            IconShapeSpec(preset = IconShapePreset.CUSTOM, custom = seeded),
+        )
+        assertEquals(presetCmds, customPebbleCmds)
+    }
+
+    @Test
+    fun customOrganicPebbleUnsquashingIncreasesFillAndFullGridStaysStrictlyInsideUnitBounds() {
+        val neutral = CustomIconShapeSpec.fromShape(IconShapeSpec(preset = IconShapePreset.PEBBLE))
+        val unSquashed = neutral.copy(organicSquash = 0f, organicAsymmetry = 0f)
+        val highSquash = neutral.copy(organicSquash = 1f)
+
+        val neutralCmds = IconShapeGeometryGenerator.generateNormalizedCommands(
+            IconShapeSpec(preset = IconShapePreset.CUSTOM, custom = neutral),
+        )
+        val unSquashedCmds = IconShapeGeometryGenerator.generateNormalizedCommands(
+            IconShapeSpec(preset = IconShapePreset.CUSTOM, custom = unSquashed),
+        )
+        val highSquashCmds = IconShapeGeometryGenerator.generateNormalizedCommands(
+            IconShapeSpec(preset = IconShapePreset.CUSTOM, custom = highSquash),
+        )
+
+        val neutralMask = rasterizeMask(neutralCmds, 96)
+        val unSquashedMask = rasterizeMask(unSquashedCmds, 96)
+        val highSquashMask = rasterizeMask(highSquashCmds, 96)
+        assertTrue(
+            "Reducing squash to 0f must compensate base radius so shape becomes rounder and fuller",
+            unSquashedMask.count { it } > neutralMask.count { it },
+        )
+        assertTrue(
+            "Increasing squash to 1f must noticeably alter pebble geometry",
+            countDifferingPixels(neutralMask, highSquashMask) > 80,
+        )
+
+        val rotatedMask = rasterizeMask(
+            IconShapeGeometryGenerator.generateNormalizedCommands(
+                IconShapeSpec(
+                    preset = IconShapePreset.CUSTOM,
+                    custom = neutral.copy(organicRotation = 0.25f),
+                ),
+            ),
+            96,
+        )
+        assertTrue(
+            "Rotating organic pebble must produce a distinct orientation",
+            countDifferingPixels(neutralMask, rotatedMask) > 80,
+        )
+
+        val sweep = listOf(0f, 0.25f, 0.55f, 0.85f, 1f)
+        for (s in sweep) {
+            for (a in sweep) {
+                for (r in sweep) {
+                    val cmds = IconShapeGeometryGenerator.generateNormalizedCommands(
+                        IconShapeSpec(
+                            preset = IconShapePreset.CUSTOM,
+                            custom = CustomIconShapeSpec(
+                                baseMode = CustomShapeBaseMode.ORGANIC_PEBBLE,
+                                organicSquash = s,
+                                organicAsymmetry = a,
+                                organicRotation = r,
+                            ),
+                        ),
+                    )
+                    assertTrue(cmds.first() is NormalizedPathCommand.MoveTo)
+                    assertEquals(NormalizedPathCommand.Close, cmds.last())
+                    for (cmd in cmds) {
+                        when (cmd) {
+                            is NormalizedPathCommand.MoveTo -> {
+                                assertStrictlyInside("s=$s,a=$a,r=$r MoveTo", cmd.x, cmd.y)
+                            }
+                            is NormalizedPathCommand.LineTo -> {
+                                assertStrictlyInside("s=$s,a=$a,r=$r LineTo", cmd.x, cmd.y)
+                            }
+                            is NormalizedPathCommand.CubicTo -> {
+                                assertStrictlyInside("s=$s,a=$a,r=$r c1", cmd.x1, cmd.y1)
+                                assertStrictlyInside("s=$s,a=$a,r=$r c2", cmd.x2, cmd.y2)
+                                assertStrictlyInside("s=$s,a=$a,r=$r p", cmd.x3, cmd.y3)
+                            }
+                            NormalizedPathCommand.Close -> Unit
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun customOrganicPebbleRejectsNonFiniteAndOutOfRangeFractions() {
+        val invalidSpecs = listOf(
+            { CustomIconShapeSpec(baseMode = CustomShapeBaseMode.ORGANIC_PEBBLE, organicSquash = Float.NaN) },
+            { CustomIconShapeSpec(baseMode = CustomShapeBaseMode.ORGANIC_PEBBLE, organicSquash = -0.01f) },
+            { CustomIconShapeSpec(baseMode = CustomShapeBaseMode.ORGANIC_PEBBLE, organicAsymmetry = 1.01f) },
+            { CustomIconShapeSpec(baseMode = CustomShapeBaseMode.ORGANIC_PEBBLE, organicRotation = Float.POSITIVE_INFINITY) },
+            { CustomIconShapeSpec(baseMode = CustomShapeBaseMode.ORGANIC_PEBBLE, organicRotation = -0.05f) },
+        )
+        for (ctor in invalidSpecs) {
+            try {
+                ctor()
+                fail("Expected IllegalArgumentException for invalid organic pebble parameter")
+            } catch (_: IllegalArgumentException) {
+                // expected
+            }
+        }
+    }
+
+    private fun assertStrictlyInside(label: String, x: Float, y: Float) {
+        assertTrue("$label X must be strictly inside bounds (no flat clip), got $x", x in 0.004f..0.996f)
+        assertTrue("$label Y must be strictly inside bounds (no flat clip), got $y", y in 0.004f..0.996f)
+    }
+
     private fun assertInUnitSquare(label: String, x: Float, y: Float) {
         assertTrue("$label X must be finite and in [0..1], got $x", x.isFinite() && x in 0f..1f)
         assertTrue("$label Y must be finite and in [0..1], got $y", y.isFinite() && y in 0f..1f)

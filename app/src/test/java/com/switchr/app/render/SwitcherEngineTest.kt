@@ -11,6 +11,8 @@ import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.model.SwitcherMode
 import com.switchr.app.model.SwitcherRenderState
 import com.switchr.app.mru.AppSwitcherActionCoordinator
+import com.switchr.app.mru.MruEntry
+import com.switchr.app.mru.MruListCombiner
 import com.switchr.app.mru.MruRuntimeSnapshot
 import com.switchr.app.mru.SystemGlobalAction
 import com.switchr.app.privileged.AppLaunchStrategy
@@ -4633,5 +4635,235 @@ class SwitcherEngineTest {
         assertTrue("Secondary adjacent launch MUST be aborted from fullscreen without Shizuku", adjacentAppsLog.isEmpty())
         assertEquals("com.pair.one", coordPairRenderer.lastSplitUnsupportedItem?.packageName)
         assertEquals(listOf(AppProfileKey("com.pair.one", 0) to null), confirmedAttempts)
+    }
+
+    @Test
+    fun dualSplitScreenAwarenessPrioritizesThirdAppAcrossQuickFlipSlideSlidebarAndInstantFullscreenRecovery() = runTest(StandardTestDispatcher()) {
+        val appA = AppProfileKey("com.app.a", 0)
+        val appB = AppProfileKey("com.app.b", 0)
+        val appC = AppProfileKey("com.app.c", 0)
+        val appD = AppProfileKey("com.app.d", 0)
+        val itemA = item(appA.packageName, "App A", pinned = false, taskId = 1)
+        val itemBUnpinned = item(appB.packageName, "App B", pinned = false, taskId = 2)
+        val itemBPinned = item(appB.packageName, "App B", pinned = true, taskId = 2)
+        val itemC = item(appC.packageName, "App C", pinned = false, taskId = 3)
+        val itemD = item(appD.packageName, "App D", pinned = false, taskId = 4)
+        val pairAB = item(appA.packageName, "A + B", pinned = true, secondaryPkg = appB.packageName, taskId = 9)
+
+        val h = Harness()
+        val launchedTargets = mutableListOf<AppProfileKey>()
+        val splitDetailedEvents = mutableListOf<Triple<Boolean, AppProfileKey, AppProfileKey?>>()
+        val launchOrigins = mutableListOf<Triple<AppProfileKey, AppProfileKey?, Boolean>>()
+        var liveVisibleSplit: Set<AppProfileKey> = setOf(appA, appB)
+        var liveFgApp: AppProfileKey? = appA
+        var currentSnap = MruRuntimeSnapshot(
+            isHydrated = true,
+            currentExternalForegroundPackage = appA.packageName,
+            // Stale quickSwitchTarget pointing at already-visible appB!
+            quickSwitchTarget = itemBUnpinned,
+            mruHistory = listOf(
+                MruEntry(appA.packageName, lastActiveEpochMs = 4000L),
+                MruEntry(appB.packageName, lastActiveEpochMs = 3000L),
+                MruEntry(appC.packageName, lastActiveEpochMs = 2000L),
+                MruEntry(appD.packageName, lastActiveEpochMs = 1000L),
+            ),
+            leftSwitcherItems = listOf(itemBUnpinned, itemC, itemD, itemA),
+            rightSwitcherItems = listOf(itemBUnpinned, itemC, itemD, itemA),
+            visibleSplitForegroundApps = emptySet(),
+        )
+        val coordinator = SwitcherSessionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            renderer = h.renderer,
+            actionCoordinator = AppSwitcherActionCoordinator(
+                sessionId = 1L,
+                isSessionActive = { true },
+                globalActionPerformer = { true },
+                privilegedController = object : PrivilegedController {
+                    override val capabilityState = PrivilegedCapabilityState.ShizukuReady
+                    override val isForceCloseSupported = false
+                    override fun tryLaunchSingleAppSplitScreenPrivileged(
+                        targetPackageName: String,
+                        targetActivityName: String?,
+                        targetUserId: Int,
+                        originPackageName: String?,
+                        originUserId: Int,
+                        transitionMode: AppLaunchTransitionMode,
+                    ) = com.switchr.app.privileged.SingleAppPrivilegedSplitResult(
+                        targetResult = LaunchAppResult.Launched(true),
+                        splitConfirmed = true,
+                    )
+                    override fun launchApp(packageName: String) = launchApp(
+                        packageName,
+                        AppLaunchTransitionMode.SYSTEM_DEFAULT,
+                        AppProfileKey.PERSONAL_USER_ID,
+                        null,
+                    )
+                    override fun launchApp(packageName: String, transitionMode: AppLaunchTransitionMode) =
+                        launchApp(packageName, transitionMode, AppProfileKey.PERSONAL_USER_ID, null)
+                    override fun launchApp(
+                        packageName: String,
+                        transitionMode: AppLaunchTransitionMode,
+                        userId: Int,
+                        activityName: String?,
+                    ): LaunchAppResult {
+                        launchedTargets += AppProfileKey(packageName, userId)
+                        return LaunchAppResult.Launched(false)
+                    }
+                    override fun launchAppAdjacent(packageName: String) = LaunchAppResult.Launched(false)
+                    override fun launchAppAdjacent(packageName: String, transitionMode: AppLaunchTransitionMode) =
+                        LaunchAppResult.Launched(false)
+                    override fun launchAppAdjacent(
+                        packageName: String,
+                        transitionMode: AppLaunchTransitionMode,
+                        userId: Int,
+                        activityName: String?,
+                    ) = LaunchAppResult.Launched(false)
+                    override fun queryRunningPackages(): Set<String> = emptySet()
+                    override fun closeApp(packageName: String, taskId: Int?): CloseAppResult =
+                        CloseAppResult.UnsupportedInStandardMode(packageName)
+                },
+            ),
+            triggerRuntimeHub = h.triggerHub,
+            switcherRuntimeHub = h.switcherHub,
+            clock = h.clock,
+            timerScheduler = h.timers,
+            frameClockDriver = h.frames,
+            hapticPerformer = { h.haptics += it },
+            scrollerPort = h.scroller,
+            onDelegatedBack = { true },
+            mruSnapshotProvider = { currentSnap },
+            homePackagesProvider = { emptySet() },
+            liveForegroundAppProvider = { liveFgApp },
+            liveVisibleForegroundAppsProvider = { liveVisibleSplit },
+            onSplitScreenLaunchResultDetailed = { outcome, pri, _, orig ->
+                splitDetailedEvents += Triple(outcome.splitEntryConfirmed, pri, orig)
+            },
+            onLaunchAttemptConfirmedWithOriginApp = { pri, _, orig, _, confirmedSplit ->
+                launchOrigins += Triple(pri, orig, confirmedSplit)
+            },
+        )
+
+        val strip = ScreenRect(0, 500, 53, 1600)
+        // 1. QuickFlip (< 80ms) while {appA, appB} are visible -> must pick appC despite stale quickSwitchTarget=itemBUnpinned!
+        coordinator.onEdgeTouch(EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN, 10f, 1200f, 1000L, strip, emptyList(), pixel9Screen, pixel9Density)
+        coordinator.onEdgeTouch(EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE, dp(24f), 1200f, 1020L, strip, emptyList(), pixel9Screen, pixel9Density)
+        coordinator.onEdgeTouch(EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP, dp(40f), 1200f, 1045L, strip, emptyList(), pixel9Screen, pixel9Density)
+        assertEquals(listOf(appC), launchedTargets)
+        assertEquals(listOf(Triple(appC, appA, false)), launchOrigins)
+
+        // 2. Slide + Dwell -> Slidebar: starts on appC, dwells at origin -> Slidebar stays focused on appC with [C, D, A, B]
+        launchedTargets.clear()
+        h.renderer.dismiss()
+        coordinator.onEdgeTouch(EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN, 10f, 1200f, 2000L, strip, emptyList(), pixel9Screen, pixel9Density)
+        coordinator.onEdgeTouch(EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE, dp(120f), 1200f, 2100L, strip, emptyList(), pixel9Screen, pixel9Density)
+        assertEquals(appC, h.renderer.currentState.items[h.renderer.currentState.selectedIndex].primaryProfileKey)
+        assertEquals(listOf(appC, appD, appA, appB), h.renderer.currentState.items.map { it.primaryProfileKey })
+        coordinator.onEdgeTouch(EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE, dp(40f), 1200f, 2120L, strip, emptyList(), pixel9Screen, pixel9Density)
+        h.clock.nowMs = 2120L + 330L
+        h.timers.advanceAndFireDue(h.clock) { token, at -> coordinator.onTimerTick(token, at) }
+        assertEquals(SwitcherMode.SLIDEBAR, h.renderer.currentState.mode)
+        assertEquals(appC, h.renderer.currentState.items[h.renderer.currentState.selectedIndex].primaryProfileKey)
+        coordinator.onEdgeTouch(EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP, dp(40f), 1200f, 2460L, strip, emptyList(), pixel9Screen, pixel9Density)
+        coordinator.cancelAllActive()
+
+        // 3. Counterexample: immediate exit to Fullscreen appA BEFORE MruEngine republishes, when appB is UNPINNED
+        currentSnap = currentSnap.copy(
+            visibleSplitForegroundApps = setOf(appA, appB),
+            leftSwitcherItems = listOf(itemC, itemD, itemA, itemBUnpinned),
+            quickSwitchTarget = itemC,
+        )
+        liveVisibleSplit = emptySet()
+        liveFgApp = appA
+        launchedTargets.clear()
+        coordinator.onEdgeTouch(EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN, 10f, 1200f, 3000L, strip, emptyList(), pixel9Screen, pixel9Density)
+        coordinator.onEdgeTouch(EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE, dp(24f), 1200f, 3020L, strip, emptyList(), pixel9Screen, pixel9Density)
+        coordinator.onEdgeTouch(EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP, dp(40f), 1200f, 3045L, strip, emptyList(), pixel9Screen, pixel9Density)
+        assertEquals(listOf(appB), launchedTargets)
+
+        // 4. Counterexample: immediate exit to Fullscreen appA BEFORE MruEngine republishes, when appB IS PINNED (recovers pinned priority via mruHistory!)
+        currentSnap = MruRuntimeSnapshot(
+            isHydrated = true,
+            currentExternalForegroundPackage = appA.packageName,
+            quickSwitchTarget = itemC,
+            mruHistory = listOf(
+                MruEntry(appA.packageName, lastActiveEpochMs = 4000L),
+                MruEntry(appB.packageName, lastActiveEpochMs = 3000L),
+                MruEntry(appC.packageName, lastActiveEpochMs = 2000L),
+                MruEntry(appD.packageName, lastActiveEpochMs = 1000L),
+            ),
+            leftSwitcherItems = listOf(itemBPinned, itemC, itemD, itemA),
+            rightSwitcherItems = listOf(itemBPinned, itemC, itemD, itemA),
+            visibleSplitForegroundApps = setOf(appA, appB),
+        )
+        launchedTargets.clear()
+        coordinator.onEdgeTouch(EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN, 10f, 1200f, 4000L, strip, emptyList(), pixel9Screen, pixel9Density)
+        coordinator.onEdgeTouch(EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE, dp(24f), 1200f, 4020L, strip, emptyList(), pixel9Screen, pixel9Density)
+        coordinator.onEdgeTouch(EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP, dp(40f), 1200f, 4045L, strip, emptyList(), pixel9Screen, pixel9Density)
+        assertEquals(listOf(appB), launchedTargets)
+
+        // 5. Same visible AppPair(A+B) skipped when 3rd app exists, and <= 2 fallback selects B cleanly without -1
+        assertEquals(
+            1,
+            SwitcherStateMachine.resolveInitialSelectedIndex(
+                items = listOf(pairAB, itemC, itemA, itemBUnpinned),
+                originForegroundPackage = appA.packageName,
+                quickSwitchTarget = itemBUnpinned,
+                visibleForegroundApps = setOf(appA, appB),
+            ),
+        )
+        assertEquals(
+            0,
+            SwitcherStateMachine.resolveInitialSelectedIndex(
+                items = listOf(itemBUnpinned, itemA),
+                originForegroundPackage = appA.packageName,
+                quickSwitchTarget = itemBUnpinned,
+                visibleForegroundApps = setOf(appA, appB),
+            ),
+        )
+
+        // 6. Popover 3A Single-App Split from Slidebar reports (splitConfirmed=true, target, originApp) via detailed callback & confirmedSplit=true
+        splitDetailedEvents.clear()
+        launchOrigins.clear()
+        liveVisibleSplit = emptySet()
+        liveFgApp = appA
+        val singleSnap = MruRuntimeSnapshot(
+            isHydrated = true,
+            currentExternalForegroundPackage = appA.packageName,
+            quickSwitchTarget = itemC,
+            leftSwitcherItems = listOf(itemC, itemA),
+            rightSwitcherItems = listOf(itemC, itemA),
+        )
+        currentSnap = singleSnap
+        coordinator.onEdgeTouch(EdgeSide.LEFT, EdgeRole.SLIDEBAR, OverlayTouchListener.ACTION_DOWN, 10f, 1200f, 5000L, strip, emptyList(), pixel9Screen, pixel9Density)
+        coordinator.onEdgeTouch(EdgeSide.LEFT, EdgeRole.SLIDEBAR, OverlayTouchListener.ACTION_MOVE, 10f + dp(24f), 1200f, 5020L, strip, emptyList(), pixel9Screen, pixel9Density)
+        coordinator.onEdgeTouch(EdgeSide.LEFT, EdgeRole.SLIDEBAR, OverlayTouchListener.ACTION_UP, dp(200f), 1200f, 5040L, strip, emptyList(), pixel9Screen, pixel9Density)
+        val latchedItems = h.renderer.currentState.items
+        val sMetrics = SlidebarGeometryMath.computeMetrics(
+            EdgeSide.LEFT,
+            latchedItems,
+            1200f,
+            false,
+            pixel9Screen,
+            pixel9Density,
+            mruAnchorItemIndex = h.renderer.lastViewportState.mruAnchorItemIndex,
+            isLatched = true,
+        )
+        val capCx = (sMetrics.capsuleLeftPx + sMetrics.capsuleRightPx) * 0.5f
+        val item0Y = sMetrics.mruViewportTopPx + sMetrics.itemSlotHeightPx * 0.5f
+        val overlayListener = h.renderer.overlayTouchListener!!
+        assertTrue(overlayListener.onOverlayTouch(OverlayTouchListener.ACTION_DOWN, capCx, item0Y, 5100L))
+        h.clock.nowMs = 5100L + 420L
+        h.timers.advanceAndFireDue(h.clock) { token, at -> coordinator.onTimerTick(token, at) }
+        assertTrue(overlayListener.onOverlayTouch(OverlayTouchListener.ACTION_UP, capCx, item0Y, 5530L))
+        val popState = h.renderer.lastViewportState.popoverState!!
+        val popRect = SlidebarPopoverGeometryMath.computeRect(popState, pixel9Screen, pixel9Density)
+        val splitActionIdx = SlidebarPopoverAction.entries.indexOf(SlidebarPopoverAction.OPEN_SPLIT_SCREEN)
+        val splitCy = popRect.top + popRect.verticalPaddingPx + (splitActionIdx + 0.5f) * popRect.rowHeightPx
+        val popCx = (popRect.left + popRect.right) * 0.5f
+        assertTrue(overlayListener.onOverlayTouch(OverlayTouchListener.ACTION_DOWN, popCx, splitCy, 5580L))
+        assertTrue(overlayListener.onOverlayTouch(OverlayTouchListener.ACTION_UP, popCx, splitCy, 5600L))
+        assertEquals(listOf(Triple(true, appC, appA)), splitDetailedEvents)
+        assertEquals(listOf(Triple(appC, appA, true)), launchOrigins)
     }
 }

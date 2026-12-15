@@ -84,6 +84,7 @@ import com.switchr.app.trigger.OverlayApplyOutcome
 import com.switchr.app.trigger.OverlayStripPlatformBridge
 import com.switchr.app.trigger.PinnedSetBinding
 import com.switchr.app.trigger.ScreenRect
+import com.switchr.app.trigger.SplitScreenVisibleAppsTracker
 import com.switchr.app.trigger.SwipeTargetZone
 import com.switchr.app.trigger.VerticalHitZone
 import com.switchr.app.trigger.WindowEnvironmentSnapshot
@@ -2647,5 +2648,91 @@ class SwitchrAccessibilityServiceTest {
                 knownImePackages = imeSet,
             ),
         )
+    }
+
+    @Test
+    fun resolveServiceVisibleSplitAppsCoordinatesTrackerWindowLookupShizukuAndInstantCleanup() {
+        val portrait = ScreenRect(0, 0, 1080, 2424)
+        val ownPkg = "com.switchr.app"
+        val homePkgs = setOf("com.google.android.apps.nexuslauncher")
+        val nonApps = setOf(WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE, "com.google.android.inputmethod.latin")
+        val appA = AppProfileKey("com.app.a", 0)
+        val appB = AppProfileKey("com.app.b", 0)
+        val appC = AppProfileKey("com.app.c", 0)
+
+        val splitWindows = listOf(
+            ObservedWindow(10, WindowKind.APPLICATION, ScreenRect(0, 0, 1080, 1200), isActive = true),
+            ObservedWindow(11, WindowKind.APPLICATION, ScreenRect(0, 1224, 1080, 2424), isActive = false),
+        )
+        val singleWindow = listOf(ObservedWindow(10, WindowKind.APPLICATION, portrait, isActive = true))
+
+        val fgCoord = ForegroundResolutionCoordinator()
+        val tracker = SplitScreenVisibleAppsTracker()
+
+        // Single-App Split 3A confirmed -> O(1) resolution yields {A, B} even before windows map
+        tracker.onSplitPairConfirmed(appA, appB, nowUptimeMs = 1_000L)
+        val initialSplit = resolveServiceVisibleSplitApps(
+            tracker = tracker,
+            foregroundCoordinator = fgCoord,
+            screenBounds = portrait,
+            windows = splitWindows,
+            effectiveForegroundApp = appA,
+            shizukuVisibleApps = emptySet(),
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            knownNonAppPackages = nonApps,
+            knownValidForegroundPackages = null,
+            nowUptimeMs = 1_100L,
+        )
+        assertEquals(setOf(appA, appB), initialSplit)
+
+        // Panel replacement App_A -> App_C with stale window state & stale Shizuku snapshot -> returns {C, B}
+        fgCoord.onWindowStateChanged(
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 10,
+            eventPackageName = appA.packageName,
+            windows = splitWindows,
+            knownNonAppPackages = nonApps,
+            ownPackageName = ownPkg,
+            knownValidForegroundPackages = null,
+            homePackages = homePkgs,
+            nowUptimeMs = 1_200L,
+        )
+        tracker.onSingleAppLaunchedInContext(
+            target = appC,
+            replacedOrigin = appA,
+            isSplitScreenActive = true,
+            nowUptimeMs = 1_300L,
+        )
+        val replacedSplit = resolveServiceVisibleSplitApps(
+            tracker = tracker,
+            foregroundCoordinator = fgCoord,
+            screenBounds = portrait,
+            windows = splitWindows,
+            effectiveForegroundApp = appC,
+            shizukuVisibleApps = setOf(appA, appB),
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            knownNonAppPackages = nonApps,
+            knownValidForegroundPackages = null,
+            nowUptimeMs = 1_400L,
+        )
+        assertEquals(listOf(appC, appB), replacedSplit.toList())
+
+        // Leaving split screen immediately purges visible split set
+        val exitedSplit = resolveServiceVisibleSplitApps(
+            tracker = tracker,
+            foregroundCoordinator = fgCoord,
+            screenBounds = portrait,
+            windows = singleWindow,
+            effectiveForegroundApp = appC,
+            shizukuVisibleApps = setOf(appC, appB),
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            knownNonAppPackages = nonApps,
+            knownValidForegroundPackages = null,
+            nowUptimeMs = 1_500L,
+        )
+        assertTrue(exitedSplit.isEmpty())
     }
 }
