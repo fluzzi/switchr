@@ -59,9 +59,11 @@ import com.switchr.app.R
 import com.switchr.app.mru.MruRuntimeSnapshot
 import com.switchr.app.privileged.AppLaunchTransitionMode
 import com.switchr.app.privileged.PrivilegedCapabilityState
+import com.switchr.app.render.EdgeDiagonalAction
 import com.switchr.app.render.SlideVerticalAction
 import com.switchr.app.render.SlideVisualPreset
 import com.switchr.app.render.SwitcherConfig
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.isActive
@@ -497,6 +499,126 @@ fun SwitcherSettingsScreen(
                     HorizontalDivider()
 
                     Text(
+                        text = stringResource(R.string.switcher_diagonal_down_section),
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    SwitcherSwitchRow(
+                        label = stringResource(R.string.switcher_diagonal_down_toggle),
+                        checked = effectiveConfig.diagonalDownAction == EdgeDiagonalAction.BACK,
+                        onCheckedChange = { enabled ->
+                            commitDiscrete {
+                                it.copy(
+                                    diagonalDownAction = if (enabled) {
+                                        EdgeDiagonalAction.BACK
+                                    } else {
+                                        EdgeDiagonalAction.NONE
+                                    },
+                                )
+                            }
+                        },
+                    )
+                    Text(
+                        text = stringResource(R.string.switcher_diagonal_down_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    if (effectiveConfig.isDiagonalDownBackEnabled) {
+                        val minAngleInt = effectiveConfig.diagonalMinAngleDeg.roundToInt()
+                        Text(
+                            text = stringResource(R.string.switcher_diagonal_angle_label, minAngleInt),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        val anglePresets = listOf(
+                            30f to stringResource(R.string.switcher_diagonal_angle_wide),
+                            36f to stringResource(R.string.switcher_diagonal_angle_balanced),
+                            45f to stringResource(R.string.switcher_diagonal_angle_strict),
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            anglePresets.forEach { (deg, label) ->
+                                FilterChip(
+                                    selected = abs(effectiveConfig.diagonalMinAngleDeg - deg) < 0.5f,
+                                    onClick = {
+                                        commitDiscrete { it.copy(diagonalMinAngleDeg = deg) }
+                                    },
+                                    label = { Text(label) },
+                                )
+                            }
+                        }
+                        Slider(
+                            value = effectiveConfig.diagonalMinAngleDeg,
+                            onValueChange = { deg ->
+                                if (!deg.isFinite()) return@Slider
+                                val clamped = deg.coerceIn(
+                                    SwitcherConfig.MIN_DIAGONAL_MIN_ANGLE_DEG,
+                                    SwitcherConfig.MAX_DIAGONAL_MIN_ANGLE_DEG,
+                                )
+                                updateDraft { live -> live.copy(diagonalMinAngleDeg = clamped) }
+                            },
+                            onValueChangeFinished = { commitActiveDraft() },
+                            valueRange = SwitcherConfig.MIN_DIAGONAL_MIN_ANGLE_DEG..
+                                SwitcherConfig.MAX_DIAGONAL_MIN_ANGLE_DEG,
+                        )
+
+                        val diagDistInt = effectiveConfig.diagonalBackCommitDistanceDp.roundToInt()
+                        Text(
+                            text = stringResource(R.string.switcher_diagonal_distance_label, diagDistInt),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        val distancePresets = listOf(
+                            36f to stringResource(R.string.switcher_diagonal_distance_short),
+                            48f to stringResource(R.string.switcher_diagonal_distance_standard),
+                            64f to stringResource(R.string.switcher_diagonal_distance_long),
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            distancePresets.forEach { (distDp, label) ->
+                                FilterChip(
+                                    selected = abs(effectiveConfig.diagonalBackCommitDistanceDp - distDp) < 0.5f,
+                                    onClick = {
+                                        commitDiscrete { it.copy(diagonalBackCommitDistanceDp = distDp) }
+                                    },
+                                    label = { Text(label) },
+                                )
+                            }
+                        }
+                        Slider(
+                            value = effectiveConfig.diagonalBackCommitDistanceDp,
+                            onValueChange = { distDp ->
+                                if (!distDp.isFinite()) return@Slider
+                                val clamped = distDp.coerceIn(
+                                    SwitcherConfig.MIN_DIAGONAL_COMMIT_DISTANCE_DP,
+                                    SwitcherConfig.MAX_DIAGONAL_COMMIT_DISTANCE_DP,
+                                )
+                                updateDraft { live -> live.copy(diagonalBackCommitDistanceDp = clamped) }
+                            },
+                            onValueChangeFinished = { commitActiveDraft() },
+                            valueRange = SwitcherConfig.MIN_DIAGONAL_COMMIT_DISTANCE_DP..
+                                SwitcherConfig.MAX_DIAGONAL_COMMIT_DISTANCE_DP,
+                        )
+
+                        SwitcherSwitchRow(
+                            label = stringResource(R.string.switcher_diagonal_apply_slidebar_edge_toggle),
+                            checked = effectiveConfig.diagonalGestureApplyOnSlidebarEdge,
+                            onCheckedChange = { enabled ->
+                                commitDiscrete { it.copy(diagonalGestureApplyOnSlidebarEdge = enabled) }
+                            },
+                        )
+                        Text(
+                            text = stringResource(R.string.switcher_diagonal_apply_slidebar_edge_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    HorizontalDivider()
+
+                    Text(
                         text = stringResource(R.string.switcher_opposite_close_title),
                         style = MaterialTheme.typography.titleSmall,
                     )
@@ -567,6 +689,21 @@ fun SwitcherSettingsScreen(
                             SwitcherConfig.MAX_SLIDEBAR_DWELL_MS.toFloat(),
                     )
 
+                    SwitcherSwitchRow(
+                        label = stringResource(R.string.switcher_toggle_slidebar_open_expanded),
+                        checked = effectiveConfig.slidebarOpenDirectlyExpanded,
+                        onCheckedChange = { enabled ->
+                            if (enabled) {
+                                slidebarExpandedPreview = true
+                            }
+                            commitDiscrete { it.copy(slidebarOpenDirectlyExpanded = enabled) }
+                        },
+                    )
+                    Text(
+                        text = stringResource(R.string.switcher_slidebar_open_expanded_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                     SwitcherSwitchRow(
                         label = stringResource(R.string.switcher_toggle_home_button),
                         checked = effectiveConfig.slidebarHomeButtonEnabled,

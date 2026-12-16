@@ -3,8 +3,11 @@
 package com.switchr.app.render
 
 import android.view.Choreographer
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.mutablePreferencesOf
+import androidx.datastore.preferences.core.stringPreferencesKey
 import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.EdgeSide
 import com.switchr.app.model.SwitcherItemModel
@@ -26,6 +29,9 @@ import com.switchr.app.trigger.EdgeRole
 import com.switchr.app.trigger.EdgeTriggerRuntimeHub
 import com.switchr.app.trigger.ScreenRect
 import java.io.IOException
+import java.util.Locale
+import kotlin.math.cos
+import kotlin.math.sin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -148,6 +154,9 @@ class SwitcherEngineTest {
         val rollbacks = mutableListOf<Triple<String?, Boolean, Boolean>>()
         val liveSwitches = mutableListOf<SwitcherItemModel>()
         val telemetryEvents = mutableListOf<TelemetryCounterKind>()
+        val delegatedBackHistory = mutableListOf<DelegatedBackVisualState>()
+        val delegatedBackReturnHistory = mutableListOf<Float?>()
+        val orderedEvents = mutableListOf<String>()
 
         val renderer = NoOpSwitcherRenderer()
         val triggerHub = EdgeTriggerRuntimeHub().apply { onSessionConnected(1L) }
@@ -220,7 +229,10 @@ class SwitcherEngineTest {
             clock = clock,
             timerScheduler = timers,
             frameClockDriver = frames,
-            hapticPerformer = { cue -> haptics += cue },
+            hapticPerformer = { cue ->
+                orderedEvents += "HAPTIC:${cue.name}"
+                haptics += cue
+            },
             scrollerPort = scroller,
             isForceCloseSupported = { actionCoordinator.isForceCloseSupported },
             onRenderStateChanged = { state, viewport ->
@@ -239,17 +251,25 @@ class SwitcherEngineTest {
             onCommitAction = { action ->
                 commits += action
                 when (action) {
-                    is SwitcherCommitAction.QuickFlip -> actionCoordinator.switchToItem(action.targetItem)
+                    is SwitcherCommitAction.QuickFlip -> {
+                        orderedEvents += "COMMIT_QUICK_FLIP"
+                        actionCoordinator.switchToItem(action.targetItem)
+                    }
                     is SwitcherCommitAction.LaunchItem -> if (!action.alreadyLiveSwitched) {
+                        orderedEvents += "COMMIT_LAUNCH"
                         actionCoordinator.switchToItem(action.item)
                     }
                     is SwitcherCommitAction.CloseItem -> {
+                        orderedEvents += "COMMIT_CLOSE"
                         val res = actionCoordinator.closeItem(action.targetItem)
                         if (res is CloseAppResult.UnsupportedInStandardMode) {
                             renderer.triggerCloseUnsupportedFeedback(action.edge, action.targetItem)
                         }
                     }
-                    is SwitcherCommitAction.GlobalAction -> actionCoordinator.performSystemAction(action.action)
+                    is SwitcherCommitAction.GlobalAction -> {
+                        orderedEvents += "COMMIT_GLOBAL:${action.action.name}"
+                        actionCoordinator.performSystemAction(action.action)
+                    }
                     is SwitcherCommitAction.CloseSlidebarItem -> {
                         val res = actionCoordinator.closeItem(action.targetItem)
                         if (res is CloseAppResult.UnsupportedInStandardMode) {
@@ -286,6 +306,11 @@ class SwitcherEngineTest {
             onCloseUnsupportedFeedback = { edge, targetItem ->
                 closeUnsupportedEvents += edge to targetItem
                 renderer.triggerCloseUnsupportedFeedback(edge, targetItem)
+            },
+            onDelegatedBackVisualChanged = { visual, returnFrom ->
+                delegatedBackHistory += visual
+                delegatedBackReturnHistory += returnFrom
+                renderer.renderDelegatedBack(visual)
             },
         )
 
@@ -4073,11 +4098,12 @@ class SwitcherEngineTest {
         val snap = mruSnapshot(items, foreground = "com.app.item0", quickSwitchTarget = items[1])
         val liveCfg = SwitcherConfig(liveSwitchingEnabled = true, quickFlipEnabled = false)
 
-        // 1. Natural thumb drop (+110 dp & +150 dp from 1200f) stays NONE and commits App_1
+        // 1. Natural thumb drop (+110 dp & +150 dp from 1200f) after horizontal entry stays NONE and commits App_1
         val hDrop = Harness()
         hDrop.stateMachine.onEdgeTouchDown(
             EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 1000L, pixel9Screen, pixel9Density, snap, emptySet(), liveCfg,
         )
+        hDrop.stateMachine.onEdgeTouchMove(dp(120f), 1200f, 1010L)
         hDrop.stateMachine.onEdgeTouchMove(dp(120f), 1200f + dp(110f), 1020L)
         assertEquals(SlideVerticalAction.NONE, hDrop.viewportHistory.last().activeVerticalActionPreview)
         hDrop.stateMachine.onEdgeTouchMove(dp(120f), 1200f + dp(150f), 1040L)
@@ -4850,7 +4876,13 @@ class SwitcherEngineTest {
             isLatched = true,
         )
         val capCx = (sMetrics.capsuleLeftPx + sMetrics.capsuleRightPx) * 0.5f
-        val item0Y = sMetrics.mruViewportTopPx + sMetrics.itemSlotHeightPx * 0.5f
+        val anchorIdx = latchedItems.indexOfFirst { it.primaryProfileKey == appC }
+        assertTrue(anchorIdx >= 0)
+        val anchorDisplayPos = sMetrics.itemIndexToMruDisplayPos[anchorIdx]
+        assertTrue(anchorDisplayPos >= 0)
+        val item0Y = sMetrics.mruViewportTopPx +
+            (anchorDisplayPos + 0.5f) * sMetrics.itemSlotHeightPx -
+            h.renderer.lastViewportState.scrollOffsetPx
         val overlayListener = h.renderer.overlayTouchListener!!
         assertTrue(overlayListener.onOverlayTouch(OverlayTouchListener.ACTION_DOWN, capCx, item0Y, 5100L))
         h.clock.nowMs = 5100L + 420L
@@ -4865,5 +4897,871 @@ class SwitcherEngineTest {
         assertTrue(overlayListener.onOverlayTouch(OverlayTouchListener.ACTION_UP, popCx, splitCy, 5600L))
         assertEquals(listOf(Triple(true, appC, appA)), splitDetailedEvents)
         assertEquals(listOf(Triple(appC, appA, true)), launchOrigins)
+    }
+
+    @Test
+    fun tkt017DiagonalDownBackPolarClassificationQuickFlickAndLivenessCounterexamples() {
+        val items = sampleItems(5)
+        val snap = mruSnapshot(items, foreground = "com.app.item0", quickSwitchTarget = items[1])
+
+        // 1. Happy path LEFT & RIGHT via SwitcherSessionCoordinator: 48 deg pull >= 48 dp -> HIDDEN, tick strictly before BACK, spring return
+        for (edge in listOf(EdgeSide.LEFT, EdgeSide.RIGHT)) {
+            val h = Harness()
+            val coordRenderer = NoOpSwitcherRenderer()
+            val coord = SwitcherSessionCoordinator(
+                sessionId = 1L,
+                isSessionActive = { true },
+                renderer = coordRenderer,
+                actionCoordinator = h.actionCoordinator,
+                triggerRuntimeHub = h.triggerHub,
+                switcherRuntimeHub = h.switcherHub,
+                clock = h.clock,
+                timerScheduler = h.timers,
+                frameClockDriver = h.frames,
+                hapticPerformer = { cue ->
+                    h.orderedEvents += "HAPTIC:${cue.name}"
+                    h.haptics += cue
+                },
+                scrollerPort = h.scroller,
+                onDelegatedBack = { true },
+                mruSnapshotProvider = { snap },
+                homePackagesProvider = { emptySet() },
+            )
+            val cfg = SwitcherConfig(liveSwitchingEnabled = true, quickFlipEnabled = true)
+            coord.onSwitcherConfigUpdated(cfg)
+            val strip = if (edge == EdgeSide.LEFT) ScreenRect(0, 500, 53, 1800) else ScreenRect(1027, 500, 1080, 1800)
+            val startX = if (edge == EdgeSide.LEFT) 10f else 1070f
+            val dir = if (edge == EdgeSide.LEFT) 1f else -1f
+            val downY = 1200f
+
+            assertTrue(
+                coord.onEdgeTouch(
+                    edge, EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+                    startX, downY, 1000L, strip, emptyList(), pixel9Screen, pixel9Density,
+                ),
+            )
+            val rad48 = Math.toRadians(48.0)
+            // Step 1: R = 24 dp -> engages diagonal back keeping Slide HIDDEN (0 Live Switch, 0 QuickFlip)
+            val dx24 = dp(24f) * cos(rad48).toFloat()
+            val dy24 = dp(24f) * sin(rad48).toFloat()
+            coord.onEdgeTouch(
+                edge, EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+                startX + dir * dx24, downY + dy24, 1100L, strip, emptyList(), pixel9Screen, pixel9Density,
+            )
+            assertEquals(SwitcherMode.HIDDEN, coordRenderer.currentState.mode)
+            assertTrue(coordRenderer.lastDelegatedBackState.isActive)
+            assertFalse(coordRenderer.lastDelegatedBackState.isArmed)
+            assertTrue(coordRenderer.lastDelegatedBackState.progress in 0.25f..0.55f)
+            assertTrue(h.liveSwitches.isEmpty())
+
+            // Step 2: R = 52 dp -> progress == 1.0f, armed, single DELEGATED_BACK_TICK
+            val dx52 = dp(52f) * cos(rad48).toFloat()
+            val dy52 = dp(52f) * sin(rad48).toFloat()
+            coord.onEdgeTouch(
+                edge, EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+                startX + dir * dx52, downY + dy52, 1220L, strip, emptyList(), pixel9Screen, pixel9Density,
+            )
+            assertEquals(SwitcherMode.HIDDEN, coordRenderer.currentState.mode)
+            assertTrue(coordRenderer.lastDelegatedBackState.isActive)
+            assertTrue(coordRenderer.lastDelegatedBackState.isArmed)
+            assertEquals(1f, coordRenderer.lastDelegatedBackState.progress, 0.001f)
+            assertEquals(1, h.haptics.count { it == SwitcherHapticCue.DELEGATED_BACK_TICK })
+
+            // Step 3: Release -> BACK committed, telemetry incremented, 120 Hz return spring returns to 0f
+            coord.onEdgeTouch(
+                edge, EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP,
+                startX + dir * dx52, downY + dy52, 1260L, strip, emptyList(), pixel9Screen, pixel9Density,
+            )
+            assertEquals(listOf(SystemGlobalAction.BACK), h.globalActions)
+            assertTrue(h.quickFlips.isEmpty())
+            assertTrue(h.liveSwitches.isEmpty())
+            assertEquals(1, h.switcherHub.telemetryFlow.value.delegatedBackCommits)
+            assertEquals(0, h.switcherHub.telemetryFlow.value.delegatedBackCancels)
+            assertTrue(h.frames.isRunning)
+            h.frames.stepFrames(60, stepNanos = 8_333_333L)
+            assertFalse(h.frames.isRunning)
+            assertFalse(coordRenderer.lastDelegatedBackState.isActive)
+            assertEquals(0f, coordRenderer.lastDelegatedBackState.progress, 0.001f)
+        }
+
+        // 2. Quick Diagonal Flick (45 deg, 28 dp in 90 ms) AND 2-sample flick + short 23 dp counterexample
+        val hFlick = Harness()
+        val flickCfg = SwitcherConfig(quickFlipEnabled = true)
+        hFlick.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 1000L, pixel9Screen, pixel9Density, snap, emptySet(), flickCfg,
+        )
+        val dx20 = dp(20f)
+        hFlick.stateMachine.onEdgeTouchMove(10f + dx20, 1200f + dx20, 1045L) // R = 28.28 dp
+        hFlick.stateMachine.onEdgeTouchUp(10f + dx20, 1200f + dx20, 1090L)
+        assertEquals(listOf(SystemGlobalAction.BACK), hFlick.globalActions)
+        assertTrue(hFlick.quickFlips.isEmpty())
+        val tickPos = hFlick.orderedEvents.indexOf("HAPTIC:DELEGATED_BACK_TICK")
+        val commitPos = hFlick.orderedEvents.indexOf("COMMIT_GLOBAL:BACK")
+        assertTrue(tickPos >= 0 && commitPos > tickPos)
+
+        // 2-sample flick: short move R=10 dp -> UP at R=28.28 dp, 45 deg, 45 ms -> BACK with 0 QuickFlip
+        val h2Sample = Harness()
+        h2Sample.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 2000L, pixel9Screen, pixel9Density, snap, emptySet(), flickCfg,
+        )
+        h2Sample.stateMachine.onEdgeTouchMove(10f + dp(7f), 1200f + dp(7f), 2020L)
+        h2Sample.stateMachine.onEdgeTouchUp(10f + dp(20f), 1200f + dp(20f), 2045L)
+        assertEquals(listOf(SystemGlobalAction.BACK), h2Sample.globalActions)
+        assertTrue(h2Sample.quickFlips.isEmpty())
+        assertTrue(h2Sample.haptics.contains(SwitcherHapticCue.DELEGATED_BACK_TICK))
+
+        // Zero-move 2-sample flick: DOWN -> UP directly at (20 dp, 20 dp) in 45 ms -> BACK with 0 QuickFlip
+        val hZeroMove = Harness()
+        hZeroMove.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 2500L, pixel9Screen, pixel9Density, snap, emptySet(), flickCfg,
+        )
+        hZeroMove.stateMachine.onEdgeTouchUp(10f + dp(20f), 1200f + dp(20f), 2545L)
+        assertEquals(listOf(SystemGlobalAction.BACK), hZeroMove.globalActions)
+        assertTrue(hZeroMove.quickFlips.isEmpty())
+
+        // Counterexample short 2-sample diagonal (R=23 dp < 24 dp, theta=36 deg, inwardDx=18.6 dp >= 18 dp) -> cancels with 0 BACK and 0 QuickFlip
+        val hShort2Sample = Harness()
+        val r23 = dp(23f)
+        val rad36 = Math.toRadians(36.0)
+        hShort2Sample.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 3000L, pixel9Screen, pixel9Density, snap, emptySet(), flickCfg,
+        )
+        hShort2Sample.stateMachine.onEdgeTouchUp(
+            10f + r23 * cos(rad36).toFloat(),
+            1200f + r23 * sin(rad36).toFloat(),
+            3045L,
+        )
+        assertTrue(hShort2Sample.globalActions.isEmpty())
+        assertTrue(hShort2Sample.quickFlips.isEmpty())
+        assertEquals(SwitcherGesturePhase.IDLE, hShort2Sample.stateMachine.phase)
+
+        // 3. Liveness counterexample in R < 18 dp with dy > 2 dp: (16 dp, 4 dp) with 120 Hz jitter keeps single-shot timer & wakes at 81 ms
+        val hJitter = Harness()
+        hJitter.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 4000L, pixel9Screen, pixel9Density, snap, emptySet(), flickCfg,
+        )
+        hJitter.stateMachine.onEdgeTouchMove(10f + dp(16f), 1200f + dp(4f), 4020L)
+        assertEquals(SwitcherGesturePhase.EDGE_TRACKING, hJitter.stateMachine.phase)
+        assertEquals(4081L, hJitter.timers.scheduledTime(TimerToken.QUICK_FLIP_HOLD))
+        hJitter.stateMachine.onEdgeTouchMove(10f + dp(16.1f), 1200f + dp(4.1f), 4040L)
+        hJitter.stateMachine.onEdgeTouchMove(10f + dp(15.9f), 1200f + dp(3.9f), 4065L)
+        assertEquals(4081L, hJitter.timers.scheduledTime(TimerToken.QUICK_FLIP_HOLD))
+        assertEquals(SwitcherGesturePhase.EDGE_TRACKING, hJitter.stateMachine.phase)
+        hJitter.advanceTo(4081L)
+        assertEquals(SwitcherGesturePhase.SLIDE_ACTIVE, hJitter.stateMachine.phase)
+        assertEquals(SwitcherMode.SLIDE, hJitter.renderer.currentState.mode)
+        hJitter.stateMachine.onEdgeTouchCancel()
+
+        // Fast flick releasing at (19 dp, 4 dp) in < 80 ms still fires 1A QuickFlip
+        val hLowAngleFlip = Harness()
+        hLowAngleFlip.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 4500L, pixel9Screen, pixel9Density, snap, emptySet(), flickCfg,
+        )
+        hLowAngleFlip.stateMachine.onEdgeTouchMove(10f + dp(16f), 1200f + dp(4f), 4520L)
+        hLowAngleFlip.stateMachine.onEdgeTouchUp(10f + dp(19f), 1200f + dp(4f), 4560L)
+        assertEquals(1, hLowAngleFlip.quickFlips.size)
+        assertTrue(hLowAngleFlip.globalActions.isEmpty())
+
+        // 4. Steep valid diagonal 76 deg (70.53..82 deg): waits in HIDDEN at R=18..22 dp (< 6 dp inwardDx), latches at R=28 dp, arms at R=50 dp
+        val hSteep = Harness()
+        val rad76 = Math.toRadians(76.0)
+        hSteep.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 5000L, pixel9Screen, pixel9Density, snap, emptySet(), flickCfg,
+        )
+        for (rDp in listOf(18f, 22f)) {
+            hSteep.stateMachine.onEdgeTouchMove(
+                10f + dp(rDp) * cos(rad76).toFloat(),
+                1200f + dp(rDp) * sin(rad76).toFloat(),
+                5020L + rDp.toLong(),
+            )
+            assertEquals(SwitcherGesturePhase.EDGE_TRACKING, hSteep.stateMachine.phase)
+            assertEquals(SwitcherMode.HIDDEN, hSteep.renderer.currentState.mode)
+            assertFalse(hSteep.renderer.lastDelegatedBackState.isActive)
+        }
+        hSteep.stateMachine.onEdgeTouchMove(
+            10f + dp(28f) * cos(rad76).toFloat(),
+            1200f + dp(28f) * sin(rad76).toFloat(),
+            5060L,
+        )
+        assertTrue(hSteep.renderer.lastDelegatedBackState.isActive)
+        hSteep.stateMachine.onEdgeTouchMove(
+            10f + dp(50f) * cos(rad76).toFloat(),
+            1200f + dp(50f) * sin(rad76).toFloat(),
+            5180L,
+        )
+        assertTrue(hSteep.renderer.lastDelegatedBackState.isArmed)
+        assertEquals(1f, hSteep.renderer.lastDelegatedBackState.progress, 0.001f)
+        hSteep.stateMachine.onEdgeTouchUp(
+            10f + dp(50f) * cos(rad76).toFloat(),
+            1200f + dp(50f) * sin(rad76).toFloat(),
+            5200L,
+        )
+        assertEquals(listOf(SystemGlobalAction.BACK), hSteep.globalActions)
+
+        // 5. Counterexample horizontalTrackingLocked set with inwardDx < 14 dp for high theta_min (55 deg & 60 deg) -> no deadlock; L-turn down cancels
+        val hLock55 = Harness()
+        val rad46 = Math.toRadians(46.0)
+        hLock55.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 6000L, pixel9Screen, pixel9Density, snap, emptySet(),
+            SwitcherConfig(diagonalMinAngleDeg = 55f, quickFlipEnabled = false),
+        )
+        hLock55.stateMachine.onEdgeTouchMove(
+            10f + dp(19f) * cos(rad46).toFloat(),
+            1200f + dp(19f) * sin(rad46).toFloat(),
+            6020L,
+        )
+        assertEquals(SwitcherGesturePhase.EDGE_TRACKING, hLock55.stateMachine.phase)
+        hLock55.stateMachine.onEdgeTouchMove(
+            10f + dp(30f) * cos(rad46).toFloat(),
+            1200f + dp(30f) * sin(rad46).toFloat(),
+            6100L,
+        )
+        assertEquals(SwitcherGesturePhase.SLIDE_ACTIVE, hLock55.stateMachine.phase)
+        hLock55.stateMachine.onEdgeTouchCancel()
+
+        // High theta_min = 60f, theta = 56 deg (exceeds MAX_DRIFT_RATIO=1.35f, below 60 deg): R=25 dp (dx=13.98 dp) -> R=30 dp -> SLIDE_ACTIVE!
+        val hLock60 = Harness()
+        val rad56 = Math.toRadians(56.0)
+        hLock60.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 6500L, pixel9Screen, pixel9Density, snap, emptySet(),
+            SwitcherConfig(diagonalMinAngleDeg = 60f, quickFlipEnabled = false),
+        )
+        hLock60.stateMachine.onEdgeTouchMove(
+            10f + dp(25f) * cos(rad56).toFloat(),
+            1200f + dp(25f) * sin(rad56).toFloat(),
+            6520L,
+        )
+        assertEquals(SwitcherGesturePhase.EDGE_TRACKING, hLock60.stateMachine.phase)
+        hLock60.stateMachine.onEdgeTouchMove(
+            10f + dp(30f) * cos(rad56).toFloat(),
+            1200f + dp(30f) * sin(rad56).toFloat(),
+            6600L,
+        )
+        assertEquals(SwitcherGesturePhase.SLIDE_ACTIVE, hLock60.stateMachine.phase)
+        hLock60.stateMachine.onEdgeTouchCancel()
+
+        // L-turn down after horizontalTrackingLocked=true cancels cleanly instead of staying stuck
+        val hLTurn = Harness()
+        hLTurn.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 7000L, pixel9Screen, pixel9Density, snap, emptySet(),
+            SwitcherConfig(diagonalMinAngleDeg = 55f, quickFlipEnabled = false),
+        )
+        hLTurn.stateMachine.onEdgeTouchMove(
+            10f + dp(19f) * cos(rad46).toFloat(),
+            1200f + dp(19f) * sin(rad46).toFloat(),
+            7020L,
+        )
+        hLTurn.stateMachine.onEdgeTouchMove(10f + dp(13f), 1200f + dp(40f), 7050L)
+        assertEquals(SwitcherGesturePhase.IDLE, hLTurn.stateMachine.phase)
+    }
+
+    @Test
+    fun tkt017DiagonalDownBackCounterexamplesFlatteningHysteresisMicroBandClampingAnd1C() {
+        val items = sampleItems(5)
+        val snap = mruSnapshot(items, foreground = "com.app.item0", quickSwitchTarget = items[1])
+        val cfg = SwitcherConfig(liveSwitchingEnabled = true, quickFlipEnabled = true)
+
+        // 1. Flattening attenuation in Caso A: latch at (14 dp, 14 dp) -> flatten to (55 dp, 4 dp) -> progress drops to 0f, cancels with 0 BACK / 0 Slide
+        val hFlatten = Harness()
+        hFlatten.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 1000L, pixel9Screen, pixel9Density, snap, emptySet(), cfg,
+        )
+        hFlatten.stateMachine.onEdgeTouchMove(10f + dp(14f), 1200f + dp(14f), 1020L)
+        assertTrue(hFlatten.delegatedBackHistory.last().isActive)
+        hFlatten.stateMachine.onEdgeTouchMove(10f + dp(55f), 1200f + dp(4f), 1060L)
+        assertFalse(hFlatten.delegatedBackHistory.last().isArmed)
+        assertEquals(0f, hFlatten.delegatedBackHistory.last().progress, 0.001f)
+        hFlatten.stateMachine.onEdgeTouchUp(10f + dp(55f), 1200f + dp(4f), 1120L)
+        assertTrue(hFlatten.globalActions.isEmpty())
+        assertTrue(hFlatten.renderHistory.none { it.mode == SwitcherMode.SLIDE })
+        assertTrue(hFlatten.telemetryEvents.contains(TelemetryCounterKind.DIAGONAL_BACK_CANCEL))
+
+        // 2. Hysteresis < 72% beats Quick Flick window (<= 160 ms, >= 24 dp): arm at 52 dp (60 ms) -> retreat to 26 dp (120 ms) -> 0 BACK, cancel incremented
+        val hHyst = Harness()
+        val coordRenderer = NoOpSwitcherRenderer()
+        val coord = SwitcherSessionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            renderer = coordRenderer,
+            actionCoordinator = hHyst.actionCoordinator,
+            triggerRuntimeHub = hHyst.triggerHub,
+            switcherRuntimeHub = hHyst.switcherHub,
+            clock = hHyst.clock,
+            timerScheduler = hHyst.timers,
+            frameClockDriver = hHyst.frames,
+            hapticPerformer = { hHyst.haptics += it },
+            scrollerPort = hHyst.scroller,
+            onDelegatedBack = { true },
+            mruSnapshotProvider = { snap },
+            homePackagesProvider = { emptySet() },
+        )
+        coord.onSwitcherConfigUpdated(cfg)
+        val strip = ScreenRect(0, 500, 53, 1800)
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+            10f, 1200f, 2000L, strip, emptyList(), pixel9Screen, pixel9Density,
+        )
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            10f + dp(37f), 1200f + dp(37f), 2060L, strip, emptyList(), pixel9Screen, pixel9Density,
+        )
+        assertTrue(coordRenderer.lastDelegatedBackState.isArmed)
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            10f + dp(18.5f), 1200f + dp(18.5f), 2120L, strip, emptyList(), pixel9Screen, pixel9Density,
+        )
+        assertFalse(coordRenderer.lastDelegatedBackState.isArmed)
+        assertTrue(coordRenderer.lastDelegatedBackState.progress < SwitcherStateMachine.DIAGONAL_DISARM_HYSTERESIS_PROGRESS)
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP,
+            10f + dp(18.5f), 1200f + dp(18.5f), 2130L, strip, emptyList(), pixel9Screen, pixel9Density,
+        )
+        assertTrue(hHyst.globalActions.isEmpty())
+        assertEquals(0, hHyst.switcherHub.telemetryFlow.value.delegatedBackCommits)
+        assertEquals(1, hHyst.switcherHub.telemetryFlow.value.delegatedBackCancels)
+
+        // 3. Anti-scroll vertical filter (> 82 deg): (4 dp, 50 dp) cancels immediately at R >= 18 dp with 0 arrow, 0 Slide, 0 BACK
+        val hVert = Harness()
+        hVert.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 3000L, pixel9Screen, pixel9Density, snap, emptySet(), cfg,
+        )
+        hVert.stateMachine.onEdgeTouchMove(10f + dp(4f), 1200f + dp(50f), 3020L)
+        assertEquals(SwitcherGesturePhase.IDLE, hVert.stateMachine.phase)
+        assertTrue(hVert.delegatedBackHistory.isEmpty())
+        assertTrue(hVert.renderHistory.none { it.mode == SwitcherMode.SLIDE })
+        assertTrue(hVert.globalActions.isEmpty())
+
+        // 4. Micro-band (30..36 deg at R=20 dp, theta=33 deg): stays HIDDEN; curve to 40 deg -> Back; flatten to 25 deg -> Slide; pause > 81 ms -> Slide
+        val rad33 = Math.toRadians(33.0)
+        val rad40 = Math.toRadians(40.0)
+        val rad25 = Math.toRadians(25.0)
+
+        val hBandCurve = Harness()
+        hBandCurve.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 4000L, pixel9Screen, pixel9Density, snap, emptySet(), cfg,
+        )
+        hBandCurve.stateMachine.onEdgeTouchMove(
+            10f + dp(20f) * cos(rad33).toFloat(),
+            1200f + dp(20f) * sin(rad33).toFloat(),
+            4020L,
+        )
+        assertEquals(SwitcherGesturePhase.EDGE_TRACKING, hBandCurve.stateMachine.phase)
+        assertTrue(hBandCurve.delegatedBackHistory.isEmpty())
+        hBandCurve.stateMachine.onEdgeTouchMove(
+            10f + dp(26f) * cos(rad40).toFloat(),
+            1200f + dp(26f) * sin(rad40).toFloat(),
+            4050L,
+        )
+        assertTrue(hBandCurve.delegatedBackHistory.last().isActive)
+        hBandCurve.stateMachine.onEdgeTouchCancel()
+        assertTrue(hBandCurve.telemetryEvents.contains(TelemetryCounterKind.DIAGONAL_BACK_CANCEL))
+
+        val hBandFlat = Harness()
+        hBandFlat.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 4200L, pixel9Screen, pixel9Density, snap, emptySet(), cfg,
+        )
+        hBandFlat.stateMachine.onEdgeTouchMove(
+            10f + dp(20f) * cos(rad33).toFloat(),
+            1200f + dp(20f) * sin(rad33).toFloat(),
+            4220L,
+        )
+        hBandFlat.stateMachine.onEdgeTouchMove(
+            10f + dp(26f) * cos(rad25).toFloat(),
+            1200f + dp(26f) * sin(rad25).toFloat(),
+            4300L,
+        )
+        assertEquals(SwitcherGesturePhase.SLIDE_ACTIVE, hBandFlat.stateMachine.phase)
+        hBandFlat.stateMachine.onEdgeTouchCancel()
+
+        val hBandWait = Harness()
+        hBandWait.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 4500L, pixel9Screen, pixel9Density, snap, emptySet(), cfg,
+        )
+        hBandWait.stateMachine.onEdgeTouchMove(
+            10f + dp(20f) * cos(rad33).toFloat(),
+            1200f + dp(20f) * sin(rad33).toFloat(),
+            4520L,
+        )
+        hBandWait.advanceTo(4581L)
+        assertEquals(SwitcherGesturePhase.SLIDE_ACTIVE, hBandWait.stateMachine.phase)
+        hBandWait.stateMachine.onEdgeTouchCancel()
+
+        // 5. Bottom chin clamping: downRawY = bottom - 22 dp with diagonalBackCommitDistanceDp = 64f -> reaches 1.0f and executes BACK
+        val hBottom = Harness()
+        val downBottomY = pixel9Screen.bottom - dp(22f)
+        hBottom.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, downBottomY, 5000L, pixel9Screen, pixel9Density, snap, emptySet(),
+            cfg.copy(diagonalBackCommitDistanceDp = 64f),
+        )
+        hBottom.stateMachine.onEdgeTouchMove(10f + dp(14f), downBottomY + dp(14f), 5040L)
+        assertTrue(hBottom.delegatedBackHistory.last().isActive)
+        hBottom.stateMachine.onEdgeTouchMove(10f + dp(26f), downBottomY + dp(16f), 5100L)
+        assertEquals(1f, hBottom.delegatedBackHistory.last().progress, 0.001f)
+        assertTrue(hBottom.delegatedBackHistory.last().isArmed)
+        hBottom.stateMachine.onEdgeTouchUp(10f + dp(26f), downBottomY + dp(16f), 5120L)
+        assertEquals(listOf(SystemGlobalAction.BACK), hBottom.globalActions)
+
+        // 6. EdgeRole.SLIDEBAR 1C policy: false -> opens Slidebar (0 BACK); true -> executes BACK (0 Slidebar)
+        val rad50 = Math.toRadians(50.0)
+        val hBarDefault = Harness()
+        hBarDefault.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDEBAR, 10f, 1200f, 6000L, pixel9Screen, pixel9Density, snap, emptySet(),
+            cfg.copy(diagonalGestureApplyOnSlidebarEdge = false),
+        )
+        hBarDefault.stateMachine.onEdgeTouchMove(
+            10f + dp(35f) * cos(rad50).toFloat(),
+            1200f + dp(35f) * sin(rad50).toFloat(),
+            6040L,
+        )
+        assertEquals(SwitcherGesturePhase.SLIDEBAR_OPEN, hBarDefault.stateMachine.phase)
+        assertTrue(hBarDefault.globalActions.isEmpty())
+        hBarDefault.stateMachine.onEdgeTouchCancel()
+
+        val hBarOptIn = Harness()
+        hBarOptIn.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDEBAR, 10f, 1200f, 6500L, pixel9Screen, pixel9Density, snap, emptySet(),
+            cfg.copy(diagonalGestureApplyOnSlidebarEdge = true),
+        )
+        hBarOptIn.stateMachine.onEdgeTouchMove(
+            10f + dp(55f) * cos(rad50).toFloat(),
+            1200f + dp(55f) * sin(rad50).toFloat(),
+            6580L,
+        )
+        assertTrue(hBarOptIn.delegatedBackHistory.last().isArmed)
+        hBarOptIn.stateMachine.onEdgeTouchUp(
+            10f + dp(55f) * cos(rad50).toFloat(),
+            1200f + dp(55f) * sin(rad50).toFloat(),
+            6620L,
+        )
+        assertEquals(listOf(SystemGlobalAction.BACK), hBarOptIn.globalActions)
+        assertTrue(hBarOptIn.renderHistory.none { it.mode == SwitcherMode.SLIDEBAR })
+
+        // 7. Zero regressions: horizontal QuickFlip, Slide natural thumb drop, and Swipe Down HOME (+154 dp) after SLIDE_ACTIVE
+        val hReg = Harness()
+        hReg.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 400f, 7000L, pixel9Screen, pixel9Density, snap, emptySet(),
+            cfg.copy(quickFlipEnabled = false),
+        )
+        hReg.stateMachine.onEdgeTouchMove(dp(120f), 400f, 7020L)
+        hReg.stateMachine.onEdgeTouchMove(dp(120f), 400f + dp(154f), 7060L)
+        hReg.stateMachine.onEdgeTouchUp(dp(120f), 400f + dp(154f), 7080L)
+        assertEquals(listOf(SystemGlobalAction.HOME), hReg.globalActions)
+    }
+
+    @Test
+    fun tkt017DirectExpandedLatchedSlidebarAndEdgeTouchStreamIsolation() {
+        val items = sampleItems(20, pinnedCount = 2)
+        val snap = mruSnapshot(items, foreground = "com.app.item0", quickSwitchTarget = items[2])
+        val directCfg = SwitcherConfig(
+            slidebarOpenDirectlyExpanded = true,
+            liveSwitchingEnabled = true,
+            quickFlipEnabled = false,
+            slidebarQuickSearchEnabled = true,
+        )
+
+        // 1. Coordinator end-to-end via EDGE_DWELL (320 ms): enters SLIDEBAR latched directly (216 dp, TOUCH_INTERACTIVE) and ignores remaining opening finger stream
+        val h = Harness()
+        val coordRenderer = NoOpSwitcherRenderer()
+        val coord = SwitcherSessionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            renderer = coordRenderer,
+            actionCoordinator = h.actionCoordinator,
+            triggerRuntimeHub = h.triggerHub,
+            switcherRuntimeHub = h.switcherHub,
+            clock = h.clock,
+            timerScheduler = h.timers,
+            frameClockDriver = h.frames,
+            hapticPerformer = { h.haptics += it },
+            scrollerPort = h.scroller,
+            onDelegatedBack = { true },
+            mruSnapshotProvider = { snap },
+            homePackagesProvider = { emptySet() },
+        )
+        coord.onSwitcherConfigUpdated(directCfg)
+        val strip = ScreenRect(0, 500, 53, 1800)
+
+        assertTrue(
+            coord.onEdgeTouch(
+                EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+                10f, 1200f, 1000L, strip, emptyList(), pixel9Screen, pixel9Density,
+            ),
+        )
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            dp(120f), 1200f, 1020L, strip, emptyList(), pixel9Screen, pixel9Density,
+        )
+        // Return to origin wall and complete dwell -> opens latched directly!
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            dp(70f), 1200f, 1040L, strip, emptyList(), pixel9Screen, pixel9Density,
+        )
+        h.clock.nowMs = 1040L + SwitcherStateMachine.DWELL_COMPLETE_MS
+        h.timers.advanceAndFireDue(h.clock) { token, at -> coord.onTimerTick(token, at) }
+
+        assertEquals(SwitcherMode.SLIDEBAR, coordRenderer.currentState.mode)
+        assertTrue(coordRenderer.lastViewportState.isLatchedInteractive)
+        assertTrue(coordRenderer.isOverlayInteractive)
+        assertEquals(
+            OverlayWindowFocusMode.TOUCH_INTERACTIVE,
+            deriveOverlayWindowFocusMode(coordRenderer.currentState, coordRenderer.lastViewportState),
+        )
+        assertEquals(
+            dp(SlidebarGeometryMath.LATCHED_CAPSULE_WIDTH_DP),
+            coordRenderer.lastViewportState.capsuleRightPx - coordRenderer.lastViewportState.capsuleLeftPx,
+            0.5f,
+        )
+        assertFalse(h.timers.isScheduled(TimerToken.LIVE_SWITCH_DEBOUNCE))
+
+        val selBeforeDrag = coordRenderer.currentState.selectedIndex
+        val scrollBeforeDrag = coordRenderer.lastViewportState.scrollOffsetPx
+
+        // Remaining finger drags +300 px into bottom auto-scroll zone and lifts -> ZERO auto-scroll, ZERO selection change, ZERO launch, bar stays open
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            dp(70f), 1200f + 300f, 1400L, strip, emptyList(), pixel9Screen, pixel9Density,
+        )
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP,
+            dp(70f), 1200f + 300f, 1430L, strip, emptyList(), pixel9Screen, pixel9Density,
+        )
+        assertEquals(SwitcherMode.SLIDEBAR, coordRenderer.currentState.mode)
+        assertTrue(coordRenderer.lastViewportState.isLatchedInteractive)
+        assertEquals(selBeforeDrag, coordRenderer.currentState.selectedIndex)
+        assertEquals(scrollBeforeDrag, coordRenderer.lastViewportState.scrollOffsetPx, 0.001f)
+        assertFalse(h.frames.isRunning)
+        assertTrue(h.launchedApps.isEmpty())
+
+        // Latched interactions: onOverlayBackPressed closes cleanly
+        assertTrue(coord.onOverlayBackPressed())
+        assertEquals(SwitcherMode.HIDDEN, coordRenderer.currentState.mode)
+        assertFalse(coordRenderer.isOverlayInteractive)
+
+        // 2. Direct opening via EdgeRole.SLIDEBAR + multi-touch interleaving counterexample:
+        //    Second finger dismisses Slidebar BEFORE opening finger lifts -> late ACTION_MOVE / ACTION_UP of opening finger do nothing!
+        h.launchedApps.clear()
+        h.liveSwitches.clear()
+        assertTrue(
+            coord.onEdgeTouch(
+                EdgeSide.LEFT, EdgeRole.SLIDEBAR, OverlayTouchListener.ACTION_DOWN,
+                10f, 1200f, 2000L, strip, emptyList(), pixel9Screen, pixel9Density,
+            ),
+        )
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, EdgeRole.SLIDEBAR, OverlayTouchListener.ACTION_MOVE,
+            10f + dp(20f), 1200f, 2020L, strip, emptyList(), pixel9Screen, pixel9Density,
+        )
+        assertEquals(SwitcherMode.SLIDEBAR, coordRenderer.currentState.mode)
+        assertTrue(coordRenderer.lastViewportState.isLatchedInteractive)
+
+        val vp2 = coordRenderer.lastViewportState
+        val listener = coordRenderer.overlayTouchListener!!
+        // Tap outside capsule with second finger BEFORE opening finger sends ACTION_UP
+        assertTrue(listener.onOverlayTouch(OverlayTouchListener.ACTION_DOWN, dp(300f), 1200f, 2040L))
+        assertEquals(SwitcherMode.HIDDEN, coordRenderer.currentState.mode)
+        assertFalse(coord.isGestureActive)
+        assertFalse(coordRenderer.isOverlayInteractive)
+
+        // Now late ACTION_MOVE and ACTION_UP from the original opening finger arrive -> discarded cleanly!
+        assertTrue(
+            coord.onEdgeTouch(
+                EdgeSide.LEFT, EdgeRole.SLIDEBAR, OverlayTouchListener.ACTION_MOVE,
+                10f + dp(40f), 1400f, 2060L, strip, emptyList(), pixel9Screen, pixel9Density,
+            ),
+        )
+        assertTrue(
+            coord.onEdgeTouch(
+                EdgeSide.LEFT, EdgeRole.SLIDEBAR, OverlayTouchListener.ACTION_UP,
+                10f + dp(40f), 1400f, 2080L, strip, emptyList(), pixel9Screen, pixel9Density,
+            ),
+        )
+        assertEquals(SwitcherMode.HIDDEN, coordRenderer.currentState.mode)
+        assertTrue(h.launchedApps.isEmpty())
+
+        // Fresh subsequent touch opens normally and allows tap Home / Popover 3A / Quick Search 3C
+        assertTrue(
+            coord.onEdgeTouch(
+                EdgeSide.LEFT, EdgeRole.SLIDEBAR, OverlayTouchListener.ACTION_DOWN,
+                10f, 1200f, 3000L, strip, emptyList(), pixel9Screen, pixel9Density,
+            ),
+        )
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, EdgeRole.SLIDEBAR, OverlayTouchListener.ACTION_MOVE,
+            10f + dp(20f), 1200f, 3020L, strip, emptyList(), pixel9Screen, pixel9Density,
+        )
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, EdgeRole.SLIDEBAR, OverlayTouchListener.ACTION_UP,
+            10f + dp(20f), 1200f, 3040L, strip, emptyList(), pixel9Screen, pixel9Density,
+        )
+        assertTrue(coordRenderer.lastViewportState.isLatchedInteractive)
+        val capCx = (vp2.capsuleLeftPx + vp2.capsuleRightPx) * 0.5f
+        val homeY = vp2.capsuleBottomPx - dp(10f)
+        assertTrue(listener.onOverlayTouch(OverlayTouchListener.ACTION_DOWN, capCx, homeY, 3100L))
+        assertTrue(listener.onOverlayTouch(OverlayTouchListener.ACTION_UP, capCx, homeY, 3120L))
+        assertEquals(listOf(SystemGlobalAction.HOME), h.globalActions)
+    }
+
+    @Test
+    fun tkt017ContinuousSlidebarAnchorAlignmentAntiPhantomAutoScrollAndCodecRollback() = runTest {
+        // 1. Finger anchor alignment in both long list (25 items, maxScrollPx > 0) and short list (5 items, maxScrollPx == 0),
+        //    plus bottomUpOrder = false/true, plus EDGE_DWELL where openRawY != downRawY!
+        val longItems = sampleItems(25, pinnedCount = 3)
+        val shortItems = sampleItems(5, pinnedCount = 1)
+        val scrollerPort = DeterministicInertialScroller(FakeClock(1000L))
+        val scrollEngine = SlidebarScrollEngine(scrollerPort)
+
+        for (bottomUp in listOf(false, true)) {
+            for (items in listOf(longItems, shortItems)) {
+                val baseM = SlidebarGeometryMath.computeMetrics(
+                    edge = EdgeSide.LEFT,
+                    items = items,
+                    anchorY = 1200f,
+                    bottomUpOrder = bottomUp,
+                    screenBounds = pixel9Screen,
+                    density = pixel9Density,
+                    mruAnchorItemIndex = if (items === longItems) 5 else 2,
+                )
+                val probeYs = listOf(
+                    baseM.mruViewportTopPx + dp(24f),
+                    (baseM.mruViewportTopPx + baseM.mruViewportBottomPx) * 0.5f,
+                    baseM.mruViewportBottomPx - dp(24f),
+                )
+                val anchorIdx = if (items === longItems) 5 else 2
+                for (openY in probeYs) {
+                    scrollEngine.recomputeLayout(
+                        edge = EdgeSide.LEFT,
+                        items = items,
+                        anchorY = openY,
+                        bottomUpOrder = bottomUp,
+                        screenBounds = pixel9Screen,
+                        density = pixel9Density,
+                        resetScroll = true,
+                        mruAnchorItemIndex = anchorIdx,
+                    )
+                    val hit = scrollEngine.hitTestContinuous(openY)
+                    assertEquals(
+                        "Expected MRU anchor under finger at openY=$openY (mruCount=${baseM.mruCount}, bottomUp=$bottomUp)",
+                        anchorIdx,
+                        hit.selectedIndex,
+                    )
+                }
+            }
+        }
+
+        // EDGE_DWELL where openRawY != downRawY: down at 1200f, dwell at mruViewportTopPx + 24 dp -> renderState.anchorY == openRawY & aligned under finger
+        val longSnap = mruSnapshot(longItems, foreground = "com.app.item0", quickSwitchTarget = longItems[5])
+        val baseLongM = SlidebarGeometryMath.computeMetrics(
+            EdgeSide.LEFT, longItems, 1200f, false, pixel9Screen, pixel9Density, mruAnchorItemIndex = 5,
+        )
+        val dwellOpenY = baseLongM.mruViewportTopPx + dp(24f)
+        val hDwell = Harness()
+        hDwell.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDE, 10f, 1200f, 1000L, pixel9Screen, pixel9Density, longSnap, emptySet(),
+            SwitcherConfig(quickFlipEnabled = false),
+        )
+        hDwell.stateMachine.onEdgeTouchMove(dp(110f), 1200f, 1020L)
+        hDwell.stateMachine.onEdgeTouchMove(dp(70f), 1200f, 1040L)
+        hDwell.stateMachine.onEdgeTouchMove(dp(70f), dwellOpenY, 1060L)
+        hDwell.advanceTo(1060L + SwitcherStateMachine.DWELL_COMPLETE_MS)
+        assertEquals(SwitcherGesturePhase.SLIDEBAR_OPEN, hDwell.stateMachine.phase)
+        assertEquals(dwellOpenY, hDwell.renderer.currentState.anchorY, 0.01f)
+        assertEquals(5, hDwell.stateMachine.selectedIndex)
+        val verifyEngine = SlidebarScrollEngine(DeterministicInertialScroller(FakeClock(1000L)))
+        verifyEngine.recomputeLayout(
+            EdgeSide.LEFT, longItems, hDwell.renderer.currentState.anchorY, false, pixel9Screen, pixel9Density,
+            resetScroll = true, mruAnchorItemIndex = hDwell.viewportHistory.last().mruAnchorItemIndex,
+        )
+        assertEquals(5, verifyEngine.hitTestContinuous(dwellOpenY).selectedIndex)
+        hDwell.stateMachine.onEdgeTouchCancel()
+
+        // 2. Anti-phantom auto-scroll inside top & bottom zones
+        val zonePx = minOf(
+            SlidebarGeometryMath.AUTO_SCROLL_EDGE_ZONE_DP * pixel9Density,
+            baseLongM.mruViewportHeightPx * 0.35f,
+        )
+        val topZoneEnd = baseLongM.mruViewportTopPx + zonePx
+        val bottomZoneStart = baseLongM.mruViewportBottomPx - zonePx
+
+        // Top zone entry at mruViewportTopPx + 20 dp
+        val topEntryY = baseLongM.mruViewportTopPx + dp(20f)
+        val hTopGuard = Harness()
+        hTopGuard.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDEBAR, 10f, topEntryY, 2000L, pixel9Screen, pixel9Density, longSnap, emptySet(),
+            SwitcherConfig(),
+        )
+        hTopGuard.stateMachine.onEdgeTouchMove(10f + dp(24f), topEntryY, 2020L)
+        val selAtTopEntry = hTopGuard.stateMachine.selectedIndex
+        // Micro-moves < 16 dp -> 0 auto-scroll, selection intact
+        hTopGuard.stateMachine.onEdgeTouchMove(10f + dp(24f), topEntryY - dp(10f), 2040L)
+        assertFalse(hTopGuard.frames.isRunning)
+        assertEquals(selAtTopEntry, hTopGuard.stateMachine.selectedIndex)
+        // Drag DOWN +20 dp (still < topZoneEnd = 48 dp) -> updates selection WITHOUT upward auto-scroll
+        hTopGuard.stateMachine.onEdgeTouchMove(10f + dp(24f), topEntryY + dp(20f), 2060L)
+        assertFalse(hTopGuard.frames.isRunning)
+        // Exit >= topZoneEnd, then return < topZoneEnd -> activates upward auto-scroll!
+        hTopGuard.stateMachine.onEdgeTouchMove(10f + dp(24f), topZoneEnd + dp(6f), 2080L)
+        assertFalse(hTopGuard.frames.isRunning)
+        hTopGuard.stateMachine.onEdgeTouchMove(10f + dp(24f), topEntryY, 2100L)
+        assertTrue(hTopGuard.frames.isRunning)
+        hTopGuard.stateMachine.onEdgeTouchCancel()
+
+        // Push UP >= 16 dp from mruViewportTopPx + 30 dp -> unlocks suppressTopAutoScrollOnEntry
+        val topPushEntryY = baseLongM.mruViewportTopPx + dp(30f)
+        val hTopPush = Harness()
+        hTopPush.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDEBAR, 10f, topPushEntryY, 2200L, pixel9Screen, pixel9Density, longSnap, emptySet(),
+            SwitcherConfig(),
+        )
+        hTopPush.stateMachine.onEdgeTouchMove(10f + dp(24f), topPushEntryY, 2220L)
+        hTopPush.stateMachine.onEdgeTouchMove(10f + dp(24f), topPushEntryY - dp(18f), 2240L)
+        assertTrue(hTopPush.frames.isRunning)
+        hTopPush.stateMachine.onEdgeTouchCancel()
+
+        // Symmetric bottom zone entry at mruViewportBottomPx - 20 dp
+        val botEntryY = baseLongM.mruViewportBottomPx - dp(20f)
+        val hBotGuard = Harness()
+        hBotGuard.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDEBAR, 10f, botEntryY, 3000L, pixel9Screen, pixel9Density, longSnap, emptySet(),
+            SwitcherConfig(),
+        )
+        hBotGuard.stateMachine.onEdgeTouchMove(10f + dp(24f), botEntryY, 3020L)
+        hBotGuard.stateMachine.onEdgeTouchMove(10f + dp(24f), botEntryY - dp(20f), 3040L) // up 20 dp, still > bottomZoneStart
+        assertFalse(hBotGuard.frames.isRunning)
+        hBotGuard.stateMachine.onEdgeTouchMove(10f + dp(24f), bottomZoneStart - dp(6f), 3060L)
+        assertFalse(hBotGuard.frames.isRunning)
+        hBotGuard.stateMachine.onEdgeTouchMove(10f + dp(24f), botEntryY, 3080L)
+        assertTrue(hBotGuard.frames.isRunning)
+        hBotGuard.stateMachine.onEdgeTouchCancel()
+
+        // 3. Out-of-viewport unlock counterexample: slidebarAnchorRawY > mruViewportBottomPx (on 58 dp Home footer)
+        val homeAnchorY = baseLongM.homeFooterTopPx + dp(20f)
+        assertTrue(homeAnchorY > baseLongM.mruViewportBottomPx)
+
+        // Direct SlidebarScrollEngine check + StateMachine integration:
+        val outEngine = SlidebarScrollEngine(DeterministicInertialScroller(FakeClock(1000L)))
+        outEngine.recomputeLayout(
+            EdgeSide.LEFT, longItems, homeAnchorY, false, pixel9Screen, pixel9Density,
+            resetScroll = true, mruAnchorItemIndex = 5,
+        )
+        assertTrue(outEngine.suppressBottomAutoScrollOnEntry)
+        val scrollStart = outEngine.scrollOffsetPx
+        // Scrub up into last MRU slot (bottomZoneStart < rawY < mruViewportBottomPx) -> stays suppressed, 0f velocity
+        outEngine.updateAutoScrollVelocity(baseLongM.mruViewportBottomPx - dp(10f))
+        assertTrue(outEngine.suppressBottomAutoScrollOnEntry)
+        assertEquals(0f, outEngine.autoScrollVelocityPxPerSec, 0.001f)
+        // Push >= 16 dp further down relative to homeAnchorY -> unlocks and runs downward auto-scroll toward maxScrollPx
+        outEngine.updateAutoScrollVelocity(homeAnchorY + dp(20f))
+        assertFalse(outEngine.suppressBottomAutoScrollOnEntry)
+        assertTrue(outEngine.autoScrollVelocityPxPerSec > 0f)
+        outEngine.stepFrame(32_000_000L)
+        assertTrue(outEngine.scrollOffsetPx > scrollStart)
+
+        // Same out-of-viewport flow through SwitcherStateMachine
+        val hHomeEntry = Harness()
+        hHomeEntry.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDEBAR, 10f, homeAnchorY, 4000L, pixel9Screen, pixel9Density, longSnap, emptySet(),
+            SwitcherConfig(),
+        )
+        hHomeEntry.stateMachine.onEdgeTouchMove(10f + dp(24f), homeAnchorY, 4020L)
+        val startScrollHm = hHomeEntry.viewportHistory.last().scrollOffsetPx
+        hHomeEntry.stateMachine.onEdgeTouchMove(10f + dp(24f), homeAnchorY + dp(8f), 4040L) // < 16 dp slop
+        assertFalse(hHomeEntry.frames.isRunning)
+        hHomeEntry.stateMachine.onEdgeTouchMove(10f + dp(24f), baseLongM.mruViewportBottomPx - dp(10f), 4060L)
+        assertFalse(hHomeEntry.frames.isRunning)
+        // Re-open and push >= 16 dp below homeAnchorY -> advances scrollOffsetPx toward maxScrollPx
+        hHomeEntry.stateMachine.onEdgeTouchCancel()
+        hHomeEntry.stateMachine.onEdgeTouchDown(
+            EdgeSide.LEFT, EdgeRole.SLIDEBAR, 10f, homeAnchorY, 4200L, pixel9Screen, pixel9Density, longSnap, emptySet(),
+            SwitcherConfig(),
+        )
+        hHomeEntry.stateMachine.onEdgeTouchMove(10f + dp(24f), homeAnchorY, 4220L)
+        hHomeEntry.stateMachine.onEdgeTouchMove(10f + dp(24f), homeAnchorY + dp(20f), 4240L)
+        assertTrue(hHomeEntry.frames.isRunning)
+        hHomeEntry.frames.stepFrames(10, stepNanos = 16_000_000L)
+        assertTrue(hHomeEntry.viewportHistory.last().scrollOffsetPx > startScrollHm)
+        hHomeEntry.stateMachine.onEdgeTouchCancel()
+
+        // 4. DataStore Codec roundtrip, corrupt clamping, Turkish locale, and SwitcherConfigRepository rollback on IOException
+        val customCfg = SwitcherConfig(
+            diagonalDownAction = EdgeDiagonalAction.NONE,
+            diagonalMinAngleDeg = 44f,
+            diagonalBackCommitDistanceDp = 62f,
+            diagonalGestureApplyOnSlidebarEdge = true,
+            slidebarOpenDirectlyExpanded = true,
+        )
+        val encodedPrefs = emptyPreferences().toMutablePreferences()
+        SwitcherPreferencesCodec.writeConfig(encodedPrefs, customCfg)
+        val decodedCustom = SwitcherPreferencesCodec.decodeConfig(encodedPrefs)
+        assertEquals(customCfg, decodedCustom)
+
+        val previousLocale = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.forLanguageTag("tr"))
+            val corruptPrefs = mutablePreferencesOf(
+                SwitcherPreferencesCodec.KEY_DIAGONAL_DOWN_ACTION to "none",
+                SwitcherPreferencesCodec.KEY_DIAGONAL_MIN_ANGLE_DEG to 10f,
+                SwitcherPreferencesCodec.KEY_DIAGONAL_BACK_COMMIT_DISTANCE_DP to 120f,
+                SwitcherPreferencesCodec.KEY_DIAGONAL_APPLY_ON_SLIDEBAR_EDGE to true,
+                SwitcherPreferencesCodec.KEY_SLIDEBAR_OPEN_DIRECTLY_EXPANDED to true,
+            )
+            val clampedLowHigh = SwitcherPreferencesCodec.decodeConfig(corruptPrefs)
+            assertEquals(EdgeDiagonalAction.NONE, clampedLowHigh.diagonalDownAction)
+            assertEquals(SwitcherConfig.MIN_DIAGONAL_MIN_ANGLE_DEG, clampedLowHigh.diagonalMinAngleDeg, 0.0001f)
+            assertEquals(
+                SwitcherConfig.MAX_DIAGONAL_COMMIT_DISTANCE_DP,
+                clampedLowHigh.diagonalBackCommitDistanceDp,
+                0.0001f,
+            )
+            assertTrue(clampedLowHigh.diagonalGestureApplyOnSlidebarEdge)
+            assertTrue(clampedLowHigh.slidebarOpenDirectlyExpanded)
+        } finally {
+            Locale.setDefault(previousLocale)
+        }
+
+        val nanAndUnknownPrefs = mutablePreferencesOf(
+            stringPreferencesKey("diagonal_down_action_v1") to "FUTURE_ACTION_V9",
+            floatPreferencesKey("diagonal_min_angle_deg_v1") to Float.NaN,
+            floatPreferencesKey("diagonal_back_commit_distance_dp_v1") to Float.POSITIVE_INFINITY,
+        )
+        val safeFallback = SwitcherPreferencesCodec.decodeConfig(nanAndUnknownPrefs)
+        assertEquals(EdgeDiagonalAction.BACK, safeFallback.diagonalDownAction)
+        assertEquals(SwitcherConfig.DEFAULT_DIAGONAL_MIN_ANGLE_DEG, safeFallback.diagonalMinAngleDeg, 0.0001f)
+        assertEquals(
+            SwitcherConfig.DEFAULT_DIAGONAL_COMMIT_DISTANCE_DP,
+            safeFallback.diagonalBackCommitDistanceDp,
+            0.0001f,
+        )
+
+        var persistedOnDisk = customCfg
+        var throwWrite = true
+        val failingStore = object : SwitcherConfigPersistenceStore {
+            override suspend fun readConfig(): SwitcherConfig = persistedOnDisk
+            override suspend fun writeConfig(config: SwitcherConfig) {
+                if (throwWrite) throw IOException("simulated disk full")
+                persistedOnDisk = config
+            }
+        }
+        val repo = SwitcherConfigRepository(
+            persistence = failingStore,
+            ioDispatcher = UnconfinedTestDispatcher(testScheduler),
+        )
+        assertEquals(customCfg, repo.hydrate())
+        val mutationResult = repo.updateConfig {
+            it.copy(
+                diagonalDownAction = EdgeDiagonalAction.BACK,
+                diagonalMinAngleDeg = 30f,
+                slidebarOpenDirectlyExpanded = false,
+            )
+        }
+        assertTrue(mutationResult is SwitcherConfigMutationResult.PersistenceFailed)
+        assertEquals(customCfg, repo.state.value)
+        assertEquals(customCfg, persistedOnDisk)
+
+        throwWrite = false
+        assertTrue(
+            repo.updateConfig { it.copy(diagonalMinAngleDeg = 30f) } is SwitcherConfigMutationResult.Committed,
+        )
+        assertEquals(30f, repo.state.value.diagonalMinAngleDeg, 0.0001f)
+        assertEquals(30f, persistedOnDisk.diagonalMinAngleDeg, 0.0001f)
     }
 }

@@ -6,8 +6,11 @@ import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.model.SwitcherMode
 import com.switchr.app.model.SwitcherRenderState
 import com.switchr.app.model.WebApkIdentityResolver
+import com.switchr.app.mru.SystemGlobalAction
+import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -343,5 +346,104 @@ class SwitcherContractsTest {
         assertEquals("99", formatUnreadBadgeLabel(99))
         assertEquals("99+", formatUnreadBadgeLabel(100))
         assertEquals("99+", formatUnreadBadgeLabel(250))
+    }
+
+    @Test
+    fun edgeDiagonalActionAndTkt017SwitcherConfigContractsEnforceLocaleRootBoundsAndEquality() {
+        val previousLocale = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.forLanguageTag("tr"))
+            assertEquals(EdgeDiagonalAction.NONE, EdgeDiagonalAction.fromStorageName(" none "))
+            assertEquals(EdgeDiagonalAction.BACK, EdgeDiagonalAction.fromStorageName("back"))
+            assertEquals(EdgeDiagonalAction.BACK, EdgeDiagonalAction.fromStorageName("BACK"))
+            assertEquals(EdgeDiagonalAction.NONE, EdgeDiagonalAction.fromStorageName("NONE"))
+        } finally {
+            Locale.setDefault(previousLocale)
+        }
+        assertEquals(EdgeDiagonalAction.BACK, EdgeDiagonalAction.fromStorageName(null))
+        assertEquals(EdgeDiagonalAction.NONE, EdgeDiagonalAction.fromStorageName(null, default = EdgeDiagonalAction.NONE))
+        assertEquals(EdgeDiagonalAction.BACK, EdgeDiagonalAction.fromStorageName("   "))
+        assertEquals(EdgeDiagonalAction.BACK, EdgeDiagonalAction.fromStorageName("OPEN_RECENTS_V2"))
+        assertEquals(
+            EdgeDiagonalAction.NONE,
+            EdgeDiagonalAction.fromStorageName("OPEN_RECENTS_V2", default = EdgeDiagonalAction.NONE),
+        )
+        assertNull(EdgeDiagonalAction.NONE.toSystemGlobalActionOrNull())
+        assertEquals(SystemGlobalAction.BACK, EdgeDiagonalAction.BACK.toSystemGlobalActionOrNull())
+
+        val defaults = SwitcherConfig()
+        assertEquals(EdgeDiagonalAction.BACK, defaults.diagonalDownAction)
+        assertTrue(defaults.isDiagonalDownBackEnabled)
+        assertEquals(36f, defaults.diagonalMinAngleDeg, 0.0001f)
+        assertEquals(48f, defaults.diagonalBackCommitDistanceDp, 0.0001f)
+        assertFalse(defaults.diagonalGestureApplyOnSlidebarEdge)
+        assertFalse(defaults.slidebarOpenDirectlyExpanded)
+
+        assertThrowsIllegalArgument("diagonalMinAngleDeg NaN") {
+            SwitcherConfig(diagonalMinAngleDeg = Float.NaN)
+        }
+        assertThrowsIllegalArgument("diagonalMinAngleDeg +Inf") {
+            SwitcherConfig(diagonalMinAngleDeg = Float.POSITIVE_INFINITY)
+        }
+        assertThrowsIllegalArgument("diagonalMinAngleDeg -Inf") {
+            SwitcherConfig(diagonalMinAngleDeg = Float.NEGATIVE_INFINITY)
+        }
+        assertThrowsIllegalArgument("diagonalMinAngleDeg < 25") {
+            SwitcherConfig(diagonalMinAngleDeg = 24.9f)
+        }
+        assertThrowsIllegalArgument("diagonalMinAngleDeg > 60") {
+            SwitcherConfig(diagonalMinAngleDeg = 60.1f)
+        }
+        assertThrowsIllegalArgument("diagonalBackCommitDistanceDp NaN") {
+            SwitcherConfig(diagonalBackCommitDistanceDp = Float.NaN)
+        }
+        assertThrowsIllegalArgument("diagonalBackCommitDistanceDp +Inf") {
+            SwitcherConfig(diagonalBackCommitDistanceDp = Float.POSITIVE_INFINITY)
+        }
+        assertThrowsIllegalArgument("diagonalBackCommitDistanceDp -Inf") {
+            SwitcherConfig(diagonalBackCommitDistanceDp = Float.NEGATIVE_INFINITY)
+        }
+        assertThrowsIllegalArgument("diagonalBackCommitDistanceDp < 32") {
+            SwitcherConfig(diagonalBackCommitDistanceDp = 31.9f)
+        }
+        assertThrowsIllegalArgument("diagonalBackCommitDistanceDp > 76") {
+            SwitcherConfig(diagonalBackCommitDistanceDp = 76.1f)
+        }
+
+        val custom = defaults.copy(
+            diagonalDownAction = EdgeDiagonalAction.NONE,
+            diagonalMinAngleDeg = 52f,
+            diagonalBackCommitDistanceDp = 64f,
+            diagonalGestureApplyOnSlidebarEdge = true,
+            slidebarOpenDirectlyExpanded = true,
+        )
+        assertFalse(custom.isDiagonalDownBackEnabled)
+        assertEquals(EdgeDiagonalAction.NONE, custom.diagonalDownAction)
+        assertEquals(52f, custom.diagonalMinAngleDeg, 0.0001f)
+        assertEquals(64f, custom.diagonalBackCommitDistanceDp, 0.0001f)
+        assertTrue(custom.diagonalGestureApplyOnSlidebarEdge)
+        assertTrue(custom.slidebarOpenDirectlyExpanded)
+
+        assertNotEquals(defaults, defaults.copy(diagonalDownAction = EdgeDiagonalAction.NONE))
+        assertNotEquals(defaults, defaults.copy(diagonalMinAngleDeg = 45f))
+        assertNotEquals(defaults, defaults.copy(diagonalBackCommitDistanceDp = 60f))
+        assertNotEquals(defaults, defaults.copy(diagonalGestureApplyOnSlidebarEdge = true))
+        assertNotEquals(defaults, defaults.copy(slidebarOpenDirectlyExpanded = true))
+
+        val rebuilt = SwitcherConfig(
+            diagonalDownAction = EdgeDiagonalAction.NONE,
+            diagonalMinAngleDeg = 52f,
+            diagonalBackCommitDistanceDp = 64f,
+            diagonalGestureApplyOnSlidebarEdge = true,
+            slidebarOpenDirectlyExpanded = true,
+        )
+        assertEquals(custom, rebuilt)
+        assertEquals(custom.hashCode(), rebuilt.hashCode())
+        val repr = custom.toString()
+        assertTrue(repr.contains("diagonalDownAction=NONE"))
+        assertTrue(repr.contains("diagonalMinAngleDeg=52.0"))
+        assertTrue(repr.contains("diagonalBackCommitDistanceDp=64.0"))
+        assertTrue(repr.contains("diagonalGestureApplyOnSlidebarEdge=true"))
+        assertTrue(repr.contains("slidebarOpenDirectlyExpanded=true"))
     }
 }

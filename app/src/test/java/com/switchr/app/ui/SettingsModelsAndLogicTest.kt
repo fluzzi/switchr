@@ -8,6 +8,7 @@ import com.switchr.app.mru.PinnedItemSpec
 import com.switchr.app.mru.UsageStatsPermissionState
 import com.switchr.app.privileged.AppLaunchTransitionMode
 import com.switchr.app.privileged.PrivilegedCapabilityState
+import com.switchr.app.render.EdgeDiagonalAction
 import com.switchr.app.render.SlideVerticalAction
 import com.switchr.app.render.SlideVisualPreset
 import com.switchr.app.render.SwitcherConfig
@@ -629,13 +630,51 @@ class SettingsModelsAndLogicTest {
         assertTrue(orphanWorkRow.isBlacklisted)
         assertEquals(10, orphanWorkRow.userId)
 
-        val customDownCfg = SwitcherConfig(swipeDownThresholdDp = 188f)
+        val customDownCfg = SwitcherConfig(
+            swipeDownThresholdDp = 188f,
+            diagonalDownAction = EdgeDiagonalAction.NONE,
+            diagonalMinAngleDeg = 48f,
+            diagonalBackCommitDistanceDp = 66f,
+            diagonalGestureApplyOnSlidebarEdge = true,
+            slidebarOpenDirectlyExpanded = true,
+        )
         val preview = SwitcherLivePreviewModel.build(
             config = customDownCfg,
             capability = PrivilegedCapabilityState.StandardOnly,
             mruSnapshot = MruRuntimeSnapshot(),
         )
         assertEquals(188f, preview.swipeDownThresholdDp, 0.0001f)
+        assertEquals(EdgeDiagonalAction.NONE, preview.diagonalDownAction)
+        assertEquals(48f, preview.diagonalMinAngleDeg, 0.0001f)
+        assertEquals(66f, preview.diagonalBackCommitDistanceDp, 0.0001f)
+        assertTrue(preview.diagonalGestureApplyOnSlidebarEdge)
+        assertTrue(preview.slidebarOpenDirectlyExpanded)
+
+        val defaultPreview = SwitcherLivePreviewModel.build(
+            config = SwitcherConfig(),
+            capability = PrivilegedCapabilityState.StandardOnly,
+            mruSnapshot = MruRuntimeSnapshot(),
+        )
+        assertEquals(EdgeDiagonalAction.BACK, defaultPreview.diagonalDownAction)
+        assertEquals(36f, defaultPreview.diagonalMinAngleDeg, 0.0001f)
+        assertEquals(48f, defaultPreview.diagonalBackCommitDistanceDp, 0.0001f)
+        assertFalse(defaultPreview.diagonalGestureApplyOnSlidebarEdge)
+        assertFalse(defaultPreview.slidebarOpenDirectlyExpanded)
+
+        val draftController = DraftCommitController(SwitcherConfig())
+        val drafted = draftController.beginOrUpdateDraft {
+            it.copy(
+                diagonalMinAngleDeg = 45f,
+                diagonalBackCommitDistanceDp = 60f,
+                slidebarOpenDirectlyExpanded = true,
+            )
+        }
+        assertEquals(45f, drafted.diagonalMinAngleDeg, 0.0001f)
+        val token = draftController.beginCommit()!!
+        val committed = draftController.finishCommit(token, committed = true)
+        assertEquals(45f, committed.diagonalMinAngleDeg, 0.0001f)
+        assertEquals(60f, committed.diagonalBackCommitDistanceDp, 0.0001f)
+        assertTrue(committed.slidebarOpenDirectlyExpanded)
     }
 
     @Test

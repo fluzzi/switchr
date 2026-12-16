@@ -8,6 +8,7 @@ import com.switchr.app.mru.PinnedItemSpec
 import com.switchr.app.mru.UsageStatsPermissionState
 import com.switchr.app.privileged.AppLaunchTransitionMode
 import com.switchr.app.privileged.PrivilegedCapabilityState
+import com.switchr.app.render.EdgeDiagonalAction
 import com.switchr.app.render.SlideVerticalAction
 import com.switchr.app.render.SlideVisualPreset
 import com.switchr.app.render.SwitcherConfig
@@ -612,6 +613,11 @@ object SwitcherLivePreviewModel {
         val swipeUpThresholdDp: Float = SwitcherConfig.DEFAULT_SWIPE_UP_THRESHOLD_DP,
         val swipeDownThresholdDp: Float = SwitcherConfig.DEFAULT_SWIPE_DOWN_THRESHOLD_DP,
         val appLaunchTransitionMode: AppLaunchTransitionMode = AppLaunchTransitionMode.SYSTEM_DEFAULT,
+        val diagonalDownAction: EdgeDiagonalAction = EdgeDiagonalAction.BACK,
+        val diagonalMinAngleDeg: Float = SwitcherConfig.DEFAULT_DIAGONAL_MIN_ANGLE_DEG,
+        val diagonalBackCommitDistanceDp: Float = SwitcherConfig.DEFAULT_DIAGONAL_COMMIT_DISTANCE_DP,
+        val diagonalGestureApplyOnSlidebarEdge: Boolean = false,
+        val slidebarOpenDirectlyExpanded: Boolean = false,
     )
 
     private val fallbackItems: List<SwitcherItemModel> = java.util.List.of(
@@ -726,6 +732,11 @@ object SwitcherLivePreviewModel {
             swipeUpThresholdDp = config.swipeUpThresholdDp,
             swipeDownThresholdDp = config.swipeDownThresholdDp,
             appLaunchTransitionMode = config.appLaunchTransitionMode,
+            diagonalDownAction = config.diagonalDownAction,
+            diagonalMinAngleDeg = config.diagonalMinAngleDeg,
+            diagonalBackCommitDistanceDp = config.diagonalBackCommitDistanceDp,
+            diagonalGestureApplyOnSlidebarEdge = config.diagonalGestureApplyOnSlidebarEdge,
+            slidebarOpenDirectlyExpanded = config.slidebarOpenDirectlyExpanded,
         )
     }
 }
