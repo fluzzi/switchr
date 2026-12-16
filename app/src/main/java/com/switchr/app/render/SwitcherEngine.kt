@@ -26,12 +26,15 @@ import com.switchr.app.trigger.SwipeTargetZone
 import com.switchr.app.trigger.VerticalHitZone
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
+import kotlin.math.tan
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -547,40 +550,6 @@ object SlidebarGeometryMath {
             resolvedMruAnchorItemIndex = -1
         }
 
-        val midPos: Int
-        val rotatedMruItemIndices = IntArray(mruCount)
-        if (thumbAnchorEnabled) {
-            midPos = if (mruCount > 0) (mruCount - 1) / 2 else 0
-            for (pos in 0 until mruCount) {
-                val delta = pos - midPos
-                val logicalIdx = if (!bottomUpOrder) {
-                    ((activeLogicalPos + delta) % mruCount + mruCount) % mruCount
-                } else {
-                    ((activeLogicalPos - delta) % mruCount + mruCount) % mruCount
-                }
-                rotatedMruItemIndices[pos] = rawMruItemIndices[logicalIdx]
-            }
-        } else {
-            midPos = if (mruCount > 0) {
-                if (!bottomUpOrder) activeLogicalPos else (mruCount - 1 - activeLogicalPos)
-            } else {
-                0
-            }
-            for (pos in 0 until mruCount) {
-                val logicalIdx = if (!bottomUpOrder) pos else (mruCount - 1 - pos)
-                rotatedMruItemIndices[pos] = rawMruItemIndices[logicalIdx]
-            }
-        }
-
-        val itemIndexToPinnedPos = IntArray(itemCount) { -1 }
-        for (p in 0 until pinnedCount) {
-            itemIndexToPinnedPos[pinnedItemIndices[p]] = p
-        }
-        val itemIndexToMruDisplayPos = IntArray(itemCount) { -1 }
-        for (pos in 0 until mruCount) {
-            itemIndexToMruDisplayPos[rotatedMruItemIndices[pos]] = pos
-        }
-
         val hasDivider = pinnedCount > 0 && mruCount > 0
         val dividerH = if (hasDivider) dividerHeightPx else 0f
 
@@ -636,16 +605,6 @@ object SlidebarGeometryMath {
         }
         val mruViewportHeightPx = minOf(idealMruViewportH, maxMruViewportH)
         val maxScrollPx = if (mruCount > 0) (mruContentHeightPx - mruViewportHeightPx).coerceAtLeast(0f) else 0f
-        val initialScrollOffsetPx = if (mruCount > 0) {
-            if (thumbAnchorEnabled) {
-                ((midPos * itemSlotHeightPx + itemSlotHeightPx * 0.5f) - mruViewportHeightPx * 0.5f)
-                    .coerceIn(0f, maxScrollPx)
-            } else {
-                if (!bottomUpOrder) 0f else maxScrollPx
-            }
-        } else {
-            0f
-        }
 
         val capsuleHeightPx = (
             paddingPx * 2f +
@@ -668,6 +627,73 @@ object SlidebarGeometryMath {
         val mruViewportTopPx = dividerBottomPx
         val mruViewportBottomPx = mruViewportTopPx + mruViewportHeightPx
         val homeFooterTopPx = (capsuleBottomPx - homeFooterHeightPx).coerceAtLeast(mruViewportBottomPx)
+
+        val midPos: Int
+        val initialScrollOffsetPx: Float
+        if (mruCount == 0) {
+            midPos = 0
+            initialScrollOffsetPx = 0f
+        } else if (!thumbAnchorEnabled) {
+            midPos = if (!bottomUpOrder) activeLogicalPos else (mruCount - 1 - activeLogicalPos)
+            initialScrollOffsetPx = if (!bottomUpOrder) 0f else maxScrollPx
+        } else {
+            val defaultMidPos = (mruCount - 1) / 2
+            val safeSlotH = itemSlotHeightPx.coerceAtLeast(1f)
+            val halfSlotPx = safeSlotH * 0.5f
+            val rawRelY: Float
+            val targetCenterRelY: Float
+            if (anchorY.isFinite() && mruViewportHeightPx > 0f) {
+                rawRelY = (anchorY - mruViewportTopPx).coerceIn(
+                    0f,
+                    (mruViewportHeightPx - 0.01f).coerceAtLeast(0f),
+                )
+                val minCenterRelY = minOf(halfSlotPx, mruViewportHeightPx * 0.5f)
+                val maxCenterRelY = maxOf(minCenterRelY, mruViewportHeightPx - halfSlotPx)
+                targetCenterRelY = (anchorY - mruViewportTopPx).coerceIn(minCenterRelY, maxCenterRelY)
+            } else {
+                rawRelY = (mruViewportHeightPx * 0.5f).coerceAtLeast(0f)
+                targetCenterRelY = rawRelY
+            }
+            val minFeasiblePos = ceil(((targetCenterRelY / safeSlotH) - 0.5f - 1e-4f).toDouble()).toInt()
+            val maxFeasiblePos = floor((((targetCenterRelY + maxScrollPx) / safeSlotH) - 0.5f + 1e-4f).toDouble()).toInt()
+            midPos = if (minFeasiblePos <= maxFeasiblePos && maxFeasiblePos >= 0 && minFeasiblePos < mruCount) {
+                val lo = minFeasiblePos.coerceIn(0, mruCount - 1)
+                val hi = maxFeasiblePos.coerceIn(lo, mruCount - 1)
+                defaultMidPos.coerceIn(lo, hi)
+            } else {
+                val defaultCenterPx = (defaultMidPos + 0.5f) * safeSlotH
+                val boundaryScrollPx = if (defaultCenterPx < targetCenterRelY) 0f else maxScrollPx
+                ((rawRelY + boundaryScrollPx) / safeSlotH).toInt().coerceIn(0, mruCount - 1)
+            }
+            initialScrollOffsetPx = ((midPos * safeSlotH + halfSlotPx) - targetCenterRelY).coerceIn(0f, maxScrollPx)
+        }
+
+        val rotatedMruItemIndices = IntArray(mruCount)
+        if (thumbAnchorEnabled) {
+            for (pos in 0 until mruCount) {
+                val delta = pos - midPos
+                val logicalIdx = if (!bottomUpOrder) {
+                    ((activeLogicalPos + delta) % mruCount + mruCount) % mruCount
+                } else {
+                    ((activeLogicalPos - delta) % mruCount + mruCount) % mruCount
+                }
+                rotatedMruItemIndices[pos] = rawMruItemIndices[logicalIdx]
+            }
+        } else {
+            for (pos in 0 until mruCount) {
+                val logicalIdx = if (!bottomUpOrder) pos else (mruCount - 1 - pos)
+                rotatedMruItemIndices[pos] = rawMruItemIndices[logicalIdx]
+            }
+        }
+
+        val itemIndexToPinnedPos = IntArray(itemCount) { -1 }
+        for (p in 0 until pinnedCount) {
+            itemIndexToPinnedPos[pinnedItemIndices[p]] = p
+        }
+        val itemIndexToMruDisplayPos = IntArray(itemCount) { -1 }
+        for (pos in 0 until mruCount) {
+            itemIndexToMruDisplayPos[rotatedMruItemIndices[pos]] = pos
+        }
 
         return SlidebarLayoutMetrics(
             capsuleLeftPx = capsuleLeftPx,
@@ -966,6 +992,11 @@ internal class SlidebarScrollEngine(
     private var latchedDragDistancePx: Float = 0f
     private var latchedIsDragging: Boolean = false
     private var latchedTouchActive: Boolean = false
+    private var entryAnchorRawY: Float = Float.NaN
+    var suppressTopAutoScrollOnEntry: Boolean = false
+        private set
+    var suppressBottomAutoScrollOnEntry: Boolean = false
+        private set
 
     val maxScrollPx: Float
         get() = metrics.maxScrollPx
@@ -993,6 +1024,9 @@ internal class SlidebarScrollEngine(
         latchedTouchActive = false
         latchedDragDistancePx = 0f
         latchedVelocityY = 0f
+        entryAnchorRawY = Float.NaN
+        suppressTopAutoScrollOnEntry = false
+        suppressBottomAutoScrollOnEntry = false
     }
 
     fun recomputeLayout(
@@ -1043,6 +1077,19 @@ internal class SlidebarScrollEngine(
             bottomOverscrollPull = 0f
             isHomeAnchorSelected = false
             autoScrollVelocityPxPerSec = 0f
+            entryAnchorRawY = anchorY
+            val zonePx = minOf(
+                SlidebarGeometryMath.AUTO_SCROLL_EDGE_ZONE_DP * next.density,
+                next.mruViewportHeightPx * 0.35f,
+            )
+            suppressTopAutoScrollOnEntry = zonePx > 0f &&
+                next.maxScrollPx > 0f &&
+                anchorY.isFinite() &&
+                anchorY < (next.mruViewportTopPx + zonePx)
+            suppressBottomAutoScrollOnEntry = zonePx > 0f &&
+                next.maxScrollPx > 0f &&
+                anchorY.isFinite() &&
+                anchorY > (next.mruViewportBottomPx - zonePx)
         } else {
             scrollOffsetPx = scrollOffsetPx.coerceIn(0f, next.maxScrollPx)
             overscrollPx = 0f
@@ -1190,9 +1237,7 @@ internal class SlidebarScrollEngine(
         if (isLatchedInteractive ||
             m.maxScrollPx <= 0f ||
             m.mruViewportHeightPx <= 0f ||
-            !rawY.isFinite() ||
-            rawY < m.mruViewportTopPx ||
-            rawY >= m.mruViewportBottomPx
+            !rawY.isFinite()
         ) {
             autoScrollVelocityPxPerSec = 0f
             return
@@ -1202,13 +1247,84 @@ internal class SlidebarScrollEngine(
             autoScrollVelocityPxPerSec = 0f
             return
         }
-        val maxSpeedPx = SlidebarGeometryMath.MAX_AUTO_SCROLL_SPEED_DP_PER_SEC * m.density
         val topZoneEnd = m.mruViewportTopPx + zonePx
         val bottomZoneStart = m.mruViewportBottomPx - zonePx
+        val pushSlopPx = SwitcherStateMachine.SLIDEBAR_SCRUB_SLOP_DP * m.density
+        val minIntentionalDeltaPx = 4f * m.density
+        val maxSpeedPx = SlidebarGeometryMath.MAX_AUTO_SCROLL_SPEED_DP_PER_SEC * m.density
+
+        val screenTopPx = if (lastScreenBounds.height > 0) {
+            lastScreenBounds.top.toFloat()
+        } else {
+            minOf(0f, m.capsuleTopPx)
+        }
+        val screenBottomPx = if (lastScreenBounds.height > 0) {
+            lastScreenBounds.bottom.toFloat()
+        } else {
+            maxOf(m.capsuleBottomPx, m.mruViewportBottomPx + pushSlopPx + minIntentionalDeltaPx)
+        }
+        val topPushTargetY = if (entryAnchorRawY.isFinite()) {
+            maxOf(screenTopPx + minIntentionalDeltaPx, entryAnchorRawY - pushSlopPx)
+        } else {
+            Float.NaN
+        }
+        val bottomPushTargetY = if (entryAnchorRawY.isFinite()) {
+            minOf(screenBottomPx - minIntentionalDeltaPx, entryAnchorRawY + pushSlopPx)
+        } else {
+            Float.NaN
+        }
+
+        if (suppressTopAutoScrollOnEntry) {
+            val exitedTowardCenter = rawY >= topZoneEnd
+            val pushedFurtherUp = topPushTargetY.isFinite() &&
+                rawY <= topPushTargetY &&
+                rawY <= entryAnchorRawY - minIntentionalDeltaPx
+            if (exitedTowardCenter || pushedFurtherUp) {
+                suppressTopAutoScrollOnEntry = false
+            }
+        }
+        if (suppressBottomAutoScrollOnEntry) {
+            val exitedTowardCenter = rawY <= bottomZoneStart
+            val pushedFurtherDown = bottomPushTargetY.isFinite() &&
+                rawY >= bottomPushTargetY &&
+                rawY >= entryAnchorRawY + minIntentionalDeltaPx
+            if (exitedTowardCenter || pushedFurtherDown) {
+                suppressBottomAutoScrollOnEntry = false
+            }
+        }
+
+        if (rawY < m.mruViewportTopPx) {
+            val pushedUpAfterAboveEntry = !suppressTopAutoScrollOnEntry &&
+                entryAnchorRawY.isFinite() &&
+                entryAnchorRawY < m.mruViewportTopPx &&
+                topPushTargetY.isFinite() &&
+                rawY <= topPushTargetY &&
+                rawY <= entryAnchorRawY - minIntentionalDeltaPx
+            autoScrollVelocityPxPerSec = if (pushedUpAfterAboveEntry && scrollOffsetPx > 0f) {
+                -maxSpeedPx
+            } else {
+                0f
+            }
+            return
+        }
+        if (rawY >= m.mruViewportBottomPx) {
+            val pushedDownAfterBelowEntry = !suppressBottomAutoScrollOnEntry &&
+                entryAnchorRawY.isFinite() &&
+                entryAnchorRawY >= m.mruViewportBottomPx &&
+                bottomPushTargetY.isFinite() &&
+                rawY >= bottomPushTargetY &&
+                rawY >= entryAnchorRawY + minIntentionalDeltaPx
+            autoScrollVelocityPxPerSec = if (pushedDownAfterBelowEntry && scrollOffsetPx < m.maxScrollPx) {
+                maxSpeedPx
+            } else {
+                0f
+            }
+            return
+        }
 
         autoScrollVelocityPxPerSec = when {
             rawY < topZoneEnd -> {
-                if (scrollOffsetPx <= 0f) {
+                if (suppressTopAutoScrollOnEntry || scrollOffsetPx <= 0f) {
                     0f
                 } else {
                     val proximity = ((topZoneEnd - rawY) / zonePx).coerceIn(0f, 1f)
@@ -1217,7 +1333,7 @@ internal class SlidebarScrollEngine(
             }
 
             rawY > bottomZoneStart -> {
-                if (scrollOffsetPx >= m.maxScrollPx) {
+                if (suppressBottomAutoScrollOnEntry || scrollOffsetPx >= m.maxScrollPx) {
                     0f
                 } else {
                     val proximity = ((rawY - bottomZoneStart) / zonePx).coerceIn(0f, 1f)
@@ -1661,6 +1777,8 @@ enum class TelemetryCounterKind {
     CLOSE_ATTEMPT,
     LIVE_SWITCH,
     LIVE_ROLLBACK,
+    DIAGONAL_BACK,
+    DIAGONAL_BACK_CANCEL,
 }
 
 data class GestureDownTracePayload(
@@ -1755,6 +1873,7 @@ class SwitcherStateMachine(
     private val onCancelRollbackApp: ((originForegroundApp: AppProfileKey?, originIsHome: Boolean, hadLiveSwitch: Boolean) -> Unit)? = null,
     private val onCloseUnsupportedFeedback: (EdgeSide, SwitcherItemModel) -> Unit = { _, _ -> },
     private val liveVisibleForegroundAppsProvider: (() -> Set<AppProfileKey>)? = null,
+    private val onDelegatedBackVisualChanged: (DelegatedBackVisualState, Float?) -> Unit = { _, _ -> },
 ) {
     private enum class LatchedPointerMode {
         NONE,
@@ -1821,7 +1940,29 @@ class SwitcherStateMachine(
     private var lastRawY: Float = 0f
     private var dwellAnchorX: Float = 0f
     private var dwellAnchorY: Float = 0f
-    private var slidebarAnchorRawY: Float = 0f
+    private var slidebarAnchorRawY: Float = Float.NaN
+
+    private var cachedTanDiagonalMinAngle: Float =
+        tan(Math.toRadians(SwitcherConfig.DEFAULT_DIAGONAL_MIN_ANGLE_DEG.toDouble())).toFloat()
+    private var cachedTanDiagonalDisambigLow: Float =
+        tan(
+            Math.toRadians(
+                (SwitcherConfig.DEFAULT_DIAGONAL_MIN_ANGLE_DEG - DIAGONAL_DISAMBIG_BAND_DEG).toDouble(),
+            ),
+        ).toFloat()
+    private var isDiagonalBackTracking: Boolean = false
+    private var isDiagonalBackArmed: Boolean = false
+    private var diagonalTickEmitted: Boolean = false
+    private var diagonalCancelledByReverse: Boolean = false
+    private var diagonalDisarmedByHysteresis: Boolean = false
+    private var horizontalTrackingLocked: Boolean = false
+    private var quickFlipHoldScheduled: Boolean = false
+    private var peakDiagonalDistPx: Float = 0f
+    private var lastDiagonalBackProgress: Float = 0f
+    private var ignoreRemainingEdgeTouchStream: Boolean = false
+
+    val isIgnoringRemainingEdgeTouchStream: Boolean
+        get() = ignoreRemainingEdgeTouchStream
 
     private var shuffleCount: Int = 0
     private var peakInwardDx: Float = 0f
@@ -1881,6 +2022,7 @@ class SwitcherStateMachine(
         homePackages: Set<String>,
         config: SwitcherConfig,
     ) {
+        ignoreRemainingEdgeTouchStream = false
         if (role == EdgeRole.DISABLED ||
             screenBounds.width < 2 ||
             screenBounds.height < 2 ||
@@ -1891,10 +2033,15 @@ class SwitcherStateMachine(
         }
 
         if (phase != SwitcherGesturePhase.IDLE) {
-            cancelActiveGesture(counter = null, endOutcome = GestureEndTraceOutcome.Cancel)
+            cancelActiveGesture(
+                counter = null,
+                endOutcome = GestureEndTraceOutcome.Cancel,
+                animateBackArrowReturn = false,
+            )
         }
 
         activeConfig = config
+        updateDiagonalTanCache()
         activeEdge = edge
         activeRole = role
         this.screenBounds = screenBounds
@@ -2018,8 +2165,17 @@ class SwitcherStateMachine(
         lastRawY = rawY
         dwellAnchorX = rawX
         dwellAnchorY = rawY
-        slidebarAnchorRawY = rawY
+        slidebarAnchorRawY = Float.NaN
 
+        isDiagonalBackTracking = false
+        isDiagonalBackArmed = false
+        diagonalTickEmitted = false
+        diagonalCancelledByReverse = false
+        diagonalDisarmedByHysteresis = false
+        horizontalTrackingLocked = false
+        quickFlipHoldScheduled = false
+        peakDiagonalDistPx = 0f
+        lastDiagonalBackProgress = 0f
         shuffleCount = 0
         peakInwardDx = 0f
         hasClearedOriginLimit = false
@@ -2049,6 +2205,7 @@ class SwitcherStateMachine(
         rawY: Float,
         eventTimeMs: Long,
     ) {
+        if (ignoreRemainingEdgeTouchStream) return
         if (!rawX.isFinite() || !rawY.isFinite()) return
         if (phase == SwitcherGesturePhase.IDLE ||
             phase == SwitcherGesturePhase.COMMIT ||
@@ -2070,38 +2227,78 @@ class SwitcherStateMachine(
 
         when (phase) {
             SwitcherGesturePhase.EDGE_TRACKING -> {
+                if (isDiagonalBackTracking) {
+                    updateDiagonalBackTrackingMove(inwardDx = inwardDx, rawY = rawY)
+                    return
+                }
+
                 val activationPx = dpToPx(ACTIVATION_THRESHOLD_DP)
-                if (inwardDx < -activationPx * 0.5f ||
-                    (absDy > activationPx * 1.5f && absDy > abs(inwardDx) * MAX_DRIFT_RATIO)
-                ) {
+                if (inwardDx < -activationPx * 0.5f) {
                     cancelActiveGesture(counter = null)
                     return
                 }
 
-                if (inwardDx >= activationPx) {
-                    if (activeRole == EdgeRole.SLIDEBAR) {
-                        enterSlidebarOpen(rawY = rawY, eventTimeMs = eventTimeMs, latched = false)
+                val diagonalEligible = isDiagonalDownEligible()
+                val driftRatioLimit = if (diagonalEligible && dy >= 0f && horizontalTrackingLocked) {
+                    maxOf(MAX_DRIFT_RATIO, cachedTanDiagonalMinAngle)
+                } else {
+                    MAX_DRIFT_RATIO
+                }
+                if ((dy < 0f || !diagonalEligible || horizontalTrackingLocked) &&
+                    absDy > activationPx * 1.5f &&
+                    absDy > abs(inwardDx) * driftRatioLimit
+                ) {
+                    cancelActiveGesture(counter = null)
+                    return
+                }
+                if (!diagonalEligible || horizontalTrackingLocked) {
+                    handleHorizontalEdgeTrackingMove(inwardDx, rawX, rawY, eventTimeMs)
+                    return
+                }
+
+                val rSquared = inwardDx * inwardDx + dy * dy
+                val classifyR = dpToPx(DIAGONAL_CLASSIFY_RADIUS_DP)
+                val disambigR = dpToPx(DIAGONAL_DISAMBIG_RADIUS_DP)
+                if (dy > dpToPx(2f)) {
+                    if (rSquared < classifyR * classifyR) {
+                        if (inwardDx >= activationPx) {
+                            scheduleQuickFlipHoldOnce(
+                                maxOf(downTimeMs + QUICK_FLIP_MAX_DURATION_MS + 1L, eventTimeMs + 32L),
+                            )
+                        }
                         return
                     }
-
-                    val quickFlipTarget = resolveQuickFlipTarget()
-                    val quickFlipEligible = activeConfig.quickFlipEnabled &&
-                        shuffleCount == 0 &&
-                        quickFlipTarget != null
-                    val elapsedMs = (eventTimeMs - downTimeMs).coerceAtLeast(0L)
-                    val immediateSlidePx = dpToPx(IMMEDIATE_SLIDE_EXPAND_DP)
-
-                    if (quickFlipEligible &&
-                        elapsedMs <= QUICK_FLIP_MAX_DURATION_MS &&
-                        inwardDx < immediateSlidePx
-                    ) {
-                        timerScheduler.scheduleAt(
-                            TimerToken.QUICK_FLIP_HOLD,
-                            downTimeMs + QUICK_FLIP_MAX_DURATION_MS + 1L,
-                        )
-                    } else {
-                        enterSlideActive(rawX = rawX, rawY = rawY, eventTimeMs = eventTimeMs)
+                    if (inwardDx <= 0f || inwardDx < dy * COT_MAX_ANGLE_82_DEG) {
+                        cancelActiveGesture(counter = null)
+                        return
                     }
+                    if (inwardDx < dpToPx(DIAGONAL_MIN_INWARD_DX_DP)) {
+                        return
+                    }
+                    if (dy >= inwardDx * cachedTanDiagonalMinAngle) {
+                        isDiagonalBackTracking = true
+                        quickFlipHoldScheduled = false
+                        timerScheduler.cancel(TimerToken.QUICK_FLIP_HOLD)
+                        updateDiagonalBackTrackingMove(inwardDx = inwardDx, rawY = rawY)
+                        return
+                    }
+                    if (dy >= inwardDx * cachedTanDiagonalDisambigLow && rSquared < disambigR * disambigR) {
+                        if (inwardDx >= activationPx) {
+                            scheduleQuickFlipHoldOnce(
+                                maxOf(downTimeMs + QUICK_FLIP_MAX_DURATION_MS + 1L, eventTimeMs + 32L),
+                            )
+                        }
+                        return
+                    }
+                    horizontalTrackingLocked = true
+                    handleHorizontalEdgeTrackingMove(inwardDx, rawX, rawY, eventTimeMs)
+                    return
+                } else {
+                    if (rSquared >= disambigR * disambigR) {
+                        horizontalTrackingLocked = true
+                    }
+                    handleHorizontalEdgeTrackingMove(inwardDx, rawX, rawY, eventTimeMs)
+                    return
                 }
             }
 
@@ -2244,7 +2441,20 @@ class SwitcherStateMachine(
 
             SwitcherGesturePhase.SLIDEBAR_OPEN -> {
                 val scrubSlopPx = dpToPx(SLIDEBAR_SCRUB_SLOP_DP)
-                if (!hasScrubbedInSlidebar && abs(rawY - slidebarAnchorRawY) >= scrubSlopPx) {
+                if (!hasScrubbedInSlidebar) {
+                    val anchorY = if (slidebarAnchorRawY.isFinite()) slidebarAnchorRawY else downRawY
+                    if (abs(rawY - anchorY) < scrubSlopPx) {
+                        slidebarScrollEngine.stopAutoScroll()
+                        if (!morphSpring.isActive &&
+                            !closeSpring.isActive &&
+                            !swipeReturning &&
+                            !slidebarScrollEngine.hasActiveAnimation
+                        ) {
+                            stopFrameClock()
+                        }
+                        publishRenderAndTelemetry(counter = null)
+                        return
+                    }
                     hasScrubbedInSlidebar = true
                 }
                 val prevIndex = selectedIndex
@@ -2290,6 +2500,10 @@ class SwitcherStateMachine(
         rawY: Float,
         eventTimeMs: Long,
     ) {
+        if (ignoreRemainingEdgeTouchStream) {
+            ignoreRemainingEdgeTouchStream = false
+            return
+        }
         if (phase == SwitcherGesturePhase.IDLE ||
             phase == SwitcherGesturePhase.COMMIT ||
             phase == SwitcherGesturePhase.CANCEL
@@ -2308,30 +2522,99 @@ class SwitcherStateMachine(
         when (phase) {
             SwitcherGesturePhase.EDGE_TRACKING -> {
                 val inwardDx = computeInwardDx(safeRawX)
+                val dy = safeRawY - downRawY
+                val posInward = inwardDx.coerceAtLeast(0f)
+                val posDy = dy.coerceAtLeast(0f)
+                val diagDistPx = hypot(posInward, posDy)
                 val durationMs = (eventTimeMs - downTimeMs).coerceAtLeast(0L)
-                val quickFlipMinPx = dpToPx(QUICK_FLIP_MIN_INWARD_DP)
-                val target = resolveQuickFlipTarget()
-                if (activeRole == EdgeRole.SLIDE &&
-                    activeConfig.quickFlipEnabled &&
-                    shuffleCount == 0 &&
-                    !isPinnedAtOriginLimit &&
-                    !hasClearedOriginLimit &&
-                    !pendingShuffleOnDetach &&
-                    inwardDx >= quickFlipMinPx &&
-                    durationMs <= QUICK_FLIP_MAX_DURATION_MS &&
-                    target != null
-                ) {
-                    timerScheduler.cancelAll()
-                    stopFrameClock()
-                    phase = SwitcherGesturePhase.COMMIT
-                    hapticPerformer.performHaptic(SwitcherHapticCue.QUICK_FLIP_TICK)
-                    onQuickFlipFeedback(activeEdge, target)
-                    onCommitAction(SwitcherCommitAction.QuickFlip(activeEdge, target))
-                    onTelemetryChanged(phase, SwitcherMode.HIDDEN, false, TelemetryCounterKind.QUICK_FLIP)
-                    emitGestureEnd(GestureEndTraceOutcome.QuickFlip(target.traceTargetToken()))
-                    resetToIdle()
+                val diagonalEligible = isDiagonalDownEligible()
+                val inEligibleDiagonalSectorOnUp = diagonalEligible &&
+                    !horizontalTrackingLocked &&
+                    inwardDx >= maxOf(dpToPx(DIAGONAL_MIN_INWARD_DX_DP), posDy * COT_MAX_ANGLE_82_DEG) &&
+                    posDy >= posInward * cachedTanDiagonalMinAngle
+
+                if (isDiagonalBackTracking || inEligibleDiagonalSectorOnUp) {
+                    val effectivePeakDiagPx = maxOf(peakDiagonalDistPx, diagDistPx)
+                    val quickDiagonalFlickValid = !diagonalCancelledByReverse &&
+                        !diagonalDisarmedByHysteresis &&
+                        inwardDx >= maxOf(dpToPx(DIAGONAL_MIN_INWARD_DX_DP), posDy * COT_MAX_ANGLE_82_DEG) &&
+                        (posDy >= posInward * cachedTanDiagonalMinAngle ||
+                            (isDiagonalBackTracking &&
+                                safeRawY >= screenBounds.bottom - dpToPx(DIAGONAL_BOTTOM_CHIN_SLIDE_BAND_DP))) &&
+                        diagDistPx >= dpToPx(DIAGONAL_QUICK_FLICK_MIN_DP) &&
+                        durationMs <= DIAGONAL_QUICK_FLICK_MAX_MS &&
+                        diagDistPx >= effectivePeakDiagPx - dpToPx(8f)
+                    val shouldCommitDiagonal = !diagonalCancelledByReverse &&
+                        (isDiagonalBackArmed || quickDiagonalFlickValid)
+                    val savedEdge = activeEdge
+                    val savedAnchorY = downRawY
+                    val savedProgress = lastDiagonalBackProgress
+                    val wasTrackingDiagonal = isDiagonalBackTracking
+                    val globalAction = activeConfig.diagonalDownAction.toSystemGlobalActionOrNull()
+
+                    if (shouldCommitDiagonal && globalAction != null) {
+                        if (!diagonalTickEmitted) {
+                            hapticPerformer.performHaptic(SwitcherHapticCue.DELEGATED_BACK_TICK)
+                        }
+                        timerScheduler.cancelAll()
+                        stopFrameClock()
+                        phase = SwitcherGesturePhase.COMMIT
+                        onCommitAction(SwitcherCommitAction.GlobalAction(globalAction))
+                        onTelemetryChanged(
+                            phase,
+                            SwitcherMode.HIDDEN,
+                            false,
+                            TelemetryCounterKind.DIAGONAL_BACK,
+                        )
+                        emitGestureEnd(GestureEndTraceOutcome.GlobalAction(globalAction))
+                        resetToIdle()
+                        if (wasTrackingDiagonal || savedProgress > 0f) {
+                            onDelegatedBackVisualChanged(
+                                DelegatedBackVisualState(
+                                    isActive = false,
+                                    edge = savedEdge,
+                                    anchorY = savedAnchorY,
+                                    progress = 0f,
+                                    isArmed = false,
+                                ),
+                                savedProgress,
+                            )
+                        }
+                    } else {
+                        cancelActiveGesture(
+                            counter = if (wasTrackingDiagonal) TelemetryCounterKind.DIAGONAL_BACK_CANCEL else null,
+                            animateBackArrowReturn = true,
+                        )
+                    }
                 } else {
-                    cancelActiveGesture(counter = null)
+                    val quickFlipMinPx = dpToPx(QUICK_FLIP_MIN_INWARD_DP)
+                    val target = resolveQuickFlipTarget()
+                    val blockedByDiagonalVector = diagonalEligible &&
+                        !horizontalTrackingLocked &&
+                        posDy >= posInward * cachedTanDiagonalMinAngle
+                    if (!blockedByDiagonalVector &&
+                        activeRole == EdgeRole.SLIDE &&
+                        activeConfig.quickFlipEnabled &&
+                        shuffleCount == 0 &&
+                        !isPinnedAtOriginLimit &&
+                        !hasClearedOriginLimit &&
+                        !pendingShuffleOnDetach &&
+                        inwardDx >= quickFlipMinPx &&
+                        durationMs <= QUICK_FLIP_MAX_DURATION_MS &&
+                        target != null
+                    ) {
+                        timerScheduler.cancelAll()
+                        stopFrameClock()
+                        phase = SwitcherGesturePhase.COMMIT
+                        hapticPerformer.performHaptic(SwitcherHapticCue.QUICK_FLIP_TICK)
+                        onQuickFlipFeedback(activeEdge, target)
+                        onCommitAction(SwitcherCommitAction.QuickFlip(activeEdge, target))
+                        onTelemetryChanged(phase, SwitcherMode.HIDDEN, false, TelemetryCounterKind.QUICK_FLIP)
+                        emitGestureEnd(GestureEndTraceOutcome.QuickFlip(target.traceTargetToken()))
+                        resetToIdle()
+                    } else {
+                        cancelActiveGesture(counter = null)
+                    }
                 }
             }
 
@@ -2386,6 +2669,7 @@ class SwitcherStateMachine(
                 if (finalVerticalAction == SlideVerticalAction.OPEN_SLIDEBAR) {
                     armedVerticalAction = SlideVerticalAction.NONE
                     enterSlidebarOpen(rawY = safeRawY, eventTimeMs = eventTimeMs, latched = true)
+                    ignoreRemainingEdgeTouchStream = false
                     return
                 }
                 val globalAction = finalVerticalAction.toSystemGlobalActionOrNull()
@@ -2476,10 +2760,20 @@ class SwitcherStateMachine(
     }
 
     fun onEdgeTouchCancel() {
+        if (ignoreRemainingEdgeTouchStream) {
+            ignoreRemainingEdgeTouchStream = false
+            return
+        }
         if (phase == SwitcherGesturePhase.IDLE) return
         if (phase == SwitcherGesturePhase.SLIDEBAR_OPEN && slidebarScrollEngine.isLatchedInteractive) return
+        val wasTrackingDiagonal = isDiagonalBackTracking
         cancelActiveGesture(
-            counter = if (hasExecutedLiveSwitch) TelemetryCounterKind.LIVE_ROLLBACK else null,
+            counter = when {
+                wasTrackingDiagonal -> TelemetryCounterKind.DIAGONAL_BACK_CANCEL
+                hasExecutedLiveSwitch -> TelemetryCounterKind.LIVE_ROLLBACK
+                else -> null
+            },
+            animateBackArrowReturn = wasTrackingDiagonal,
         )
     }
 
@@ -2965,6 +3259,13 @@ class SwitcherStateMachine(
         if (popoverState != null) {
             return dismissPopoverOnly()
         }
+        if (phase == SwitcherGesturePhase.SLIDEBAR_OPEN && slidebarScrollEngine.isLatchedInteractive) {
+            cancelActiveGesture(
+                counter = if (hasExecutedLiveSwitch) TelemetryCounterKind.LIVE_ROLLBACK else null,
+                endOutcome = GestureEndTraceOutcome.Cancel,
+            )
+            return true
+        }
         return false
     }
 
@@ -2974,11 +3275,33 @@ class SwitcherStateMachine(
     ) {
         when (token) {
             TimerToken.QUICK_FLIP_HOLD -> {
+                quickFlipHoldScheduled = false
+                if (phase != SwitcherGesturePhase.EDGE_TRACKING || isDiagonalBackTracking) {
+                    return
+                }
                 val activationPx = dpToPx(ACTIVATION_THRESHOLD_DP)
-                if (phase == SwitcherGesturePhase.EDGE_TRACKING &&
-                    peakInwardDx >= activationPx &&
-                    computeInwardDx(lastRawX) >= activationPx
+                val inwardDx = computeInwardDx(lastRawX)
+                if (peakInwardDx < activationPx || inwardDx < activationPx) {
+                    return
+                }
+                val posDy = (lastRawY - downRawY).coerceAtLeast(0f)
+                if (isDiagonalDownEligible() &&
+                    !horizontalTrackingLocked &&
+                    inwardDx >= maxOf(dpToPx(DIAGONAL_MIN_INWARD_DX_DP), posDy * COT_MAX_ANGLE_82_DEG) &&
+                    posDy >= inwardDx * cachedTanDiagonalMinAngle
                 ) {
+                    isDiagonalBackTracking = true
+                    updateDiagonalBackTrackingMove(inwardDx = inwardDx, rawY = lastRawY)
+                    return
+                }
+                horizontalTrackingLocked = true
+                if (activeRole == EdgeRole.SLIDEBAR) {
+                    enterSlidebarOpen(
+                        rawY = lastRawY,
+                        eventTimeMs = uptimeMs,
+                        latched = activeConfig.slidebarOpenDirectlyExpanded,
+                    )
+                } else {
                     enterSlideActive(rawX = lastRawX, rawY = lastRawY, eventTimeMs = uptimeMs)
                 }
             }
@@ -3011,7 +3334,11 @@ class SwitcherStateMachine(
                     isPinnedAtOriginLimit = false
                     wallContactRearmed = false
                     pendingShuffleOnDetach = false
-                    enterSlidebarOpen(rawY = lastRawY, eventTimeMs = uptimeMs, latched = false)
+                    enterSlidebarOpen(
+                        rawY = lastRawY,
+                        eventTimeMs = uptimeMs,
+                        latched = activeConfig.slidebarOpenDirectlyExpanded,
+                    )
                 }
             }
 
@@ -3101,10 +3428,11 @@ class SwitcherStateMachine(
             }
             else -> updatedItems.indexOfFirst { !it.isPinned }
         }
+        val resolvedBarAnchorY = if (slidebarAnchorRawY.isFinite()) slidebarAnchorRawY else downRawY
         slidebarScrollEngine.recomputeLayout(
             edge = activeEdge,
             items = updatedItems,
-            anchorY = downRawY,
+            anchorY = resolvedBarAnchorY,
             bottomUpOrder = activeConfig.bottomUpOrder,
             screenBounds = screenBounds,
             density = density,
@@ -3192,6 +3520,7 @@ class SwitcherStateMachine(
         val prevSwipeDownThresholdDp = activeConfig.swipeDownThresholdDp
         val prevShowQuickSearch = activeConfig.slidebarQuickSearchEnabled
         activeConfig = config
+        updateDiagonalTanCache()
         if (!config.slidebarQuickSearchEnabled) {
             isQuickSearchOpen = false
             searchHeaderHighlighted = false
@@ -3224,10 +3553,11 @@ class SwitcherStateMachine(
                 prevMaxHeightFraction != config.slidebarMaxHeightFraction ||
                 prevItemScale != config.slidebarItemScale ||
                 prevTextScale != config.slidebarTextScale
+            val resolvedBarAnchorY = if (slidebarAnchorRawY.isFinite()) slidebarAnchorRawY else downRawY
             slidebarScrollEngine.recomputeLayout(
                 edge = activeEdge,
                 items = gestureItems,
-                anchorY = downRawY,
+                anchorY = resolvedBarAnchorY,
                 bottomUpOrder = config.bottomUpOrder,
                 screenBounds = screenBounds,
                 density = density,
@@ -3243,6 +3573,15 @@ class SwitcherStateMachine(
             )
             if (layoutOrderChanged || scaleChanged || prevShowQuickSearch != config.slidebarQuickSearchEnabled || true) {
                 publishRenderAndTelemetry(counter = null)
+            }
+        } else if (phase == SwitcherGesturePhase.EDGE_TRACKING && isDiagonalBackTracking) {
+            if (!isDiagonalDownEligible()) {
+                cancelActiveGesture(
+                    counter = TelemetryCounterKind.DIAGONAL_BACK_CANCEL,
+                    animateBackArrowReturn = false,
+                )
+            } else {
+                updateDiagonalBackTrackingMove(inwardDx = computeInwardDx(lastRawX), rawY = lastRawY)
             }
         } else if (phase != SwitcherGesturePhase.IDLE) {
             val verticalPrefsChanged = config.swipeUpThresholdDp != prevSwipeUpThresholdDp ||
@@ -3276,8 +3615,14 @@ class SwitcherStateMachine(
 
     fun onExternalCancel() {
         if (phase == SwitcherGesturePhase.IDLE) return
+        val wasTrackingDiagonal = isDiagonalBackTracking
         cancelActiveGesture(
-            counter = if (hasExecutedLiveSwitch) TelemetryCounterKind.LIVE_ROLLBACK else null,
+            counter = when {
+                wasTrackingDiagonal -> TelemetryCounterKind.DIAGONAL_BACK_CANCEL
+                hasExecutedLiveSwitch -> TelemetryCounterKind.LIVE_ROLLBACK
+                else -> null
+            },
+            animateBackArrowReturn = false,
         )
     }
 
@@ -3339,6 +3684,7 @@ class SwitcherStateMachine(
         rawY: Float,
         eventTimeMs: Long,
     ) {
+        quickFlipHoldScheduled = false
         timerScheduler.cancel(TimerToken.QUICK_FLIP_HOLD)
         phase = SwitcherGesturePhase.SLIDE_ACTIVE
         mode = SwitcherMode.SLIDE
@@ -3379,20 +3725,26 @@ class SwitcherStateMachine(
         eventTimeMs: Long,
         latched: Boolean,
     ) {
+        quickFlipHoldScheduled = false
         timerScheduler.cancel(TimerToken.QUICK_FLIP_HOLD)
         timerScheduler.cancel(TimerToken.EDGE_DWELL_START)
         timerScheduler.cancel(TimerToken.EDGE_DWELL_COMPLETE)
+        if (latched) {
+            timerScheduler.cancel(TimerToken.LIVE_SWITCH_DEBOUNCE)
+        }
         pendingShuffleOnDetach = false
         phase = SwitcherGesturePhase.SLIDEBAR_OPEN
         mode = SwitcherMode.SLIDEBAR
         morphSpring.snapTo(1f)
         closeSpring.snapTo(0f)
-        slidebarAnchorRawY = rawY
+        val resolvedAnchorY = if (rawY.isFinite()) rawY else downRawY
+        slidebarAnchorRawY = resolvedAnchorY
         hasScrubbedInSlidebar = false
+        ignoreRemainingEdgeTouchStream = latched
         slidebarScrollEngine.recomputeLayout(
             edge = activeEdge,
             items = gestureItems,
-            anchorY = downRawY,
+            anchorY = resolvedAnchorY,
             bottomUpOrder = activeConfig.bottomUpOrder,
             screenBounds = screenBounds,
             density = density,
@@ -3425,9 +3777,14 @@ class SwitcherStateMachine(
     private fun cancelActiveGesture(
         counter: TelemetryCounterKind?,
         endOutcome: GestureEndTraceOutcome = GestureEndTraceOutcome.Cancel,
+        animateBackArrowReturn: Boolean = false,
     ) {
         timerScheduler.cancelAll()
         stopFrameClock()
+        val wasTrackingDiagonal = isDiagonalBackTracking
+        val savedDiagEdge = activeEdge
+        val savedDiagAnchorY = downRawY
+        val savedDiagProgress = lastDiagonalBackProgress
         val savedOriginApp = originForegroundApp
         val savedOriginPkg = originForegroundPackage
         val savedOriginHome = originIsHome
@@ -3438,6 +3795,18 @@ class SwitcherStateMachine(
         onTelemetryChanged(phase, SwitcherMode.HIDDEN, false, counter)
         emitGestureEnd(endOutcome)
         resetToIdle()
+        if (wasTrackingDiagonal || savedDiagProgress > 0f) {
+            onDelegatedBackVisualChanged(
+                DelegatedBackVisualState(
+                    isActive = false,
+                    edge = savedDiagEdge,
+                    anchorY = savedDiagAnchorY,
+                    progress = 0f,
+                    isArmed = false,
+                ),
+                if (animateBackArrowReturn) savedDiagProgress else null,
+            )
+        }
     }
 
     private fun resetToIdle() {
@@ -3451,6 +3820,16 @@ class SwitcherStateMachine(
         originForegroundApp = null
         originVisibleSplitApps = emptySet()
         originIsHome = false
+        slidebarAnchorRawY = Float.NaN
+        isDiagonalBackTracking = false
+        isDiagonalBackArmed = false
+        diagonalTickEmitted = false
+        diagonalCancelledByReverse = false
+        diagonalDisarmedByHysteresis = false
+        horizontalTrackingLocked = false
+        quickFlipHoldScheduled = false
+        peakDiagonalDistPx = 0f
+        lastDiagonalBackProgress = 0f
         shuffleCount = 0
         peakInwardDx = 0f
         hasClearedOriginLimit = false
@@ -3534,12 +3913,23 @@ class SwitcherStateMachine(
         }
         val safeMorph = morphSpring.value.let { if (it.isFinite()) it.coerceIn(0f, 1f) else 0f }
         val safeClose = closeSpring.value.let { if (it.isFinite()) it.coerceIn(0f, 1f) else 0f }
+        val effectiveAnchorY = if (mode == SwitcherMode.SLIDEBAR || mode == SwitcherMode.MORPHING_TO_SLIDEBAR) {
+            if (slidebarAnchorRawY.isFinite()) {
+                slidebarAnchorRawY
+            } else if (downRawY.isFinite()) {
+                downRawY
+            } else {
+                0f
+            }
+        } else {
+            if (downRawY.isFinite()) downRawY else 0f
+        }
         val renderState = SwitcherRenderState(
             mode = mode,
             activeEdge = activeEdge,
             items = gestureItems,
             selectedIndex = safeSelected,
-            anchorY = if (downRawY.isFinite()) downRawY else 0f,
+            anchorY = effectiveAnchorY,
             bottomUpOrder = activeConfig.bottomUpOrder,
             morphProgress = safeMorph,
             closeGestureProgress = safeClose,
@@ -3723,6 +4113,154 @@ class SwitcherStateMachine(
         return candidate
     }
 
+    private fun updateDiagonalTanCache() {
+        val minAngleDeg = activeConfig.diagonalMinAngleDeg.toDouble()
+        cachedTanDiagonalMinAngle = tan(Math.toRadians(minAngleDeg)).toFloat()
+        val disambigLowDeg = (activeConfig.diagonalMinAngleDeg - DIAGONAL_DISAMBIG_BAND_DEG)
+            .coerceAtLeast(15f)
+            .toDouble()
+        cachedTanDiagonalDisambigLow = tan(Math.toRadians(disambigLowDeg)).toFloat()
+    }
+
+    private fun isDiagonalDownEligible(): Boolean =
+        activeConfig.diagonalDownAction != EdgeDiagonalAction.NONE &&
+            (activeRole == EdgeRole.SLIDE ||
+                (activeRole == EdgeRole.SLIDEBAR && activeConfig.diagonalGestureApplyOnSlidebarEdge))
+
+    private fun scheduleQuickFlipHoldOnce(
+        deadlineUptimeMs: Long = downTimeMs + QUICK_FLIP_MAX_DURATION_MS + 1L,
+    ) {
+        if (!quickFlipHoldScheduled) {
+            quickFlipHoldScheduled = true
+            timerScheduler.scheduleAt(TimerToken.QUICK_FLIP_HOLD, deadlineUptimeMs)
+        }
+    }
+
+    private fun handleHorizontalEdgeTrackingMove(
+        inwardDx: Float,
+        rawX: Float,
+        rawY: Float,
+        eventTimeMs: Long,
+    ) {
+        val activationPx = dpToPx(ACTIVATION_THRESHOLD_DP)
+        if (inwardDx < activationPx) {
+            return
+        }
+        if (activeRole == EdgeRole.SLIDEBAR) {
+            enterSlidebarOpen(
+                rawY = rawY,
+                eventTimeMs = eventTimeMs,
+                latched = activeConfig.slidebarOpenDirectlyExpanded,
+            )
+            return
+        }
+
+        val quickFlipTarget = resolveQuickFlipTarget()
+        val quickFlipEligible = activeConfig.quickFlipEnabled &&
+            shuffleCount == 0 &&
+            quickFlipTarget != null
+        val elapsedMs = (eventTimeMs - downTimeMs).coerceAtLeast(0L)
+        val immediateSlidePx = dpToPx(IMMEDIATE_SLIDE_EXPAND_DP)
+
+        if (quickFlipEligible &&
+            elapsedMs <= QUICK_FLIP_MAX_DURATION_MS &&
+            inwardDx < immediateSlidePx
+        ) {
+            scheduleQuickFlipHoldOnce(downTimeMs + QUICK_FLIP_MAX_DURATION_MS + 1L)
+        } else {
+            enterSlideActive(rawX = rawX, rawY = rawY, eventTimeMs = eventTimeMs)
+        }
+    }
+
+    private fun updateDiagonalBackTrackingMove(
+        inwardDx: Float,
+        rawY: Float,
+    ) {
+        val dy = rawY - downRawY
+        if (inwardDx < -dpToPx(4f) || dy < -dpToPx(8f)) {
+            diagonalCancelledByReverse = true
+            isDiagonalBackArmed = false
+            lastDiagonalBackProgress = 0f
+            onDelegatedBackVisualChanged(
+                DelegatedBackVisualState(
+                    isActive = false,
+                    edge = activeEdge,
+                    anchorY = downRawY,
+                    progress = 0f,
+                    isArmed = false,
+                ),
+                null,
+            )
+            return
+        }
+        if (diagonalCancelledByReverse) {
+            onDelegatedBackVisualChanged(
+                DelegatedBackVisualState(
+                    isActive = false,
+                    edge = activeEdge,
+                    anchorY = downRawY,
+                    progress = 0f,
+                    isArmed = false,
+                ),
+                null,
+            )
+            return
+        }
+
+        val posInward = inwardDx.coerceAtLeast(0f)
+        val posDy = dy.coerceAtLeast(0f)
+        val diagDistPx = hypot(posInward, posDy)
+        peakDiagonalDistPx = maxOf(peakDiagonalDistPx, diagDistPx)
+        val nominalCommitPx = dpToPx(activeConfig.diagonalBackCommitDistanceDp)
+        val availBottomSpanPx = ((screenBounds.bottom.toFloat() - dpToPx(DIAGONAL_BOTTOM_CLEARANCE_DP)) - downRawY)
+            .coerceAtLeast(dpToPx(12f))
+        val bottomReachableCommitPx = (availBottomSpanPx * 1.45f)
+            .coerceAtLeast(dpToPx(DIAGONAL_MIN_REACHABLE_COMMIT_DP))
+        val effectiveCommitPx = minOf(nominalCommitPx, bottomReachableCommitPx)
+            .coerceAtLeast(dpToPx(DIAGONAL_CLASSIFY_RADIUS_DP + 8f))
+        val slopPx = dpToPx(DIAGONAL_PROGRESS_SLOP_DP)
+        val rawProgress = ((diagDistPx - slopPx) / (effectiveCommitPx - slopPx).coerceAtLeast(1f)).coerceIn(0f, 1f)
+
+        val nearBottomChin = rawY >= (screenBounds.bottom.toFloat() - dpToPx(DIAGONAL_BOTTOM_CHIN_SLIDE_BAND_DP))
+        val angleFactor = if (nearBottomChin || isDiagonalBackArmed) {
+            1f
+        } else {
+            val fullFloorDy = posInward * cachedTanDiagonalDisambigLow
+            val zeroFloorDy = fullFloorDy * 0.5f
+            when {
+                posDy >= fullFloorDy -> 1f
+                posDy <= zeroFloorDy -> 0f
+                else -> ((posDy - zeroFloorDy) / (fullFloorDy - zeroFloorDy).coerceAtLeast(0.001f)).coerceIn(0f, 1f)
+            }
+        }
+        val progress = (rawProgress * angleFactor).coerceIn(0f, 1f)
+        lastDiagonalBackProgress = progress
+
+        if (progress >= 1.0f) {
+            if (!isDiagonalBackArmed && !diagonalTickEmitted) {
+                diagonalTickEmitted = true
+                hapticPerformer.performHaptic(SwitcherHapticCue.DELEGATED_BACK_TICK)
+            }
+            isDiagonalBackArmed = true
+            diagonalDisarmedByHysteresis = false
+        } else if (isDiagonalBackArmed && progress < DIAGONAL_DISARM_HYSTERESIS_PROGRESS) {
+            isDiagonalBackArmed = false
+            diagonalTickEmitted = false
+            diagonalDisarmedByHysteresis = true
+        }
+
+        onDelegatedBackVisualChanged(
+            DelegatedBackVisualState(
+                isActive = true,
+                edge = activeEdge,
+                anchorY = downRawY,
+                progress = progress,
+                isArmed = isDiagonalBackArmed,
+            ),
+            null,
+        )
+    }
+
     private fun computeInwardDx(rawX: Float): Float =
         if (activeEdge == EdgeSide.LEFT) rawX - downRawX else downRawX - rawX
 
@@ -3760,6 +4298,19 @@ class SwitcherStateMachine(
         const val SLIDEBAR_SWIPE_DISMISS_THRESHOLD_DP: Float = 56f
         const val SLIDEBAR_SWIPE_DISARM_HYSTERESIS_DP: Float = 10f
         const val SLIDEBAR_HORIZONTAL_DOMINANCE_RATIO: Float = 1.25f
+        const val DIAGONAL_CLASSIFY_RADIUS_DP: Float = 18f
+        const val DIAGONAL_DISAMBIG_RADIUS_DP: Float = 24f
+        const val DIAGONAL_DISAMBIG_BAND_DEG: Float = 6f
+        const val DIAGONAL_MAX_ANGLE_DEG: Float = 82f
+        const val COT_MAX_ANGLE_82_DEG: Float = 0.14054083f
+        const val DIAGONAL_MIN_INWARD_DX_DP: Float = 6f
+        const val DIAGONAL_PROGRESS_SLOP_DP: Float = 10f
+        const val DIAGONAL_MIN_REACHABLE_COMMIT_DP: Float = 28f
+        const val DIAGONAL_BOTTOM_CLEARANCE_DP: Float = 8f
+        const val DIAGONAL_BOTTOM_CHIN_SLIDE_BAND_DP: Float = 24f
+        const val DIAGONAL_DISARM_HYSTERESIS_PROGRESS: Float = 0.72f
+        const val DIAGONAL_QUICK_FLICK_MIN_DP: Float = 24f
+        const val DIAGONAL_QUICK_FLICK_MAX_MS: Long = 160L
         private const val MAX_DRIFT_RATIO: Float = 1.35f
         private const val DEFAULT_FRAME_NANOS: Long = 8_333_333L
 
@@ -4171,7 +4722,28 @@ internal class SwitcherSessionCoordinator(
             renderer.triggerCloseUnsupportedFeedback(edge, targetItem)
         },
         liveVisibleForegroundAppsProvider = liveVisibleForegroundAppsProvider,
+        onDelegatedBackVisualChanged = { visualState, returnFromProgress ->
+            if (!isTornDown) {
+                if (returnFromProgress != null) {
+                    backSpringEdge = visualState.edge
+                    backSpringAnchorY = visualState.anchorY
+                    startBackArrowReturnAnimation(returnFromProgress)
+                } else if (visualState.isActive) {
+                    stopBackArrowFrameClock()
+                    backSpringEdge = visualState.edge
+                    backSpringAnchorY = visualState.anchorY
+                    backArrowSpring.snapTo(visualState.progress)
+                    renderer.renderDelegatedBack(visualState)
+                } else {
+                    stopBackArrowFrameClock()
+                    backArrowSpring.snapTo(0f)
+                    renderer.renderDelegatedBack(visualState)
+                }
+            }
+        },
     )
+
+    private var ignoreCurrentEdgeStreamUntilUp: Boolean = false
 
     private var activeTargetZone: SwipeTargetZone? = null
     private var activeBackRole: EdgeRole = EdgeRole.SLIDE
@@ -4245,6 +4817,7 @@ internal class SwitcherSessionCoordinator(
         if (isTornDown || !isSessionStillValid()) return false
 
         if (action == OverlayTouchListener.ACTION_DOWN) {
+            ignoreCurrentEdgeStreamUntilUp = false
             val resolvedZone = resolveDownZone(rawY, switchrBounds, delegatedBackZones)
             if (resolvedZone == null) {
                 activeTargetZone = null
@@ -4299,6 +4872,24 @@ internal class SwitcherSessionCoordinator(
             return true
         }
 
+        if (ignoreCurrentEdgeStreamUntilUp) {
+            when (action) {
+                OverlayTouchListener.ACTION_MOVE -> return true
+                OverlayTouchListener.ACTION_UP -> {
+                    ignoreCurrentEdgeStreamUntilUp = false
+                    activeTargetZone = null
+                    stateMachine.onEdgeTouchUp(rawX, rawY, eventTimeMs)
+                    return true
+                }
+                OverlayTouchListener.ACTION_CANCEL -> {
+                    ignoreCurrentEdgeStreamUntilUp = false
+                    activeTargetZone = null
+                    stateMachine.onEdgeTouchCancel()
+                    return true
+                }
+            }
+        }
+
         val zone = activeTargetZone ?: return false
         return when (zone) {
             SwipeTargetZone.DELEGATED_BACK -> handleDelegatedBackStream(edge, action, rawX, rawY, eventTimeMs)
@@ -4307,6 +4898,10 @@ internal class SwitcherSessionCoordinator(
                     OverlayTouchListener.ACTION_MOVE -> {
                         if (rawX.isFinite()) activeSwitcherLastRawX = rawX
                         stateMachine.onEdgeTouchMove(rawX, rawY, eventTimeMs)
+                        if (stateMachine.isIgnoringRemainingEdgeTouchStream) {
+                            ignoreCurrentEdgeStreamUntilUp = true
+                            activeTargetZone = null
+                        }
                     }
                     OverlayTouchListener.ACTION_UP -> {
                         if (rawX.isFinite()) activeSwitcherLastRawX = rawX
@@ -4326,6 +4921,10 @@ internal class SwitcherSessionCoordinator(
     fun onTimerTick(token: TimerToken, uptimeMs: Long) {
         if (isTornDown || !isSessionStillValid()) return
         stateMachine.onTimerTick(token, uptimeMs)
+        if (stateMachine.isIgnoringRemainingEdgeTouchStream) {
+            ignoreCurrentEdgeStreamUntilUp = true
+            activeTargetZone = null
+        }
     }
 
     fun onMruSnapshotUpdated(snapshot: MruRuntimeSnapshot) {
@@ -4353,6 +4952,7 @@ internal class SwitcherSessionCoordinator(
     }
 
     fun cancelAllActive() {
+        ignoreCurrentEdgeStreamUntilUp = false
         activeTargetZone = null
         stopBackArrowFrameClock()
         backTracker.reset()
@@ -4363,6 +4963,7 @@ internal class SwitcherSessionCoordinator(
 
     fun teardown() {
         isTornDown = true
+        ignoreCurrentEdgeStreamUntilUp = false
         activeTargetZone = null
         backSpringFrameClockActive = false
         timerScheduler.cancelAll()
@@ -4934,6 +5535,15 @@ internal class SwitcherSessionCoordinator(
                     if (counter == TelemetryCounterKind.LIVE_SWITCH) 1 else 0,
                 liveRollbacksExecuted = current.liveRollbacksExecuted +
                     if (counter == TelemetryCounterKind.LIVE_ROLLBACK) 1 else 0,
+                delegatedBackCommits = current.delegatedBackCommits +
+                    if (counter == TelemetryCounterKind.DIAGONAL_BACK) 1 else 0,
+                delegatedBackCancels = current.delegatedBackCancels +
+                    if (counter == TelemetryCounterKind.DIAGONAL_BACK_CANCEL) 1 else 0,
+                lastActionSummary = when (counter) {
+                    TelemetryCounterKind.DIAGONAL_BACK -> "DIAGONAL_BACK(${activeSwitcherEdge.name})"
+                    TelemetryCounterKind.DIAGONAL_BACK_CANCEL -> "DIAGONAL_BACK_CANCEL(${activeSwitcherEdge.name})"
+                    else -> current.lastActionSummary
+                },
             )
         }
     }

@@ -318,6 +318,16 @@ object SwitcherPreferencesCodec {
         booleanPreferencesKey("notification_badges_enabled_v1")
     val KEY_SLIDEBAR_QUICK_SEARCH_ENABLED: Preferences.Key<Boolean> =
         booleanPreferencesKey("slidebar_quick_search_enabled_v1")
+    val KEY_DIAGONAL_DOWN_ACTION: Preferences.Key<String> =
+        stringPreferencesKey("diagonal_down_action_v1")
+    val KEY_DIAGONAL_MIN_ANGLE_DEG: Preferences.Key<Float> =
+        floatPreferencesKey("diagonal_min_angle_deg_v1")
+    val KEY_DIAGONAL_BACK_COMMIT_DISTANCE_DP: Preferences.Key<Float> =
+        floatPreferencesKey("diagonal_back_commit_distance_dp_v1")
+    val KEY_DIAGONAL_APPLY_ON_SLIDEBAR_EDGE: Preferences.Key<Boolean> =
+        booleanPreferencesKey("diagonal_apply_on_slidebar_edge_v1")
+    val KEY_SLIDEBAR_OPEN_DIRECTLY_EXPANDED: Preferences.Key<Boolean> =
+        booleanPreferencesKey("slidebar_open_directly_expanded_v1")
 
     private fun decodeBoundedFloat(
         prefs: Preferences,
@@ -437,6 +447,26 @@ object SwitcherPreferencesCodec {
             ),
             notificationBadgesEnabled = prefs[KEY_NOTIFICATION_BADGES_ENABLED] ?: false,
             slidebarQuickSearchEnabled = prefs[KEY_SLIDEBAR_QUICK_SEARCH_ENABLED] ?: false,
+            diagonalDownAction = EdgeDiagonalAction.fromStorageName(
+                prefs[KEY_DIAGONAL_DOWN_ACTION],
+                default = EdgeDiagonalAction.BACK,
+            ),
+            diagonalMinAngleDeg = decodeBoundedFloat(
+                prefs,
+                KEY_DIAGONAL_MIN_ANGLE_DEG,
+                SwitcherConfig.MIN_DIAGONAL_MIN_ANGLE_DEG,
+                SwitcherConfig.MAX_DIAGONAL_MIN_ANGLE_DEG,
+                SwitcherConfig.DEFAULT_DIAGONAL_MIN_ANGLE_DEG,
+            ),
+            diagonalBackCommitDistanceDp = decodeBoundedFloat(
+                prefs,
+                KEY_DIAGONAL_BACK_COMMIT_DISTANCE_DP,
+                SwitcherConfig.MIN_DIAGONAL_COMMIT_DISTANCE_DP,
+                SwitcherConfig.MAX_DIAGONAL_COMMIT_DISTANCE_DP,
+                SwitcherConfig.DEFAULT_DIAGONAL_COMMIT_DISTANCE_DP,
+            ),
+            diagonalGestureApplyOnSlidebarEdge = prefs[KEY_DIAGONAL_APPLY_ON_SLIDEBAR_EDGE] ?: false,
+            slidebarOpenDirectlyExpanded = prefs[KEY_SLIDEBAR_OPEN_DIRECTLY_EXPANDED] ?: false,
         )
     }
 
@@ -466,6 +496,11 @@ object SwitcherPreferencesCodec {
         prefs[KEY_DEBUG_TRACING_ENABLED] = config.debugTracingEnabled
         prefs[KEY_NOTIFICATION_BADGES_ENABLED] = config.notificationBadgesEnabled
         prefs[KEY_SLIDEBAR_QUICK_SEARCH_ENABLED] = config.slidebarQuickSearchEnabled
+        prefs[KEY_DIAGONAL_DOWN_ACTION] = config.diagonalDownAction.name
+        prefs[KEY_DIAGONAL_MIN_ANGLE_DEG] = config.diagonalMinAngleDeg
+        prefs[KEY_DIAGONAL_BACK_COMMIT_DISTANCE_DP] = config.diagonalBackCommitDistanceDp
+        prefs[KEY_DIAGONAL_APPLY_ON_SLIDEBAR_EDGE] = config.diagonalGestureApplyOnSlidebarEdge
+        prefs[KEY_SLIDEBAR_OPEN_DIRECTLY_EXPANDED] = config.slidebarOpenDirectlyExpanded
     }
 }
 

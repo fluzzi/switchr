@@ -37,9 +37,33 @@ enum class SlideVerticalAction {
     }
 }
 
+enum class EdgeDiagonalAction {
+    NONE,
+    BACK,
+    ;
+
+    fun toSystemGlobalActionOrNull(): SystemGlobalAction? = when (this) {
+        NONE -> null
+        BACK -> SystemGlobalAction.BACK
+    }
+
+    companion object {
+        fun fromStorageName(
+            raw: String?,
+            default: EdgeDiagonalAction = BACK,
+        ): EdgeDiagonalAction {
+            if (raw == null) return default
+            val normalized = raw.trim().uppercase(java.util.Locale.ROOT)
+            if (normalized.isEmpty()) return default
+            return entries.firstOrNull { it.name == normalized } ?: default
+        }
+    }
+}
+
 /**
  * Immutable configuration for Slide visual preset, configurable vertical Slide actions,
- * Live Switching, 1D bottom-up Slidebar ordering, and 1A Quick Flip.
+ * diagonal edge-down Back gesture, direct latched Slidebar mode, Live Switching,
+ * 1D bottom-up Slidebar ordering, and 1A Quick Flip.
  * Opposite-edge swipe is intentionally fixed to CLOSE_APP per GEMINI.md and is not configurable.
  */
 class SwitcherConfig private constructor(
@@ -68,7 +92,15 @@ class SwitcherConfig private constructor(
     val swipeDownThresholdDp: Float,
     val notificationBadgesEnabled: Boolean,
     val slidebarQuickSearchEnabled: Boolean,
+    val diagonalDownAction: EdgeDiagonalAction,
+    val diagonalMinAngleDeg: Float,
+    val diagonalBackCommitDistanceDp: Float,
+    val diagonalGestureApplyOnSlidebarEdge: Boolean,
+    val slidebarOpenDirectlyExpanded: Boolean,
 ) {
+    val isDiagonalDownBackEnabled: Boolean
+        get() = diagonalDownAction != EdgeDiagonalAction.NONE
+
     init {
         require(overlayOpacity.isFinite() && overlayOpacity in MIN_OVERLAY_OPACITY..MAX_OVERLAY_OPACITY) {
             "overlayOpacity ($overlayOpacity) must be finite and in $MIN_OVERLAY_OPACITY..$MAX_OVERLAY_OPACITY"
@@ -109,6 +141,20 @@ class SwitcherConfig private constructor(
             "swipeDownThresholdDp ($swipeDownThresholdDp) must be finite and in " +
                 "$MIN_SWIPE_DOWN_THRESHOLD_DP..$MAX_SWIPE_DOWN_THRESHOLD_DP"
         }
+        require(
+            diagonalMinAngleDeg.isFinite() &&
+                diagonalMinAngleDeg in MIN_DIAGONAL_MIN_ANGLE_DEG..MAX_DIAGONAL_MIN_ANGLE_DEG,
+        ) {
+            "diagonalMinAngleDeg ($diagonalMinAngleDeg) must be finite and in " +
+                "$MIN_DIAGONAL_MIN_ANGLE_DEG..$MAX_DIAGONAL_MIN_ANGLE_DEG"
+        }
+        require(
+            diagonalBackCommitDistanceDp.isFinite() &&
+                diagonalBackCommitDistanceDp in MIN_DIAGONAL_COMMIT_DISTANCE_DP..MAX_DIAGONAL_COMMIT_DISTANCE_DP,
+        ) {
+            "diagonalBackCommitDistanceDp ($diagonalBackCommitDistanceDp) must be finite and in " +
+                "$MIN_DIAGONAL_COMMIT_DISTANCE_DP..$MAX_DIAGONAL_COMMIT_DISTANCE_DP"
+        }
     }
 
     fun copy(
@@ -137,6 +183,11 @@ class SwitcherConfig private constructor(
         swipeDownThresholdDp: Float = this.swipeDownThresholdDp,
         notificationBadgesEnabled: Boolean = this.notificationBadgesEnabled,
         slidebarQuickSearchEnabled: Boolean = this.slidebarQuickSearchEnabled,
+        diagonalDownAction: EdgeDiagonalAction = this.diagonalDownAction,
+        diagonalMinAngleDeg: Float = this.diagonalMinAngleDeg,
+        diagonalBackCommitDistanceDp: Float = this.diagonalBackCommitDistanceDp,
+        diagonalGestureApplyOnSlidebarEdge: Boolean = this.diagonalGestureApplyOnSlidebarEdge,
+        slidebarOpenDirectlyExpanded: Boolean = this.slidebarOpenDirectlyExpanded,
     ): SwitcherConfig = invoke(
         slidePreset = slidePreset,
         swipeDownAction = swipeDownAction,
@@ -163,6 +214,11 @@ class SwitcherConfig private constructor(
         swipeDownThresholdDp = swipeDownThresholdDp,
         notificationBadgesEnabled = notificationBadgesEnabled,
         slidebarQuickSearchEnabled = slidebarQuickSearchEnabled,
+        diagonalDownAction = diagonalDownAction,
+        diagonalMinAngleDeg = diagonalMinAngleDeg,
+        diagonalBackCommitDistanceDp = diagonalBackCommitDistanceDp,
+        diagonalGestureApplyOnSlidebarEdge = diagonalGestureApplyOnSlidebarEdge,
+        slidebarOpenDirectlyExpanded = slidebarOpenDirectlyExpanded,
     )
 
     override fun equals(other: Any?): Boolean {
@@ -192,7 +248,12 @@ class SwitcherConfig private constructor(
             debugTracingEnabled == other.debugTracingEnabled &&
             swipeDownThresholdDp == other.swipeDownThresholdDp &&
             notificationBadgesEnabled == other.notificationBadgesEnabled &&
-            slidebarQuickSearchEnabled == other.slidebarQuickSearchEnabled
+            slidebarQuickSearchEnabled == other.slidebarQuickSearchEnabled &&
+            diagonalDownAction == other.diagonalDownAction &&
+            diagonalMinAngleDeg == other.diagonalMinAngleDeg &&
+            diagonalBackCommitDistanceDp == other.diagonalBackCommitDistanceDp &&
+            diagonalGestureApplyOnSlidebarEdge == other.diagonalGestureApplyOnSlidebarEdge &&
+            slidebarOpenDirectlyExpanded == other.slidebarOpenDirectlyExpanded
     }
 
     override fun hashCode(): Int {
@@ -221,6 +282,11 @@ class SwitcherConfig private constructor(
         result = 31 * result + swipeDownThresholdDp.hashCode()
         result = 31 * result + notificationBadgesEnabled.hashCode()
         result = 31 * result + slidebarQuickSearchEnabled.hashCode()
+        result = 31 * result + diagonalDownAction.hashCode()
+        result = 31 * result + diagonalMinAngleDeg.hashCode()
+        result = 31 * result + diagonalBackCommitDistanceDp.hashCode()
+        result = 31 * result + diagonalGestureApplyOnSlidebarEdge.hashCode()
+        result = 31 * result + slidebarOpenDirectlyExpanded.hashCode()
         return result
     }
 
@@ -242,7 +308,12 @@ class SwitcherConfig private constructor(
             "debugTracingEnabled=$debugTracingEnabled, " +
             "swipeDownThresholdDp=$swipeDownThresholdDp, " +
             "notificationBadgesEnabled=$notificationBadgesEnabled, " +
-            "slidebarQuickSearchEnabled=$slidebarQuickSearchEnabled)"
+            "slidebarQuickSearchEnabled=$slidebarQuickSearchEnabled, " +
+            "diagonalDownAction=$diagonalDownAction, " +
+            "diagonalMinAngleDeg=$diagonalMinAngleDeg, " +
+            "diagonalBackCommitDistanceDp=$diagonalBackCommitDistanceDp, " +
+            "diagonalGestureApplyOnSlidebarEdge=$diagonalGestureApplyOnSlidebarEdge, " +
+            "slidebarOpenDirectlyExpanded=$slidebarOpenDirectlyExpanded)"
 
     companion object {
         const val MIN_OVERLAY_OPACITY: Float = 0.40f
@@ -288,6 +359,14 @@ class SwitcherConfig private constructor(
         const val MAX_SWIPE_DOWN_THRESHOLD_DP: Float = 220f
         const val DEFAULT_SWIPE_DOWN_THRESHOLD_DP: Float = 152f
 
+        const val MIN_DIAGONAL_MIN_ANGLE_DEG: Float = 25f
+        const val MAX_DIAGONAL_MIN_ANGLE_DEG: Float = 60f
+        const val DEFAULT_DIAGONAL_MIN_ANGLE_DEG: Float = 36f
+
+        const val MIN_DIAGONAL_COMMIT_DISTANCE_DP: Float = 32f
+        const val MAX_DIAGONAL_COMMIT_DISTANCE_DP: Float = 76f
+        const val DEFAULT_DIAGONAL_COMMIT_DISTANCE_DP: Float = 48f
+
         operator fun invoke(
             slidePreset: SlideVisualPreset = SlideVisualPreset.MATERIAL_YOU_TONAL,
             swipeDownAction: SlideVerticalAction = SlideVerticalAction.HOME,
@@ -314,6 +393,11 @@ class SwitcherConfig private constructor(
             swipeDownThresholdDp: Float = DEFAULT_SWIPE_DOWN_THRESHOLD_DP,
             notificationBadgesEnabled: Boolean = false,
             slidebarQuickSearchEnabled: Boolean = false,
+            diagonalDownAction: EdgeDiagonalAction = EdgeDiagonalAction.BACK,
+            diagonalMinAngleDeg: Float = DEFAULT_DIAGONAL_MIN_ANGLE_DEG,
+            diagonalBackCommitDistanceDp: Float = DEFAULT_DIAGONAL_COMMIT_DISTANCE_DP,
+            diagonalGestureApplyOnSlidebarEdge: Boolean = false,
+            slidebarOpenDirectlyExpanded: Boolean = false,
         ): SwitcherConfig = SwitcherConfig(
             slidePreset = slidePreset,
             swipeDownAction = swipeDownAction,
@@ -340,6 +424,11 @@ class SwitcherConfig private constructor(
             swipeDownThresholdDp = swipeDownThresholdDp,
             notificationBadgesEnabled = notificationBadgesEnabled,
             slidebarQuickSearchEnabled = slidebarQuickSearchEnabled,
+            diagonalDownAction = diagonalDownAction,
+            diagonalMinAngleDeg = diagonalMinAngleDeg,
+            diagonalBackCommitDistanceDp = diagonalBackCommitDistanceDp,
+            diagonalGestureApplyOnSlidebarEdge = diagonalGestureApplyOnSlidebarEdge,
+            slidebarOpenDirectlyExpanded = slidebarOpenDirectlyExpanded,
         )
     }
 }
