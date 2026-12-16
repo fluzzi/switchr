@@ -1,8 +1,13 @@
 package com.switchr.app.ui
 
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
@@ -46,6 +51,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.pm.PackageInfoCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.switchr.app.R
@@ -105,6 +111,9 @@ class MainActivity : ComponentActivity() {
         StandardController(applicationContext)
     }
     private val notificationListenerGrantedFlow = MutableStateFlow(false)
+    private val installedAppVersion: AppVersionDisplay by lazy(LazyThreadSafetyMode.NONE) {
+        resolveInstalledAppVersion()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -502,6 +511,9 @@ class MainActivity : ComponentActivity() {
                             onClearDebugTrace = {
                                 SwitchrAccessibilityService.clearDebugTrace()
                             },
+                            appVersion = installedAppVersion,
+                            onOpenGitHubReleases = ::openGitHubReleasesLatest,
+                            onCopyObtainiumUrl = ::copyObtainiumRepoUrl,
                             modifier = contentModifier,
                         )
                     }
@@ -676,6 +688,61 @@ class MainActivity : ComponentActivity() {
         if (!launched) {
             openAppDetailsSettings()
         }
+    }
+
+    private fun resolveInstalledAppVersion(): AppVersionDisplay {
+        val info = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(
+                    packageName,
+                    PackageManager.PackageInfoFlags.of(0L),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }
+        } catch (_: PackageManager.NameNotFoundException) {
+            null
+        } catch (_: RuntimeException) {
+            null
+        }
+        val rawCode = info?.let {
+            runCatching { PackageInfoCompat.getLongVersionCode(it) }.getOrNull()
+        }
+        return AppVersionDisplay.resolveSafe(
+            rawVersionName = info?.versionName,
+            rawVersionCode = rawCode,
+        )
+    }
+
+    private fun openGitHubReleasesLatest(): Boolean = try {
+        val intent = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse(AppUpdateLinks.GITHUB_RELEASES_LATEST_URL),
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        startActivity(intent)
+        true
+    } catch (_: ActivityNotFoundException) {
+        false
+    } catch (_: SecurityException) {
+        false
+    } catch (_: RuntimeException) {
+        false
+    }
+
+    private fun copyObtainiumRepoUrl(): Boolean = try {
+        val clipboard = getSystemService(ClipboardManager::class.java) ?: return false
+        clipboard.setPrimaryClip(
+            ClipData.newPlainText(
+                getString(R.string.updates_obtainium_clip_label),
+                AppUpdateLinks.GITHUB_REPO_URL,
+            ),
+        )
+        true
+    } catch (_: SecurityException) {
+        false
+    } catch (_: RuntimeException) {
+        false
     }
 }
 

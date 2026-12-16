@@ -52,6 +52,10 @@ check_apk() {
         echo "[FAIL] Forbidden permission detected in APK: android.permission.QUERY_ALL_PACKAGES" >&2
         exit 1
     fi
+    if grep -Eq "(^|['\"[:space:]])android\.permission\.REQUEST_INSTALL_PACKAGES(['\"[:space:]]|$)" <<<"$perms_output"; then
+        echo "[FAIL] Forbidden permission detected in APK: android.permission.REQUEST_INSTALL_PACKAGES" >&2
+        exit 1
+    fi
 
     echo "[PASS] APK permission audit passed: $apk_path"
 }

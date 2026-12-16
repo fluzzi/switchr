@@ -1,0 +1,195 @@
+name: Release Signed APK
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      ref_tag:
+        description: 'Release tag to build (for example v1.0.1)'
+        required: false
+        type: string
+      version_name:
+        description: 'Optional SemVer override (must match tag without leading v)'
+        required: false
+        type: string
+      version_code:
+        description: 'Optional integer versionCode override (>= 2 unless 1.0.0)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, Audit & Publish Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve and validate SemVer release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          INPUT_REF_TAG: ${{ inputs.ref_tag }}
+          INPUT_VERSION_NAME: ${{ inputs.version_name }}
+          INPUT_VERSION_CODE: ${{ inputs.version_code }}
+        run: |
+          set -euo pipefail
+
+          RELEASE_TAG=""
+          if [[ "${EVENT_NAME:-}" == "push" ]]; then
+              if [[ "${REF_TYPE:-}" != "tag" || -z "${REF_NAME:-}" ]]; then
+                  echo "[FAIL] push trigger must target an annotated/lightweight SemVer tag" >&2
+                  exit 1
+              fi
+              RELEASE_TAG="$REF_NAME"
+          elif [[ "${EVENT_NAME:-}" == "workflow_dispatch" ]]; then
+              if [[ -n "${INPUT_REF_TAG:-}" ]]; then
+                  RELEASE_TAG="$INPUT_REF_TAG"
+              elif [[ "${REF_TYPE:-}" == "tag" && -n "${REF_NAME:-}" ]]; then
+                  RELEASE_TAG="$REF_NAME"
+              elif [[ "${INPUT_VERSION_NAME:-}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+                  RELEASE_TAG="v${INPUT_VERSION_NAME}"
+              else
+                  echo "[FAIL] workflow_dispatch requires ref_tag, tag ref, or valid version_name" >&2
+                  exit 1
+              fi
+          else
+              echo "[FAIL] Unsupported trigger event: ${EVENT_NAME:-<empty>}" >&2
+              exit 1
+          fi
+
+          if [[ "$RELEASE_TAG" =~ [[:cntrl:]] ]] || [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "[FAIL] Release tag must strictly match vMAJOR.MINOR.PATCH: $RELEASE_TAG" >&2
+              exit 1
+          fi
+
+          MAJOR="${BASH_REMATCH[1]}"
+          MINOR="${BASH_REMATCH[2]}"
+          PATCH="${BASH_REMATCH[3]}"
+
+          if (( ${#MAJOR} > 6 || ${#MINOR} > 2 || ${#PATCH} > 2 )); then
+              echo "[FAIL] SemVer components exceed supported digit limits: $RELEASE_TAG" >&2
+              exit 1
+          fi
+          if (( 10#$MAJOR > 210000 || 10#$MINOR > 99 || 10#$PATCH > 99 )); then
+              echo "[FAIL] SemVer components exceed versionCode bounds (MAJOR<=210000, MINOR<=99, PATCH<=99): $RELEASE_TAG" >&2
+              exit 1
+          fi
+
+          DERIVED_VERSION_NAME="${MAJOR}.${MINOR}.${PATCH}"
+          DERIVED_VERSION_CODE=$(( 10#$MAJOR * 10000 + 10#$MINOR * 100 + 10#$PATCH ))
+
+          if [[ -n "${INPUT_VERSION_NAME:-}" && "$INPUT_VERSION_NAME" != "$DERIVED_VERSION_NAME" ]]; then
+              echo "[FAIL] version_name ($INPUT_VERSION_NAME) does not match tag version ($DERIVED_VERSION_NAME)" >&2
+              exit 1
+          fi
+          VERSION_NAME="$DERIVED_VERSION_NAME"
+
+          if [[ -n "${INPUT_VERSION_CODE:-}" ]]; then
+              if [[ ! "$INPUT_VERSION_CODE" =~ ^[1-9][0-9]{0,9}$ ]]; then
+                  echo "[FAIL] version_code must be a positive 32-bit integer: $INPUT_VERSION_CODE" >&2
+                  exit 1
+              fi
+              if (( 10#$INPUT_VERSION_CODE > 2147483647 )); then
+                  echo "[FAIL] version_code exceeds 2147483647: $INPUT_VERSION_CODE" >&2
+                  exit 1
+              fi
+              if [[ "$VERSION_NAME" != "1.0.0" ]] && (( 10#$INPUT_VERSION_CODE < 2 )); then
+                  echo "[FAIL] version_code must be >= 2 for versions other than 1.0.0: $INPUT_VERSION_CODE" >&2
+                  exit 1
+              fi
+              VERSION_CODE="$INPUT_VERSION_CODE"
+          else
+              if (( DERIVED_VERSION_CODE < 2 )); then
+                  echo "[FAIL] Derived versionCode must be >= 2 (got $DERIVED_VERSION_CODE for $RELEASE_TAG)" >&2
+                  exit 1
+              fi
+              VERSION_CODE="$DERIVED_VERSION_CODE"
+          fi
+
+          {
+              printf 'tag_ref=refs/tags/%s\n' "$RELEASE_TAG"
+              printf 'tag_name=%s\n' "$RELEASE_TAG"
+              printf 'version_name=%s\n' "$VERSION_NAME"
+              printf 'version_code=%s\n' "$VERSION_CODE"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout verified release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag_ref }}
+          fetch-depth: 1
+
+      - name: Decode keystore and build signed release via Docker
+        env:
+          SWITCHR_KEYSTORE_BASE64: ${{ secrets.SWITCHR_KEYSTORE_BASE64 }}
+          SWITCHR_KEYSTORE_PASSWORD: ${{ secrets.SWITCHR_KEYSTORE_PASSWORD }}
+          SWITCHR_KEY_ALIAS: ${{ secrets.SWITCHR_KEY_ALIAS }}
+          SWITCHR_KEY_PASSWORD: ${{ secrets.SWITCHR_KEY_PASSWORD }}
+          KEYSTORE_FILE: ${{ runner.temp }}/release.jks
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          set +x
+
+          missing_secrets=()
+          [[ -z "${SWITCHR_KEYSTORE_BASE64:-}" ]] && missing_secrets+=("SWITCHR_KEYSTORE_BASE64")
+          [[ -z "${SWITCHR_KEYSTORE_PASSWORD:-}" ]] && missing_secrets+=("SWITCHR_KEYSTORE_PASSWORD")
+          [[ -z "${SWITCHR_KEY_ALIAS:-}" ]] && missing_secrets+=("SWITCHR_KEY_ALIAS")
+          [[ -z "${SWITCHR_KEY_PASSWORD:-}" ]] && missing_secrets+=("SWITCHR_KEY_PASSWORD")
+          if [[ ${#missing_secrets[@]} -gt 0 ]]; then
+              echo "[FAIL] Missing required release secrets: ${missing_secrets[*]}" >&2
+              exit 1
+          fi
+
+          umask 077
+          : > "$KEYSTORE_FILE"
+          chmod 0600 "$KEYSTORE_FILE"
+          printf '%s' "$SWITCHR_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_FILE"
+          if [[ ! -s "$KEYSTORE_FILE" ]]; then
+              echo "[FAIL] Decoded release keystore is empty" >&2
+              exit 1
+          fi
+          unset SWITCHR_KEYSTORE_BASE64
+
+          export SWITCHR_KEYSTORE_PATH="$KEYSTORE_FILE"
+          bash scripts/release.sh --version-name "$VERSION_NAME" --version-code "$VERSION_CODE"
+
+          (cd dist && sha256sum -c "Switchr-v${VERSION_NAME}-release.apk.sha256")
+
+      - name: Remove temporary release keystore
+        if: always()
+        env:
+          KEYSTORE_FILE: ${{ runner.temp }}/release.jks
+        run: |
+          set -euo pipefail
+          rm -f "$KEYSTORE_FILE"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ steps.meta.outputs.tag_name }}
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+        run: |
+          set -euo pipefail
+          APK_FILE="dist/Switchr-v${VERSION_NAME}-release.apk"
+          SHA_FILE="dist/Switchr-v${VERSION_NAME}-release.apk.sha256"
+          if [[ ! -s "$APK_FILE" || ! -s "$SHA_FILE" ]]; then
+              echo "[FAIL] Missing or empty release artifacts: $APK_FILE / $SHA_FILE" >&2
+              exit 1
+          fi
+          gh release create "$TAG_NAME" \
+            "$APK_FILE" \
+            "$SHA_FILE" \
+            --verify-tag \
+            --title "Switchr v${VERSION_NAME}" \
+            --generate-notes

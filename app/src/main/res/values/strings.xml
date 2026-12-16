@@ -364,4 +364,18 @@
     <string name="icons_shape_octagon">Octagon</string>
     <string name="icons_shape_crop">Crop</string>
     <string name="icons_shape_custom">Custom</string>
+
+    <!-- Offline Updates & Obtainium -->
+    <string name="updates_section_title">Versión y Actualizaciones Offline</string>
+    <string name="updates_installed_version">Versión instalada: %1$s</string>
+    <string name="updates_privacy_body">Switchr tiene 0 permisos de red y nunca descarga ni instala APKs por su cuenta. Puedes comprobar nuevas versiones en GitHub Releases o automatizar avisos con Obtainium.</string>
+    <string name="updates_repo_url_label">URL Obtainium: %1$s</string>
+    <string name="updates_btn_check_github">Buscar actualizaciones en GitHub</string>
+    <string name="updates_btn_copy_obtainium">Copiar URL para Obtainium</string>
+    <string name="updates_btn_copied_obtainium">URL copiada para Obtainium</string>
+    <string name="updates_obtainium_clip_label">Switchr GitHub URL</string>
+    <string name="updates_feedback_opened_browser">Abriendo GitHub Releases en el navegador externo…</string>
+    <string name="updates_feedback_no_browser">No se encontró un navegador externo para abrir GitHub Releases.</string>
+    <string name="updates_feedback_copied">URL copiada al portapapeles: %1$s</string>
+    <string name="updates_feedback_clipboard_error">No se pudo acceder al portapapeles del sistema.</string>
 </resources>

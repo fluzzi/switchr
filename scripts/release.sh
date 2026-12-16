@@ -33,12 +33,20 @@ trim_outer_whitespace() {
 
 TEMP_BUILD_CTX=""
 TMP_APK=""
+TMP_SHA256=""
+PUBLISHED_APK_PENDING_SIDECAR=""
 cleanup() {
     if [[ -n "${TEMP_BUILD_CTX:-}" && -d "$TEMP_BUILD_CTX" ]]; then
         rm -rf "$TEMP_BUILD_CTX"
     fi
     if [[ -n "${TMP_APK:-}" && -f "$TMP_APK" ]]; then
         rm -f "$TMP_APK"
+    fi
+    if [[ -n "${TMP_SHA256:-}" && -f "$TMP_SHA256" ]]; then
+        rm -f "$TMP_SHA256"
+    fi
+    if [[ -n "${PUBLISHED_APK_PENDING_SIDECAR:-}" ]]; then
+        rm -f "$PUBLISHED_APK_PENDING_SIDECAR" "${PUBLISHED_APK_PENDING_SIDECAR}.sha256"
     fi
 }
 trap cleanup EXIT INT TERM
@@ -420,17 +428,33 @@ fi
 
 mkdir -p "$OUT_DIR"
 FINAL_APK="$OUT_DIR/Switchr-v${EXPECTED_VERSION_NAME}-release.apk"
+FINAL_SHA256="${FINAL_APK}.sha256"
+APK_BASENAME="$(basename -- "$FINAL_APK")"
+
 TMP_APK="$(mktemp "$OUT_DIR/.Switchr-v${EXPECTED_VERSION_NAME}-release.apk.tmp.XXXXXX")"
 cp -f "$RELEASE_APK_SRC" "$TMP_APK"
 chmod 0644 "$TMP_APK"
+PUBLISHED_APK_PENDING_SIDECAR="$FINAL_APK"
 mv -f "$TMP_APK" "$FINAL_APK"
 TMP_APK=""
 
 APK_BYTES="$(stat -c "%s" "$FINAL_APK")"
 APK_HUMAN="$(ls -lh "$FINAL_APK" | awk '{print $5}')"
 APK_SHA256="$(sha256sum "$FINAL_APK" | awk '{print $1}')"
+if [[ ! "$APK_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "[FAIL] Invalid SHA-256 digest computed for release APK" >&2
+    exit 1
+fi
+
+TMP_SHA256="$(mktemp "$OUT_DIR/.${APK_BASENAME}.sha256.tmp.XXXXXX")"
+printf '%s  %s\n' "$APK_SHA256" "$APK_BASENAME" > "$TMP_SHA256"
+chmod 0644 "$TMP_SHA256"
+mv -f "$TMP_SHA256" "$FINAL_SHA256"
+TMP_SHA256=""
+PUBLISHED_APK_PENDING_SIDECAR=""
 
 echo "[PASS] Signed release APK published: $FINAL_APK"
+echo "[PASS] Release SHA-256 sidecar published: $FINAL_SHA256"
 echo "[INFO] Version: ${EXPECTED_VERSION_NAME} (versionCode=${EXPECTED_VERSION_CODE})"
 echo "[INFO] Size: ${APK_BYTES} bytes (${APK_HUMAN})"
 echo "[INFO] SHA-256: ${APK_SHA256}"

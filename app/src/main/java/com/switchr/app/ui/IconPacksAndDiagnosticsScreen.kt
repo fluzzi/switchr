@@ -139,6 +139,9 @@ fun IconPacksAndDiagnosticsScreen(
     onClearDebugTrace: () -> Unit = {},
     onSetIconShape: (IconShapeSpec) -> Unit = {},
     onSetLegacyReshapeMode: (LegacyIconReshapeMode) -> Unit = {},
+    appVersion: AppVersionDisplay = AppVersionDisplay.FALLBACK,
+    onOpenGitHubReleases: () -> Boolean = { false },
+    onCopyObtainiumUrl: () -> Boolean = { false },
     modifier: Modifier = Modifier,
 ) {
     var searchQuery by remember { mutableStateOf("") }
@@ -149,6 +152,16 @@ fun IconPacksAndDiagnosticsScreen(
     var diagnosticsExpanded by remember { mutableStateOf(false) }
     var lastPeekStatus by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var localCacheNonce by remember { mutableIntStateOf(0) }
+    var updateFeedback by remember { mutableStateOf<UpdateActionFeedback?>(null) }
+    var feedbackEpoch by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(feedbackEpoch, updateFeedback) {
+        val activeFeedback = updateFeedback
+        if (activeFeedback != null && !activeFeedback.isError) {
+            delay(3_500L)
+            updateFeedback = null
+        }
+    }
 
     val yesLabel = stringResource(R.string.diag_bool_yes)
     val noLabel = stringResource(R.string.diag_bool_no)
@@ -959,6 +972,32 @@ fun IconPacksAndDiagnosticsScreen(
                 }
             }
         }
+
+        // 4. Version & Offline Updates (Obtainium + External Browser)
+        item {
+            OfflineUpdatesCard(
+                appVersion = appVersion,
+                updateFeedback = updateFeedback,
+                onCheckGitHub = {
+                    val ok = onOpenGitHubReleases()
+                    feedbackEpoch++
+                    updateFeedback = if (ok) {
+                        UpdateActionFeedback.OPENED_RELEASES_IN_BROWSER
+                    } else {
+                        UpdateActionFeedback.BROWSER_UNAVAILABLE
+                    }
+                },
+                onCopyObtainium = {
+                    val ok = onCopyObtainiumUrl()
+                    feedbackEpoch++
+                    updateFeedback = if (ok) {
+                        UpdateActionFeedback.COPIED_OBTAINIUM_URL
+                    } else {
+                        UpdateActionFeedback.CLIPBOARD_UNAVAILABLE
+                    }
+                },
+            )
+        }
     }
 
     val activeTarget = pickerTarget
@@ -1009,6 +1048,95 @@ fun IconPacksAndDiagnosticsScreen(
                 showCustomShapeDialog = false
             },
         )
+    }
+}
+
+@Composable
+private fun OfflineUpdatesCard(
+    appVersion: AppVersionDisplay,
+    updateFeedback: UpdateActionFeedback?,
+    onCheckGitHub: () -> Unit,
+    onCopyObtainium: () -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.updates_section_title),
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Text(
+                text = stringResource(
+                    R.string.updates_installed_version,
+                    appVersion.formatVersionLabel(),
+                ),
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+            )
+            Text(
+                text = stringResource(R.string.updates_privacy_body),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = stringResource(
+                    R.string.updates_repo_url_label,
+                    AppUpdateLinks.GITHUB_REPO_URL,
+                ),
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                ),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilledTonalButton(
+                    onClick = onCheckGitHub,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(text = stringResource(R.string.updates_btn_check_github))
+                }
+                OutlinedButton(
+                    onClick = onCopyObtainium,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = stringResource(
+                            if (updateFeedback == UpdateActionFeedback.COPIED_OBTAINIUM_URL) {
+                                R.string.updates_btn_copied_obtainium
+                            } else {
+                                R.string.updates_btn_copy_obtainium
+                            },
+                        ),
+                    )
+                }
+            }
+            if (updateFeedback != null) {
+                val feedbackText = when (updateFeedback) {
+                    UpdateActionFeedback.OPENED_RELEASES_IN_BROWSER ->
+                        stringResource(R.string.updates_feedback_opened_browser)
+                    UpdateActionFeedback.BROWSER_UNAVAILABLE ->
+                        stringResource(R.string.updates_feedback_no_browser)
+                    UpdateActionFeedback.COPIED_OBTAINIUM_URL ->
+                        stringResource(R.string.updates_feedback_copied, AppUpdateLinks.GITHUB_REPO_URL)
+                    UpdateActionFeedback.CLIPBOARD_UNAVAILABLE ->
+                        stringResource(R.string.updates_feedback_clipboard_error)
+                }
+                Text(
+                    text = feedbackText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (updateFeedback.isError) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
+                )
+            }
+        }
     }
 }
 
