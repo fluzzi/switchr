@@ -151,12 +151,14 @@ class ManifestSecurityTest {
 
         val filesToScanForHardcodedRoot = listOf(
             File(root, "GEMINI.md"),
+            File(root, "README.md"),
             File(root, "Dockerfile.build"),
             File(root, "scripts/verify.sh"),
             File(root, "scripts/deploy.sh"),
             File(root, "scripts/release.sh"),
             File(root, "app/proguard-rules.pro"),
             File(root, "app/build.gradle.kts"),
+            File(root, ".github/workflows/release.yml"),
         )
         val forbiddenPrefix = "/home/" + "fluzzi32/git/switchr"
         for (file in filesToScanForHardcodedRoot) {
@@ -395,16 +397,20 @@ EOF
             )
             assertEquals("v2-verified release APK must pass: ${happyV2.output}", 0, happyV2.exitCode)
 
-            // Counterexample 1: QUERY_ALL_PACKAGES or missing package: rejected by both --check-apk and --check-release-apk
+            // Counterexample 1: QUERY_ALL_PACKAGES, REQUEST_INSTALL_PACKAGES, or missing package: rejected by both --check-apk and --check-release-apk
             val queryAllAapt2 = makeAapt2Stub(
                 "aapt2-query-all",
                 permsOut = "package: com.switchr.app\nuses-permission: name='android.permission.QUERY_ALL_PACKAGES'",
+            )
+            val requestInstallPackagesAapt2 = makeAapt2Stub(
+                "aapt2-request-install-packages",
+                permsOut = "package: com.switchr.app\nuses-permission: name='android.permission.REQUEST_INSTALL_PACKAGES'",
             )
             val noPackageAapt2 = makeAapt2Stub(
                 "aapt2-no-pkg",
                 permsOut = "uses-permission: name='android.permission.VIBRATE'",
             )
-            for (badAapt2 in listOf(queryAllAapt2, noPackageAapt2)) {
+            for (badAapt2 in listOf(queryAllAapt2, requestInstallPackagesAapt2, noPackageAapt2)) {
                 val resDebug = runBashCommand(
                     command = listOf("bash", "scripts/verify.sh", "--check-apk", dummyApk.absolutePath),
                     workingDir = root,
@@ -680,6 +686,27 @@ EOF
             "QUERY_ALL_PACKAGES permission",
         )
         assertManifestRejected(
+            validManifest.replace(
+                "<queries>",
+                "<uses-permission android:name=\"android.permission.REQUEST_INSTALL_PACKAGES\" />\n<queries>",
+            ),
+            "REQUEST_INSTALL_PACKAGES uses-permission",
+        )
+        assertManifestRejected(
+            validManifest.replace(
+                "<queries>",
+                "<uses-permission-sdk-23 android:name=\"android.permission.REQUEST_INSTALL_PACKAGES\" />\n<queries>",
+            ),
+            "REQUEST_INSTALL_PACKAGES uses-permission-sdk-23",
+        )
+        assertManifestRejected(
+            validManifest.replace(
+                "<queries>",
+                "<permission android:name=\"android.permission.REQUEST_INSTALL_PACKAGES\" />\n<queries>",
+            ),
+            "REQUEST_INSTALL_PACKAGES permission",
+        )
+        assertManifestRejected(
             validManifest.replace(Regex("""<queries>[\s\S]*?</queries>"""), ""),
             "missing <queries>",
         )
@@ -844,6 +871,7 @@ EOF
             "android.permission.INTERNET",
             "android.permission.ACCESS_NETWORK_STATE",
             "android.permission.QUERY_ALL_PACKAGES",
+            "android.permission.REQUEST_INSTALL_PACKAGES",
         )
         for (tag in listOf("uses-permission", "uses-permission-sdk-23", "permission")) {
             for (el in elementsByTag(doc, tag)) {
@@ -1230,6 +1258,14 @@ EOF
         assertFalse(
             "taskGraph guard must not match bundleRelease.*/packageRelease.* regexes",
             content.contains("bundleRelease.*") || content.contains("packageRelease.*"),
+        )
+        assertTrue(
+            "Test task inputs must include README.md",
+            content.contains("""rootProject.file("README.md")"""),
+        )
+        assertTrue(
+            "Test task inputs must include .github/workflows/release.yml",
+            content.contains("""rootProject.file(".github/workflows/release.yml")"""),
         )
         assertTrue(
             "Test task inputs must include scripts/release.sh",

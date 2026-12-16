@@ -149,7 +149,9 @@ tasks.withType<Test>().configureEach {
     dependsOn("processDebugManifest")
     inputs.files(
         rootProject.file("GEMINI.md"),
+        rootProject.file("README.md"),
         rootProject.file(".gitignore"),
+        rootProject.file(".github/workflows/release.yml"),
         rootProject.file("Dockerfile.build"),
         rootProject.file("scripts/verify.sh"),
         rootProject.file("scripts/deploy.sh"),
