@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.LauncherApps
 import android.os.UserHandle
 import com.switchr.app.model.AppProfileKey
+import com.switchr.app.model.HostedAppIdentityResolver
 import com.switchr.app.mru.AndroidUserHandleBridge
 
 internal data class LauncherAppsLaunchTarget(
@@ -319,13 +320,12 @@ class StandardController(
             val activities = runCatching {
                 launcherApps?.getActivityList(packageName, targetHandle)
             }.getOrNull().orEmpty()
-            val normalizedPreferred = activityName?.trim()?.takeIf { it.isNotEmpty() }
-            val chosen = if (normalizedPreferred != null) {
-                activities.firstOrNull { it.componentName.className == normalizedPreferred }
-                    ?: activities.firstOrNull()
-            } else {
-                activities.firstOrNull()
-            }
+            val chosenIndex = HostedAppIdentityResolver.selectPreferredLauncherIndex(
+                packageName = packageName,
+                candidateClassNames = activities.map { it.componentName.className },
+                preferredActivityName = activityName,
+            )
+            val chosen = activities.getOrNull(chosenIndex)
             if (userId != myUserId) {
                 val component = chosen?.componentName ?: return null
                 return LauncherAppsLaunchTarget(componentName = component, userHandle = targetHandle)

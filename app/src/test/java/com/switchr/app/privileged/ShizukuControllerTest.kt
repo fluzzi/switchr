@@ -3,6 +3,7 @@
 package com.switchr.app.privileged
 
 import com.switchr.app.model.AppProfileKey
+import com.switchr.app.model.HostedAppIdentityResolver
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -2614,5 +2615,230 @@ class ShizukuControllerTest {
         ready = false
         controller.refreshStatus()
         assertEquals(emptySet<AppProfileKey>(), controller.queryRunningTasksSnapshot().visibleApps)
+    }
+
+    @Test
+    fun runningTasksSnapshotHostedFlagsAndShellRecentTasksPrecedenceIsolateThirdPartyTasks() {
+        val gsa = HostedAppIdentityResolver.GSA_PACKAGE
+        val gemini = HostedAppIdentityResolver.GEMINI_STUB_PACKAGE
+        val lens = HostedAppIdentityResolver.LENS_STUB_PACKAGE
+        val wallet = HostedAppIdentityResolver.WALLET_STUB_PACKAGE
+
+        // 1. RunningTasksSnapshot equality, hashCode, copy, and clearing semantics with hosted flags
+        val s1 = RunningTasksSnapshot(
+            runningApps = setOf(AppProfileKey(gemini, 0)),
+            topTaskPackage = gemini,
+            isTopTaskVisible = true,
+            topTaskIsHostedStub = true,
+            topTaskIsExplicitHostOwn = false,
+        )
+        val s2 = s1.copy()
+        assertEquals(s1, s2)
+        assertEquals(s1.hashCode(), s2.hashCode())
+        val sExplicit = s1.copy(
+            topTaskPackage = gsa,
+            topTaskIsHostedStub = false,
+            topTaskIsExplicitHostOwn = true,
+        )
+        assertFalse(sExplicit.topTaskIsHostedStub)
+        assertTrue(sExplicit.topTaskIsExplicitHostOwn)
+        assertFalse(s1 == sExplicit)
+        val cleared = sExplicit.copy(topTaskPackage = null, isTopTaskVisible = false)
+        assertFalse(cleared.topTaskIsHostedStub)
+        assertFalse(cleared.topTaskIsExplicitHostOwn)
+
+        // 2. Concurrent Gemini (501) + Search (502) in Recent tasks + child userId=10 re-evaluation
+        val installedPersonalOnly: (String, Int) -> Boolean = { pkg, uid ->
+            uid == 0 && (pkg == gemini || pkg == lens || pkg == wallet)
+        }
+        val concurrentDump = """
+            Recent tasks:
+              * Recent #0: Task{a1 #501 type=standard A=10294:com.google.android.googlequicksearchbox U=0 visible=true sz=1}
+                origActivity=com.google.android.apps.bard/.shellapp.BardEntryPointActivity
+                topActivity=ComponentInfo{com.google.android.googlequicksearchbox/com.google.android.apps.search.assistant.surfaces.voice.robin.RobinActivity}
+              * Recent #1: Task{a2 #502 type=standard A=10294:com.google.android.googlequicksearchbox U=0 visible=true sz=1}
+                realActivity=com.google.android.googlequicksearchbox/.SearchActivity
+                topActivity=ComponentInfo{com.google.android.googlequicksearchbox/.SearchActivity}
+              * Recent #2: Task{a3 #503 type=standard A=10294:com.google.android.googlequicksearchbox visible=false sz=1}
+                origActivity=com.google.android.apps.bard/.shellapp.BardEntryPointActivity
+                userId=10
+        """.trimIndent()
+        val concurrentTasks = ShizukuController.parseShellStackList(concurrentDump, installedPersonalOnly)
+        assertEquals(3, concurrentTasks.size)
+        assertEquals(
+            ObservedRunningTask(
+                taskId = 501,
+                packageName = gemini,
+                isVisible = true,
+                hasLiveActivities = true,
+                userId = 0,
+                topActivityIsHostedStub = true,
+                topActivityIsExplicitHostOwn = false,
+            ),
+            concurrentTasks[0],
+        )
+        assertEquals(
+            ObservedRunningTask(
+                taskId = 502,
+                packageName = gsa,
+                isVisible = true,
+                hasLiveActivities = true,
+                userId = 0,
+                topActivityIsHostedStub = false,
+                topActivityIsExplicitHostOwn = true,
+            ),
+            concurrentTasks[1],
+        )
+        // #503 has child userId=10 where bard is NOT installed -> falls back to GSA@10 with (false, false)
+        assertEquals(
+            ObservedRunningTask(
+                taskId = 503,
+                packageName = gsa,
+                isVisible = false,
+                hasLiveActivities = true,
+                userId = 10,
+                topActivityIsHostedStub = false,
+                topActivityIsExplicitHostOwn = false,
+            ),
+            concurrentTasks[2],
+        )
+
+        // 3. Counterexample #5: Third-party tasks MUST NEVER be hijacked by in-task GSA/GMS/Lens/Pay activities
+        val thirdPartyRecentDump = """
+            Recent tasks:
+              * Recent #0: Task{b1 #701 type=standard A=10200:com.ubercab U=0 visible=true sz=2}
+                realActivity=com.ubercab/.RiderActivity
+                topActivity=ComponentInfo{com.google.android.gms/.gms.pay.main.PayActivity}
+              * Recent #1: Task{b2 #702 type=standard A=10200:com.google.android.googlequicksearchbox U=0 visible=true sz=2}
+                topActivity=ComponentInfo{com.google.android.googlequicksearchbox/com.google.ar.lens.LensShareActivity}
+                realActivity=com.whatsapp/.HomeActivity
+        """.trimIndent()
+        val thirdPartyRecentTasks = ShizukuController.parseShellStackList(thirdPartyRecentDump, installedPersonalOnly)
+        assertEquals(2, thirdPartyRecentTasks.size)
+        assertEquals("com.ubercab", thirdPartyRecentTasks[0].packageName)
+        assertFalse(thirdPartyRecentTasks[0].topActivityIsHostedStub)
+        assertFalse(thirdPartyRecentTasks[0].topActivityIsExplicitHostOwn)
+        assertEquals("com.whatsapp", thirdPartyRecentTasks[1].packageName)
+        assertFalse(thirdPartyRecentTasks[1].topActivityIsHostedStub)
+        assertFalse(thirdPartyRecentTasks[1].topActivityIsExplicitHostOwn)
+
+        val thirdPartyStackListDump = """
+            taskId=77: com.whatsapp/.Home U=0 visible=true topActivity=ComponentInfo{com.google.android.gms/.gms.pay.main.PayActivity}
+            taskId=78: com.ubercab/.Main U=0 visible=true topActivity=ComponentInfo{com.google.android.googlequicksearchbox/.VoiceSearchActivity}
+        """.trimIndent()
+        val thirdPartyStackTasks = ShizukuController.parseShellStackList(thirdPartyStackListDump, installedPersonalOnly)
+        assertEquals(2, thirdPartyStackTasks.size)
+        assertEquals("com.whatsapp", thirdPartyStackTasks[0].packageName)
+        assertFalse(thirdPartyStackTasks[0].topActivityIsHostedStub)
+        assertFalse(thirdPartyStackTasks[0].topActivityIsExplicitHostOwn)
+        assertEquals("com.ubercab", thirdPartyStackTasks[1].packageName)
+        assertFalse(thirdPartyStackTasks[1].topActivityIsHostedStub)
+        assertFalse(thirdPartyStackTasks[1].topActivityIsExplicitHostOwn)
+
+        // 4. Counterexample #6: realActivity=.SearchActivity + sz=2 MUST NOT block topActivity=LensActivity
+        //    nor claim topActivityIsExplicitHostOwn=true when topActivity is absent or CustomTabsActivity
+        val multiActivityDump = """
+            Recent tasks:
+              * Recent #0: Task{c1 #801 type=standard A=10294:com.google.android.googlequicksearchbox U=0 visible=true sz=2}
+                realActivity=com.google.android.googlequicksearchbox/.SearchActivity
+                topActivity=ComponentInfo{com.google.android.googlequicksearchbox/com.google.ar.lens.LensActivity}
+              * Recent #1: Task{c2 #802 type=standard A=10294:com.google.android.googlequicksearchbox U=0 visible=true sz=2}
+                topActivity=ComponentInfo{com.google.android.googlequicksearchbox/com.google.ar.lens.LensActivity}
+                realActivity=com.google.android.googlequicksearchbox/.SearchActivity
+              * Recent #2: Task{c3 #803 type=standard A=10294:com.google.android.googlequicksearchbox U=0 visible=true sz=2}
+                realActivity=com.google.android.googlequicksearchbox/.SearchActivity
+              * Recent #3: Task{c4 #804 type=standard A=10294:com.google.android.googlequicksearchbox U=0 visible=true sz=2}
+                realActivity=com.google.android.googlequicksearchbox/.SearchActivity
+                topActivity=ComponentInfo{com.google.android.googlequicksearchbox/com.google.android.apps.gsa.customtabs.CustomTabsActivity}
+        """.trimIndent()
+        val multiTasks = ShizukuController.parseShellStackList(multiActivityDump, installedPersonalOnly)
+        assertEquals(4, multiTasks.size)
+        for (idx in 0..1) {
+            assertEquals(lens, multiTasks[idx].packageName)
+            assertTrue(multiTasks[idx].topActivityIsHostedStub)
+            assertFalse(multiTasks[idx].topActivityIsExplicitHostOwn)
+        }
+        assertEquals(gsa, multiTasks[2].packageName)
+        assertFalse(multiTasks[2].topActivityIsHostedStub)
+        assertFalse(multiTasks[2].topActivityIsExplicitHostOwn)
+        assertEquals(gsa, multiTasks[3].packageName)
+        assertFalse(multiTasks[3].topActivityIsHostedStub)
+        assertFalse(multiTasks[3].topActivityIsExplicitHostOwn)
+    }
+
+    @Test
+    fun closeAppForHostedStubRefreshesAuthoritative4bAndFailsClosedOnStaleOrFailedRemoveTask() {
+        val gsa = HostedAppIdentityResolver.GSA_PACKAGE
+        val gemini = HostedAppIdentityResolver.GEMINI_STUB_PACKAGE
+        val currentTasks = mutableListOf(
+            ObservedRunningTask(501, gemini, isVisible = true, userId = 0, topActivityIsHostedStub = true),
+            ObservedRunningTask(502, gsa, isVisible = false, userId = 0, topActivityIsExplicitHostOwn = true),
+        )
+        val forceStoppedPackages = mutableListOf<Pair<String, Int>>()
+        val removedTaskIds = mutableListOf<Int>()
+        var removeResult: (Int) -> Boolean = { true }
+
+        val controller = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = object : ShizukuRuntimeGateway {
+                override fun isShizukuInstalled(): Boolean = true
+                override fun pingBinder(): Boolean = true
+                override fun isPermissionGranted(): Boolean = true
+                override fun requestPermission(requestCode: Int): Boolean = true
+                override fun resolveLaunchComponent(packageName: String): ResolvedComponentTarget? = null
+            },
+            binderPort = object : ShizukuBinderPort {
+                override fun startActivityPrivileged(target: ResolvedComponentTarget, adjacent: Boolean): Int = 0
+                override fun getRunningTasks(maxTasks: Int): List<ObservedRunningTask> = currentTasks.toList()
+                override fun forceStopPackage(packageName: String): Boolean = forceStopPackage(packageName, 0)
+                override fun forceStopPackage(packageName: String, userId: Int): Boolean {
+                    forceStoppedPackages += packageName to userId
+                    return true
+                }
+                override fun removeTask(taskId: Int): Boolean {
+                    removedTaskIds += taskId
+                    return removeResult(taskId)
+                }
+            },
+            shellPort = FakeShellPort { _, _ -> ShellCommandResult(0, "") },
+            clock = PrivilegedClock { 5_000L },
+            ownPackageName = "com.switchr.app",
+            homePackagesProvider = { setOf("com.google.android.apps.nexuslauncher") },
+            isHostedStubInstalled = { pkg, uid -> pkg == gemini && uid == 0 },
+        )
+        controller.setOptInEnabled(true)
+
+        // Warm TTL cache with stale taskId = 501
+        assertEquals(501, controller.queryRunningTasksSnapshot().taskIdsByApp[AppProfileKey(gemini, 0)])
+
+        // (a) Already closed via Back/Recents: fresh 4B shows only GSA/502 -> Closed(false), 0 removeTask
+        currentTasks.clear()
+        currentTasks += ObservedRunningTask(502, gsa, isVisible = true, userId = 0, topActivityIsExplicitHostOwn = true)
+        val alreadyClosed = controller.closeApp(gemini, taskId = 501, userId = 0)
+        assertEquals(CloseAppResult.Closed(removedFromRecents = false), alreadyClosed)
+        assertEquals(listOf(gemini to 0), forceStoppedPackages)
+        assertTrue(removedTaskIds.isEmpty())
+
+        // (b) Reopened under new taskId = 508 while caller passes stale taskId = 501:
+        //     refreshes 4B despite warm cache, removes 508 (NEVER 501 or 502), force-stops ONLY bard
+        forceStoppedPackages.clear()
+        removedTaskIds.clear()
+        currentTasks.clear()
+        currentTasks += ObservedRunningTask(508, gemini, isVisible = true, userId = 0, topActivityIsHostedStub = true)
+        currentTasks += ObservedRunningTask(502, gsa, isVisible = false, userId = 0, topActivityIsExplicitHostOwn = true)
+        val reopenedClosed = controller.closeApp(gemini, taskId = 501, userId = 0)
+        assertEquals(CloseAppResult.Closed(removedFromRecents = true), reopenedClosed)
+        assertEquals(listOf(gemini to 0), forceStoppedPackages)
+        assertEquals(listOf(508), removedTaskIds)
+
+        // (c) Task 508 stays alive & removeTask(508) returns false -> FailedSafe("hosted_task_remove_failed"), NO prune!
+        forceStoppedPackages.clear()
+        removedTaskIds.clear()
+        removeResult = { false }
+        val failedClose = controller.closeApp(gemini, taskId = 508, userId = 0)
+        assertEquals(CloseAppResult.FailedSafe(gemini, "hosted_task_remove_failed"), failedClose)
+        assertEquals(listOf(gemini to 0), forceStoppedPackages)
+        assertEquals(listOf(508), removedTaskIds)
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
     }
 }

@@ -2,6 +2,7 @@ package com.switchr.app.render
 
 import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.EdgeSide
+import com.switchr.app.model.HostedAppIdentityResolver
 import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.model.SwitcherMode
 import com.switchr.app.model.SwitcherRenderState
@@ -445,5 +446,200 @@ class SwitcherContractsTest {
         assertTrue(repr.contains("diagonalBackCommitDistanceDp=64.0"))
         assertTrue(repr.contains("diagonalGestureApplyOnSlidebarEdge=true"))
         assertTrue(repr.contains("slidebarOpenDirectlyExpanded=true"))
+    }
+
+    @Test
+    fun hostedAppIdentityResolverClassifiesGoogleStubsAndEnforcesCounterexamples() {
+        val gsa = HostedAppIdentityResolver.GSA_PACKAGE
+        val gms = HostedAppIdentityResolver.GMS_PACKAGE
+        val gemini = HostedAppIdentityResolver.GEMINI_STUB_PACKAGE
+        val lens = HostedAppIdentityResolver.LENS_STUB_PACKAGE
+        val assistant = HostedAppIdentityResolver.ASSISTANT_STUB_PACKAGE
+        val wallet = HostedAppIdentityResolver.WALLET_STUB_PACKAGE
+
+        // Precedence: .robin. lives under .search.assistant. and MUST resolve to Gemini, NEVER Assistant
+        assertEquals(
+            gemini,
+            HostedAppIdentityResolver.resolveHostedStubFromComponent(
+                gsa,
+                "com.google.android.apps.search.assistant.surfaces.voice.robin.RobinActivity",
+            ),
+        )
+        assertEquals(gemini, HostedAppIdentityResolver.resolveHostedStubFromComponent(gsa, ".bard.BardEntry"))
+        assertEquals(gemini, HostedAppIdentityResolver.resolveHostedStubFromComponent(gsa, "RobinMainActivity"))
+        assertEquals(gemini, HostedAppIdentityResolver.resolveHostedStubFromComponent(gsa, "BardMainActivity"))
+
+        // Lens
+        assertEquals(
+            lens,
+            HostedAppIdentityResolver.resolveHostedStubFromComponent(gsa, "com.google.android.apps.search.lens.Main"),
+        )
+        assertEquals(
+            lens,
+            HostedAppIdentityResolver.resolveHostedStubFromComponent(gsa, "com.google.android.apps.staticplugins.lens.Entry"),
+        )
+        assertEquals(
+            lens,
+            HostedAppIdentityResolver.resolveHostedStubFromComponent(gsa, "com.google.android.libraries.lens.Capture"),
+        )
+        assertEquals(
+            lens,
+            HostedAppIdentityResolver.resolveHostedStubFromComponent(gsa, "com.google.android.ornament.app.lens.Main"),
+        )
+        assertEquals(lens, HostedAppIdentityResolver.resolveHostedStubFromComponent(gsa, "com.google.ar.lens.Entry"))
+        assertEquals(lens, HostedAppIdentityResolver.resolveHostedStubFromComponent(gsa, "LensShareActivity"))
+
+        // Assistant
+        assertEquals(
+            assistant,
+            HostedAppIdentityResolver.resolveHostedStubFromComponent(gsa, "com.google.android.apps.gsa.staticplugins.opa.Opa"),
+        )
+        assertEquals(
+            assistant,
+            HostedAppIdentityResolver.resolveHostedStubFromComponent(gsa, "com.google.android.apps.opa.Main"),
+        )
+        assertEquals(
+            assistant,
+            HostedAppIdentityResolver.resolveHostedStubFromComponent(gsa, "com.google.android.apps.assistant.Entry"),
+        )
+        assertEquals(
+            assistant,
+            HostedAppIdentityResolver.resolveHostedStubFromComponent(gsa, "com.google.android.apps.googleassistant.Main"),
+        )
+        assertEquals(
+            assistant,
+            HostedAppIdentityResolver.resolveHostedStubFromComponent(gsa, "com.google.android.apps.search.assistant.Home"),
+        )
+        assertEquals(assistant, HostedAppIdentityResolver.resolveHostedStubFromComponent(gsa, "OpaActivity"))
+        assertEquals(assistant, HostedAppIdentityResolver.resolveHostedStubFromComponent(gsa, "AssistantActivity"))
+
+        // Wallet under GMS vs merchant in-app payment sheet counterexamples
+        assertEquals(
+            wallet,
+            HostedAppIdentityResolver.resolveHostedStubFromComponent(gms, "com.google.android.gms.pay.main.PayActivity"),
+        )
+        assertEquals(
+            wallet,
+            HostedAppIdentityResolver.resolveHostedStubFromComponent(gms, "com.google.android.gms.tapandpay.TapActivity"),
+        )
+        assertEquals(
+            wallet,
+            HostedAppIdentityResolver.resolveHostedStubFromComponent(gms, "com.google.commerce.tapandpay.Settings"),
+        )
+        assertEquals(wallet, HostedAppIdentityResolver.resolveHostedStubFromComponent(gms, "PayActivityV2"))
+        assertNull(
+            HostedAppIdentityResolver.resolveHostedStubFromComponent(
+                gms,
+                "com.google.android.gms.wallet.PaymentSheetActivity",
+            ),
+        )
+        assertNull(HostedAppIdentityResolver.resolveHostedStubFromComponent(gms, "WalletFragment"))
+        assertNull(HostedAppIdentityResolver.resolveHostedStubFromComponent("com.ubercab", ".robin.RobinActivity"))
+
+        // Explicit GSA own activities & exclusions
+        assertTrue(HostedAppIdentityResolver.isExplicitHostOwnActivityClass(gsa, "SearchActivity"))
+        assertTrue(HostedAppIdentityResolver.isExplicitHostOwnActivityClass(gsa, ".SearchActivity"))
+        assertTrue(
+            HostedAppIdentityResolver.isExplicitHostOwnActivityClass(
+                gsa,
+                "com.google.android.apps.search.podcasts.PodcastsHomeActivity",
+            ),
+        )
+        assertTrue(HostedAppIdentityResolver.isExplicitHostOwnActivityClass(gsa, "VoiceSearchActivity"))
+        assertTrue(HostedAppIdentityResolver.isExplicitHostOwnActivityClass(gsa, "PodcastsActivity"))
+        assertTrue(
+            HostedAppIdentityResolver.isExplicitHostOwnActivityClass(
+                gsa,
+                "com.google.android.apps.search.googleapp.HomeActivity",
+            ),
+        )
+        assertTrue(
+            HostedAppIdentityResolver.isExplicitHostOwnActivityClass(
+                gsa,
+                "com.google.android.apps.gsa.queryentry.QueryEntryActivity",
+            ),
+        )
+        assertTrue(
+            HostedAppIdentityResolver.isExplicitHostOwnActivityClass(
+                gsa,
+                "com.google.android.apps.gsa.searchnow.SearchNowActivity",
+            ),
+        )
+        assertTrue(
+            HostedAppIdentityResolver.isExplicitHostOwnActivityClass(
+                gsa,
+                "com.google.android.apps.search.web.WebActivity",
+            ),
+        )
+        assertTrue(
+            HostedAppIdentityResolver.isExplicitHostOwnActivityClass(
+                gsa,
+                "com.google.android.apps.search.weather.WeatherActivity",
+            ),
+        )
+
+        assertFalse(
+            HostedAppIdentityResolver.isExplicitHostOwnActivityClass(
+                gsa,
+                "com.google.android.apps.gsa.customtabs.CustomTabsActivity",
+            ),
+        )
+        assertFalse(HostedAppIdentityResolver.isExplicitHostOwnActivityClass(gsa, "android.app.Dialog"))
+        assertFalse(
+            HostedAppIdentityResolver.isExplicitHostOwnActivityClass(
+                gsa,
+                "com.google.android.material.bottomsheet.BottomSheetDialog",
+            ),
+        )
+        assertFalse(HostedAppIdentityResolver.isExplicitHostOwnActivityClass(gsa, null))
+        assertFalse(HostedAppIdentityResolver.isExplicitHostOwnActivityClass(gsa, "  "))
+        assertFalse(HostedAppIdentityResolver.isExplicitHostOwnActivityClass(gsa, ".robin.RobinActivity"))
+        assertFalse(HostedAppIdentityResolver.isExplicitHostOwnActivityClass(gms, "SearchActivity"))
+
+        // Affinity extraction, task base eligibility & preferred launcher selection
+        assertEquals(
+            gemini,
+            HostedAppIdentityResolver.extractStubPackageFromAffinity(
+                "10294:com.google.android.apps.search.assistant.surfaces.voice.robin",
+            ),
+        )
+        assertEquals(lens, HostedAppIdentityResolver.extractStubPackageFromAffinity("10295:com.google.ar.lens"))
+        assertEquals(
+            wallet,
+            HostedAppIdentityResolver.extractStubPackageFromAffinity("com.google.android.apps.walletnfcrel"),
+        )
+        assertNull(HostedAppIdentityResolver.extractStubPackageFromAffinity("10294:com.ubercab"))
+
+        assertTrue(HostedAppIdentityResolver.isHostOrStubTaskBaseEligible(null))
+        assertTrue(HostedAppIdentityResolver.isHostOrStubTaskBaseEligible("  "))
+        assertTrue(HostedAppIdentityResolver.isHostOrStubTaskBaseEligible(gsa))
+        assertTrue(HostedAppIdentityResolver.isHostOrStubTaskBaseEligible(gms))
+        assertTrue(HostedAppIdentityResolver.isHostOrStubTaskBaseEligible(gemini))
+        assertFalse(HostedAppIdentityResolver.isHostOrStubTaskBaseEligible("com.ubercab"))
+        assertFalse(HostedAppIdentityResolver.isHostOrStubTaskBaseEligible("com.whatsapp"))
+
+        assertEquals(
+            1,
+            HostedAppIdentityResolver.selectPreferredLauncherIndex(
+                gsa,
+                listOf("VoiceSearchActivity", HostedAppIdentityResolver.GSA_PRIMARY_SEARCH_ACTIVITY),
+            ),
+        )
+        assertEquals(
+            1,
+            HostedAppIdentityResolver.selectPreferredLauncherIndex(
+                gsa,
+                listOf(".VoiceSearchActivity", ".SearchActivity"),
+            ),
+        )
+        assertEquals(
+            0,
+            HostedAppIdentityResolver.selectPreferredLauncherIndex(
+                gsa,
+                listOf(".VoiceSearchActivity", ".SearchActivity"),
+                preferredActivityName = "com.google.android.googlequicksearchbox.VoiceSearchActivity",
+            ),
+        )
+        assertEquals(-1, HostedAppIdentityResolver.selectPreferredLauncherIndex(gsa, emptyList()))
     }
 }

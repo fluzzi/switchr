@@ -19,6 +19,7 @@ import com.switchr.app.iconpack.IconPackRuntimeSnapshot
 import com.switchr.app.iconpack.NormalizedComponent
 import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.EdgeSide
+import com.switchr.app.model.HostedAppIdentityResolver
 import com.switchr.app.model.WebApkIdentityResolver
 import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.model.SwitcherRenderState
@@ -82,6 +83,7 @@ import com.switchr.app.trigger.ForegroundResolutionCoordinator
 import com.switchr.app.trigger.ObservedWindow
 import com.switchr.app.trigger.OverlayApplyOutcome
 import com.switchr.app.trigger.OverlayStripPlatformBridge
+import com.switchr.app.trigger.PendingLaunchState
 import com.switchr.app.trigger.PinnedSetBinding
 import com.switchr.app.trigger.ScreenRect
 import com.switchr.app.trigger.SplitScreenVisibleAppsTracker
@@ -2734,5 +2736,296 @@ class SwitchrAccessibilityServiceTest {
             nowUptimeMs = 1_500L,
         )
         assertTrue(exitedSplit.isEmpty())
+    }
+
+    @Test
+    fun resolveLiveExternalForegroundAppProtectsHostedStubFromHostMaskingWhileRespectingExplicitSearchAndTtl() {
+        val gsa = HostedAppIdentityResolver.GSA_PACKAGE
+        val gemini = HostedAppIdentityResolver.GEMINI_STUB_PACKAGE
+        val gsaApp = AppProfileKey(gsa, 0)
+        val geminiApp = AppProfileKey(gemini, 0)
+        val nonApps = WindowSnapshotAnalyzer.DEFAULT_NON_APP_PACKAGES
+        val pendingFromSearch = PendingLaunchState(
+            targetPackage = gemini,
+            originPackage = gsa,
+            preLaunchAppWindowIds = intArrayOf(40),
+            launchedAtUptimeMs = 1_000L,
+        )
+
+        // Launching bard from SearchActivity while 4B in-flight still reports GSA with topTaskIsExplicitHostOwn=true
+        // MUST NOT mask pendingApp=bard!
+        assertEquals(
+            geminiApp,
+            resolveLiveExternalForegroundApp(
+                currentForegroundApp = gsaApp,
+                shizukuTopTaskApp = gsaApp,
+                mruExternalForegroundApp = gsaApp,
+                ownPackageName = "com.switchr.app",
+                knownNonAppPackages = nonApps,
+                tier1UpdatedAtUptimeMs = 950L,
+                shizukuCapturedAtUptimeMs = 1_200L,
+                shizukuTopTaskIsVisible = true,
+                pendingLaunch = pendingFromSearch,
+                nowUptimeMs = 1_250L,
+                shizukuTopTaskIsExplicitHostOwn = true,
+            ),
+        )
+
+        // After pendingLaunch TTL expires and window is closed (or 4B explicit host own), tier2=GSA wins
+        assertEquals(
+            gsaApp,
+            resolveLiveExternalForegroundApp(
+                currentForegroundApp = geminiApp,
+                shizukuTopTaskApp = gsaApp,
+                mruExternalForegroundApp = geminiApp,
+                ownPackageName = "com.switchr.app",
+                knownNonAppPackages = nonApps,
+                tier1UpdatedAtUptimeMs = 1_000L,
+                shizukuCapturedAtUptimeMs = 2_900L,
+                shizukuTopTaskIsVisible = true,
+                pendingLaunch = pendingFromSearch,
+                nowUptimeMs = 2_900L,
+                tier1TrackedHostedWindowPresent = false,
+                shizukuTopTaskIsHostedStub = false,
+                shizukuTopTaskIsExplicitHostOwn = true,
+            ),
+        )
+
+        // Steady state: tracked hosted window protects bard against generic GSA 4B,
+        // while explicit SearchActivity (shizukuTopTaskIsExplicitHostOwn=true) or missing window allows GSA to win
+        assertEquals(
+            geminiApp,
+            resolveLiveExternalForegroundApp(
+                currentForegroundApp = geminiApp,
+                shizukuTopTaskApp = gsaApp,
+                mruExternalForegroundApp = geminiApp,
+                ownPackageName = "com.switchr.app",
+                knownNonAppPackages = nonApps,
+                tier1UpdatedAtUptimeMs = 2_000L,
+                shizukuCapturedAtUptimeMs = 2_500L,
+                shizukuTopTaskIsVisible = true,
+                tier1TrackedHostedWindowPresent = true,
+                shizukuTopTaskIsHostedStub = false,
+                shizukuTopTaskIsExplicitHostOwn = false,
+            ),
+        )
+        assertEquals(
+            gsaApp,
+            resolveLiveExternalForegroundApp(
+                currentForegroundApp = geminiApp,
+                shizukuTopTaskApp = gsaApp,
+                mruExternalForegroundApp = geminiApp,
+                ownPackageName = "com.switchr.app",
+                knownNonAppPackages = nonApps,
+                tier1UpdatedAtUptimeMs = 2_000L,
+                shizukuCapturedAtUptimeMs = 2_500L,
+                shizukuTopTaskIsVisible = true,
+                tier1TrackedHostedWindowPresent = true,
+                shizukuTopTaskIsHostedStub = false,
+                shizukuTopTaskIsExplicitHostOwn = true,
+            ),
+        )
+    }
+
+    @Test
+    fun endToEndHostedGeminiToChromeToSwitchrOffersGeminiFirst() = kotlinx.coroutines.test.runTest {
+        val ownPkg = "com.switchr.app"
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val chromePkg = "com.android.chrome"
+        val gemini = HostedAppIdentityResolver.GEMINI_STUB_PACKAGE
+        val gsa = HostedAppIdentityResolver.GSA_PACKAGE
+        val homePkgs = setOf(homePkg)
+        val nonApps = WindowSnapshotAnalyzer.DEFAULT_NON_APP_PACKAGES
+        val screen = ScreenRect(0, 0, 1080, 2424)
+        val strip = ScreenRect(0, 500, 53, 1025)
+
+        val catalogMap = mapOf(
+            AppProfileKey(gemini, 0) to LaunchableAppInfo(gemini, "BardEntry", "Gemini"),
+            AppProfileKey(gsa, 0) to LaunchableAppInfo(gsa, HostedAppIdentityResolver.GSA_PRIMARY_SEARCH_ACTIVITY, "Google"),
+            AppProfileKey(chromePkg, 0) to LaunchableAppInfo(chromePkg, "ChromeTabbedActivity", "Chrome"),
+        )
+        val validPkgs = setOf(gemini, gsa, chromePkg, homePkg)
+        val validApps = catalogMap.keys + AppProfileKey(homePkg, 0)
+        var persisted = MruPersistedState()
+        val engine = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = object : LaunchableAppCatalog {
+                override fun queryLaunchableApps(): CatalogSnapshot = CatalogSnapshot.fromKeyedApps(catalogMap)
+            },
+            imeResolver = object : ImePackageResolver {
+                override fun queryImePackages(): Set<String> = emptySet()
+            },
+            homeResolver = { homePkgs },
+            usageStatsGateway = object : UsageStatsGateway {
+                override fun checkPermission(): UsageStatsPermissionState = UsageStatsPermissionState.DENIED
+                override fun queryResumeEvents(beginEpochMs: Long, endEpochMs: Long): List<UsageResumeEvent> = emptyList()
+            },
+            persistence = object : MruPersistenceStore {
+                override suspend fun readState(): MruPersistedState = persisted
+                override suspend fun writeState(state: MruPersistedState) { persisted = state }
+                override suspend fun writeMruEntries(entries: List<MruEntry>) {
+                    persisted = persisted.copy(mruEntries = entries)
+                }
+            },
+            engineScope = backgroundScope,
+        )
+        engine.hydrate()
+
+        val fgCoord = ForegroundResolutionCoordinator()
+        var nowMs = 5_000L
+        var latestWindows: List<ObservedWindow> = emptyList()
+        var shizukuSnap = RunningTasksSnapshot()
+        val launched = mutableListOf<String>()
+        val privCtrl = object : PrivilegedController {
+            override val capabilityState: PrivilegedCapabilityState = PrivilegedCapabilityState.ShizukuReady
+            override val isForceCloseSupported: Boolean = true
+            override fun launchApp(packageName: String): LaunchAppResult {
+                launched += packageName
+                return LaunchAppResult.Launched(true)
+            }
+            override fun launchAppAdjacent(packageName: String): LaunchAppResult = LaunchAppResult.Launched(true)
+            override fun queryRunningPackages(): Set<String> = shizukuSnap.runningPackages
+            override fun queryRunningTasksSnapshot(): RunningTasksSnapshot = shizukuSnap
+            override fun closeApp(packageName: String, taskId: Int?): CloseAppResult = CloseAppResult.Closed(true)
+        }
+        val renderer = NoOpSwitcherRenderer()
+        val actionCoord = AppSwitcherActionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            globalActionPerformer = { true },
+            privilegedController = privCtrl,
+        )
+        val switcherHub = SwitcherRuntimeHub().apply {
+            publishConfig(SwitcherConfig(quickFlipEnabled = false, liveSwitchingEnabled = false))
+        }
+        val coord = SwitcherSessionCoordinator(
+            sessionId = 1L,
+            isSessionActive = { true },
+            renderer = renderer,
+            actionCoordinator = actionCoord,
+            triggerRuntimeHub = EdgeTriggerRuntimeHub(ownPackageName = ownPkg),
+            switcherRuntimeHub = switcherHub,
+            clock = SwitcherClock { nowMs },
+            timerScheduler = object : GestureTimerScheduler {
+                override fun scheduleAt(token: TimerToken, uptimeMs: Long) = Unit
+                override fun cancel(token: TimerToken) = Unit
+                override fun cancelAll() = Unit
+            },
+            frameClockDriver = object : FrameClockDriver {
+                override var isRunning: Boolean = false
+                override fun start(callback: FrameTickCallback) { isRunning = true }
+                override fun stop() { isRunning = false }
+            },
+            hapticPerformer = {},
+            scrollerPort = DeterministicInertialScroller(SwitcherClock { nowMs }),
+            onDelegatedBack = { true },
+            mruSnapshotProvider = { engine.state.value },
+            homePackagesProvider = { homePkgs },
+            actionExecutor = SwitcherActionExecutor.INLINE,
+            ownPackageName = ownPkg,
+            liveForegroundAppProvider = {
+                val fgState = fgCoord.state
+                val fgApp = fgState.currentForegroundApp
+                val trackedHosted = fgApp != null &&
+                    HostedAppIdentityResolver.isKnownStubPackage(fgApp.packageName) &&
+                    latestWindows.any {
+                        it.kind == WindowKind.APPLICATION && fgCoord.peekTrackedWindowApp(it.id) == fgApp
+                    }
+                resolveLiveExternalForegroundApp(
+                    currentForegroundApp = fgApp,
+                    shizukuTopTaskApp = shizukuSnap.topTaskApp,
+                    mruExternalForegroundApp = engine.state.value.currentExternalForegroundApp,
+                    ownPackageName = ownPkg,
+                    knownNonAppPackages = nonApps,
+                    tier1UpdatedAtUptimeMs = fgState.tier1UpdatedAtUptimeMs,
+                    shizukuCapturedAtUptimeMs = shizukuSnap.capturedAtUptimeMs,
+                    shizukuTopTaskIsVisible = shizukuSnap.isTopTaskVisible,
+                    pendingLaunch = fgState.pendingLaunch,
+                    nowUptimeMs = nowMs,
+                    tier1IsConfirmedHomeWithoutPackage = fgState.isConfirmedHomeWithoutPackage,
+                    tier1TrackedHostedWindowPresent = trackedHosted,
+                    shizukuTopTaskIsHostedStub = shizukuSnap.topTaskIsHostedStub,
+                    shizukuTopTaskIsExplicitHostOwn = shizukuSnap.topTaskIsExplicitHostOwn,
+                )
+            },
+        )
+
+        // 1. User opens Gemini (trampoline -> GSA/RobinActivity)
+        val winGemini = ObservedWindow(42, WindowKind.APPLICATION, screen, isActive = true)
+        latestWindows = listOf(winGemini)
+        val geminiOutcome = fgCoord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            42,
+            gsa,
+            latestWindows,
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = nowMs,
+            eventClassName = "com.google.android.apps.search.assistant.surfaces.voice.robin.RobinActivity",
+            knownValidForegroundApps = validApps,
+        )
+        engine.enqueueWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            42,
+            geminiOutcome.packageName,
+            observedWindows = latestWindows,
+            dynamicImePackages = nonApps,
+            eventUserId = geminiOutcome.userId,
+        )
+        engine.awaitEventQueueIdle()
+
+        // 2. User switches to Chrome
+        nowMs += 200L
+        val winChrome = ObservedWindow(43, WindowKind.APPLICATION, screen, isActive = true)
+        latestWindows = listOf(winChrome)
+        val chromeOutcome = fgCoord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            43,
+            chromePkg,
+            latestWindows,
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = nowMs,
+            eventClassName = "org.chromium.chrome.browser.ChromeTabbedActivity",
+            knownValidForegroundApps = validApps,
+        )
+        engine.enqueueWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            43,
+            chromeOutcome.packageName,
+            observedWindows = latestWindows,
+            dynamicImePackages = nonApps,
+            eventUserId = chromeOutcome.userId,
+        )
+        engine.awaitEventQueueIdle()
+
+        // 3. In Chrome, user opens Slide -> Gemini MUST be offered first (never GSA!), and committing launches Gemini
+        nowMs += 100L
+        assertTrue(
+            coord.onEdgeTouch(
+                EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+                10f, 800f, nowMs, strip, emptyList(), screen, 2.625f,
+            ),
+        )
+        nowMs += 30L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            320f, 800f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        val offered = renderer.currentState.items.getOrNull(renderer.currentState.selectedIndex)
+        assertEquals(gemini, offered?.packageName)
+        nowMs += 20L
+        coord.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_UP,
+            320f, 800f, nowMs, strip, emptyList(), screen, 2.625f,
+        )
+        assertEquals(listOf(gemini), launched)
+
+        coord.teardown()
+        engine.close()
     }
 }

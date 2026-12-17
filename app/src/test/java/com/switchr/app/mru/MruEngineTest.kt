@@ -4,6 +4,7 @@ package com.switchr.app.mru
 
 import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.EdgeSide
+import com.switchr.app.model.HostedAppIdentityResolver
 import com.switchr.app.model.WebApkIdentityResolver
 import com.switchr.app.privileged.CloseAppResult
 import com.switchr.app.privileged.LaunchAppResult
@@ -2100,6 +2101,119 @@ class MruEngineTest {
         assertEquals(setOf(slack0, slack10), engine.state.value.visibleSplitForegroundApps)
         engine.onAppForceClosed(slack10.packageName, slack10.userId)
         assertEquals(emptySet<AppProfileKey>(), engine.state.value.visibleSplitForegroundApps)
+        engine.close()
+    }
+
+    @Test
+    fun usageStatsBootstrapAndMergeConsolidateHostedGoogleComponentsWithoutPollutingWithHostOrMerchantSheets() = runTest {
+        val gemini = HostedAppIdentityResolver.GEMINI_STUB_PACKAGE
+        val lens = HostedAppIdentityResolver.LENS_STUB_PACKAGE
+        val wallet = HostedAppIdentityResolver.WALLET_STUB_PACKAGE
+        val assistant = HostedAppIdentityResolver.ASSISTANT_STUB_PACKAGE
+        val gsa = HostedAppIdentityResolver.GSA_PACKAGE
+        val gms = HostedAppIdentityResolver.GMS_PACKAGE
+        val slackWork = AppProfileKey("com.slack", 10)
+
+        val catalogMap = linkedMapOf(
+            AppProfileKey(gemini, 0) to LaunchableAppInfo(
+                packageName = gemini,
+                activityName = "com.google.android.apps.bard.shellapp.BardEntryPointActivity",
+                label = "Gemini",
+            ),
+            AppProfileKey(lens, 0) to LaunchableAppInfo(
+                packageName = lens,
+                activityName = "com.google.ar.lens.LensEntryActivity",
+                label = "Lens",
+            ),
+            AppProfileKey(wallet, 0) to LaunchableAppInfo(
+                packageName = wallet,
+                activityName = "com.google.android.apps.walletnfcrel.WalletEntry",
+                label = "Wallet",
+            ),
+            AppProfileKey(gsa, 0) to LaunchableAppInfo(
+                packageName = gsa,
+                activityName = HostedAppIdentityResolver.GSA_PRIMARY_SEARCH_ACTIVITY,
+                label = "Google",
+            ),
+            slackWork to LaunchableAppInfo(
+                packageName = "com.slack",
+                activityName = "com.slack.Main",
+                label = "Slack Work",
+                userId = 10,
+                isWorkProfile = true,
+            ),
+        )
+        val catSnapshot = CatalogSnapshot.fromKeyedApps(catalogMap, isAuthoritative = true)
+
+        val usageEvents = listOf(
+            UsageResumeEvent(gemini, "com.google.android.apps.bard.shellapp.BardEntryPointActivity", 10_000L),
+            UsageResumeEvent(
+                gsa,
+                "com.google.android.apps.search.assistant.surfaces.voice.robin.RobinMainActivity",
+                10_045L,
+            ),
+            UsageResumeEvent(gms, "com.google.android.gms.wallet.PaymentSheetActivity", 10_060L),
+            UsageResumeEvent(gsa, "com.google.android.apps.googleassistant.AssistantEntry", 10_070L),
+        )
+
+        val mergeOutcome = MruEngine.mergePersistedAndUsageEvents(
+            inMemoryMru = emptyList(),
+            diskMru = listOf(MruEntry("com.slack", "com.slack.Main", 5_000L, userId = 10)),
+            usageEvents = usageEvents,
+            pendingPreHydrationEntries = emptyList(),
+            catalogSnapshot = catSnapshot,
+            ownPackageName = "com.switchr.app",
+            knownNonAppPackages = emptySet(),
+            nowMs = 20_000L,
+        )
+        assertEquals(
+            listOf(AppProfileKey(gemini, 0), slackWork),
+            mergeOutcome.mergedEntries.map { it.profileKey },
+        )
+        assertEquals(
+            "com.google.android.apps.bard.shellapp.BardEntryPointActivity",
+            mergeOutcome.mergedEntries.first().activityName,
+        )
+        assertEquals(10_045L, mergeOutcome.mergedEntries.first().lastActiveEpochMs)
+        assertFalse(mergeOutcome.mergedEntries.any { it.packageName == gsa || it.packageName == gms || it.packageName == assistant })
+
+        // Explicit SearchActivity IS accepted as GSA, while merchant .gms.wallet.* & uninstalled assistant are ignored
+        val searchMerge = MruEngine.mergePersistedAndUsageEvents(
+            inMemoryMru = emptyList(),
+            diskMru = emptyList(),
+            usageEvents = listOf(
+                UsageResumeEvent(gsa, HostedAppIdentityResolver.GSA_PRIMARY_SEARCH_ACTIVITY, 11_000L),
+            ),
+            pendingPreHydrationEntries = emptyList(),
+            catalogSnapshot = catSnapshot,
+            ownPackageName = "com.switchr.app",
+            knownNonAppPackages = emptySet(),
+            nowMs = 20_000L,
+        )
+        assertEquals(listOf(AppProfileKey(gsa, 0)), searchMerge.mergedEntries.map { it.profileKey })
+
+        // Cold hydrate() via MruEngine sets foreground to Gemini (not GSA) and preserves u10
+        val store = FakePersistenceStore(
+            MruPersistedState(mruEntries = listOf(MruEntry("com.slack", "com.slack.Main", 5_000L, userId = 10))),
+        )
+        val usageGateway = FakeUsageStatsGateway(
+            permissionState = UsageStatsPermissionState.GRANTED,
+            events = usageEvents,
+        )
+        val engine = MruEngine(
+            catalog = FakeCatalog(catSnapshot),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(setOf("com.google.android.apps.nexuslauncher")),
+            usageStatsGateway = usageGateway,
+            persistence = store,
+            clock = MruClock { 20_000L },
+            engineScope = backgroundScope,
+        )
+        val snap = engine.hydrate()
+        assertEquals(gemini, snap.currentExternalForegroundPackage)
+        assertEquals(0, snap.currentExternalForegroundUserId)
+        assertEquals(listOf(AppProfileKey(gemini, 0), slackWork), snap.mruHistory.map { it.profileKey })
+        assertEquals(slackWork, snap.quickSwitchTarget?.primaryProfileKey)
         engine.close()
     }
 }

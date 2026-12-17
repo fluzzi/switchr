@@ -1,5 +1,6 @@
 package com.switchr.app.privileged
 
+import com.switchr.app.model.HostedAppIdentityResolver
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -428,6 +429,78 @@ class StandardControllerTest {
         assertEquals(
             LaunchAppResult.NotFound("com.gone.work"),
             controller.launchApp("com.gone.work", AppLaunchTransitionMode.SYSTEM_DEFAULT, userId = 10),
+        )
+    }
+
+    @Test
+    fun hostedGoogleStubPackagesLaunchDirectlyAndGsaPrefersSearchActivity() {
+        val resolvedPkgs = mutableListOf<String>()
+        val startedCalls = mutableListOf<Pair<String, Int>>()
+        val strategy = object : AppLaunchStrategy {
+            override fun resolveLaunchTarget(packageName: String): Any? =
+                resolveLaunchTarget(packageName, 0, null)
+
+            override fun resolveLaunchTarget(
+                packageName: String,
+                userId: Int,
+                activityName: String?,
+            ): Any? {
+                resolvedPkgs += packageName
+                return "$packageName|$userId|${activityName ?: "default"}"
+            }
+
+            override fun startResolvedTarget(target: Any, flags: Int) {
+                startedCalls += (target as String) to flags
+            }
+        }
+        val controller = StandardController(strategy)
+        val hostedAndHostPackages = listOf(
+            HostedAppIdentityResolver.GEMINI_STUB_PACKAGE,
+            HostedAppIdentityResolver.LENS_STUB_PACKAGE,
+            HostedAppIdentityResolver.ASSISTANT_STUB_PACKAGE,
+            HostedAppIdentityResolver.WALLET_STUB_PACKAGE,
+            HostedAppIdentityResolver.GSA_PACKAGE,
+        )
+        for (pkg in hostedAndHostPackages) {
+            assertEquals(
+                LaunchAppResult.Launched(usedPrivilegedBypass = false),
+                controller.launchApp(pkg, AppLaunchTransitionMode.SYSTEM_DEFAULT, userId = 0, activityName = null),
+            )
+            assertEquals(
+                LaunchAppResult.Launched(usedPrivilegedBypass = false),
+                controller.launchApp(pkg, AppLaunchTransitionMode.INSTANT_NONE, userId = 0, activityName = null),
+            )
+        }
+        assertEquals(10, resolvedPkgs.size)
+        assertEquals(10, startedCalls.size)
+
+        val gsaCandidates = listOf(
+            "com.google.android.googlequicksearchbox.VoiceSearchActivity",
+            "com.google.android.googlequicksearchbox.SearchActivity",
+        )
+        assertEquals(
+            1,
+            HostedAppIdentityResolver.selectPreferredLauncherIndex(
+                HostedAppIdentityResolver.GSA_PACKAGE,
+                gsaCandidates,
+                preferredActivityName = null,
+            ),
+        )
+        assertEquals(
+            1,
+            HostedAppIdentityResolver.selectPreferredLauncherIndex(
+                HostedAppIdentityResolver.GSA_PACKAGE,
+                listOf("VoiceSearchActivity", ".SearchActivity"),
+                preferredActivityName = null,
+            ),
+        )
+        assertEquals(
+            0,
+            HostedAppIdentityResolver.selectPreferredLauncherIndex(
+                HostedAppIdentityResolver.GSA_PACKAGE,
+                gsaCandidates,
+                preferredActivityName = ".VoiceSearchActivity",
+            ),
         )
     }
 }

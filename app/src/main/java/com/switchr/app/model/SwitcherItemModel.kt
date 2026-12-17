@@ -98,6 +98,233 @@ object WebApkIdentityResolver {
     }
 }
 
+object HostedAppIdentityResolver {
+    const val GSA_PACKAGE: String = "com.google.android.googlequicksearchbox"
+    const val GMS_PACKAGE: String = "com.google.android.gms"
+    const val GEMINI_STUB_PACKAGE: String = "com.google.android.apps.bard"
+    const val LENS_STUB_PACKAGE: String = "com.google.ar.lens"
+    const val ASSISTANT_STUB_PACKAGE: String = "com.google.android.apps.googleassistant"
+    const val WALLET_STUB_PACKAGE: String = "com.google.android.apps.walletnfcrel"
+    const val GSA_PRIMARY_SEARCH_ACTIVITY: String = "com.google.android.googlequicksearchbox.SearchActivity"
+
+    private data class StubHostRule(
+        val stubPackage: String,
+        val hostPackage: String,
+        val affinityPrefixes: List<String>,
+        val matchesClass: (fullClassName: String, simpleName: String) -> Boolean,
+    )
+
+    // Strict evaluation order: Gemini (.robin.) lives under .search.assistant., so Gemini MUST precede Assistant.
+    private val STUB_HOST_RULES: List<StubHostRule> = listOf(
+        StubHostRule(
+            stubPackage = GEMINI_STUB_PACKAGE,
+            hostPackage = GSA_PACKAGE,
+            affinityPrefixes = listOf(
+                GEMINI_STUB_PACKAGE,
+                "com.google.android.apps.search.assistant.surfaces.voice.robin",
+            ),
+            matchesClass = { fullClassName, simpleName ->
+                fullClassName.contains(".robin.") ||
+                    fullClassName.endsWith(".robin") ||
+                    simpleName.startsWith("Robin") ||
+                    fullClassName.contains(".bard.") ||
+                    fullClassName.endsWith(".bard") ||
+                    simpleName.startsWith("Bard")
+            },
+        ),
+        StubHostRule(
+            stubPackage = LENS_STUB_PACKAGE,
+            hostPackage = GSA_PACKAGE,
+            affinityPrefixes = listOf(
+                LENS_STUB_PACKAGE,
+                "com.google.android.apps.search.lens",
+            ),
+            matchesClass = { fullClassName, simpleName ->
+                fullClassName.contains(".search.lens.") ||
+                    fullClassName.contains(".staticplugins.lens.") ||
+                    fullClassName.contains(".libraries.lens.") ||
+                    fullClassName.contains(".ornament.app.lens.") ||
+                    fullClassName.contains(".ar.lens.") ||
+                    simpleName.startsWith("Lens")
+            },
+        ),
+        StubHostRule(
+            stubPackage = ASSISTANT_STUB_PACKAGE,
+            hostPackage = GSA_PACKAGE,
+            affinityPrefixes = listOf(ASSISTANT_STUB_PACKAGE),
+            matchesClass = { fullClassName, simpleName ->
+                fullClassName.contains(".staticplugins.opa.") ||
+                    fullClassName.contains(".opa.") ||
+                    fullClassName.contains(".apps.assistant.") ||
+                    fullClassName.contains(".apps.googleassistant.") ||
+                    fullClassName.contains(".search.assistant.") ||
+                    simpleName.startsWith("Opa") ||
+                    simpleName == "AssistantActivity"
+            },
+        ),
+        StubHostRule(
+            stubPackage = WALLET_STUB_PACKAGE,
+            hostPackage = GMS_PACKAGE,
+            affinityPrefixes = listOf(WALLET_STUB_PACKAGE),
+            matchesClass = { fullClassName, simpleName ->
+                fullClassName.contains(".gms.pay.") ||
+                    fullClassName.contains(".gms.tapandpay.") ||
+                    fullClassName.contains(".commerce.tapandpay.") ||
+                    simpleName.startsWith("PayActivity")
+            },
+        ),
+    )
+
+    private val EXPLICIT_GSA_OWN_PREFIXES: List<String> = listOf(
+        "com.google.android.googlequicksearchbox.",
+        "com.google.android.apps.search.googleapp.",
+        "com.google.android.apps.search.podcasts.",
+        "com.google.android.apps.gsa.queryentry.",
+        "com.google.android.apps.gsa.searchnow.",
+        "com.google.android.apps.search.web.",
+        "com.google.android.apps.search.weather.",
+    )
+
+    private val EXPLICIT_GSA_OWN_SIMPLE_NAMES: Set<String> = setOf(
+        "SearchActivity",
+        "VoiceSearchActivity",
+        "PodcastsActivity",
+    )
+
+    fun normalizeComponentClassName(
+        packageName: String?,
+        className: String?,
+    ): String? {
+        val pkg = packageName?.trim().orEmpty()
+        val cls = className?.trim().orEmpty()
+        if (cls.isEmpty()) return null
+        return if (cls.startsWith(".") && pkg.isNotEmpty()) {
+            "$pkg$cls"
+        } else {
+            cls
+        }
+    }
+
+    fun hostPackageForStub(stubPackageName: String?): String? {
+        val pkg = stubPackageName?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        for (i in STUB_HOST_RULES.indices) {
+            val rule = STUB_HOST_RULES[i]
+            if (rule.stubPackage == pkg) return rule.hostPackage
+        }
+        return null
+    }
+
+    fun isKnownStubPackage(packageName: String?): Boolean =
+        hostPackageForStub(packageName) != null
+
+    fun isKnownHostPackage(packageName: String?): Boolean {
+        val pkg = packageName?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        return pkg == GSA_PACKAGE || pkg == GMS_PACKAGE
+    }
+
+    fun isStubHostedBy(
+        stubPackageName: String?,
+        hostPackageName: String?,
+    ): Boolean {
+        val host = hostPackageName?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        return hostPackageForStub(stubPackageName) == host
+    }
+
+    fun isHostOrStubTaskBaseEligible(taskBasePackageName: String?): Boolean {
+        val pkg = taskBasePackageName?.trim().orEmpty()
+        if (pkg.isEmpty()) return true
+        return isKnownHostPackage(pkg) || isKnownStubPackage(pkg)
+    }
+
+    fun resolveHostedStubFromComponent(
+        hostPackageName: String?,
+        className: String?,
+    ): String? {
+        val host = hostPackageName?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val fullClassName = normalizeComponentClassName(host, className) ?: return null
+        val simpleName = fullClassName.substringAfterLast('.')
+        for (i in STUB_HOST_RULES.indices) {
+            val rule = STUB_HOST_RULES[i]
+            if (rule.hostPackage == host && rule.matchesClass(fullClassName, simpleName)) {
+                return rule.stubPackage
+            }
+        }
+        return null
+    }
+
+    fun isExplicitHostOwnActivityClass(
+        hostPackageName: String?,
+        className: String?,
+    ): Boolean {
+        val host = hostPackageName?.trim() ?: return false
+        if (host != GSA_PACKAGE) return false
+        val fullClassName = normalizeComponentClassName(host, className) ?: return false
+        if (resolveHostedStubFromComponent(host, fullClassName) != null) return false
+        for (i in EXPLICIT_GSA_OWN_PREFIXES.indices) {
+            if (fullClassName.startsWith(EXPLICIT_GSA_OWN_PREFIXES[i])) return true
+        }
+        val simpleName = fullClassName.substringAfterLast('.')
+        return simpleName in EXPLICIT_GSA_OWN_SIMPLE_NAMES
+    }
+
+    fun extractStubPackageFromAffinity(rawAffinity: String?): String? {
+        val trimmed = rawAffinity?.trim() ?: return null
+        if (trimmed.isEmpty()) return null
+        val colonIndex = trimmed.indexOf(':')
+        val candidate = if (colonIndex > 0 && trimmed.substring(0, colonIndex).all { it in '0'..'9' }) {
+            trimmed.substring(colonIndex + 1).trim()
+        } else {
+            trimmed
+        }
+        if (candidate.isEmpty()) return null
+        for (i in STUB_HOST_RULES.indices) {
+            val rule = STUB_HOST_RULES[i]
+            if (candidate == rule.stubPackage || candidate.startsWith("${rule.stubPackage}.")) {
+                return rule.stubPackage
+            }
+            for (j in rule.affinityPrefixes.indices) {
+                val prefix = rule.affinityPrefixes[j]
+                if (candidate == prefix || candidate.startsWith("$prefix.")) {
+                    return rule.stubPackage
+                }
+            }
+        }
+        return null
+    }
+
+    fun isPreferredPrimaryLauncherActivity(
+        packageName: String?,
+        activityClassName: String?,
+    ): Boolean {
+        val pkg = packageName?.trim() ?: return false
+        if (pkg != GSA_PACKAGE) return false
+        return normalizeComponentClassName(GSA_PACKAGE, activityClassName) == GSA_PRIMARY_SEARCH_ACTIVITY
+    }
+
+    fun selectPreferredLauncherIndex(
+        packageName: String?,
+        candidateClassNames: List<String?>,
+        preferredActivityName: String? = null,
+    ): Int {
+        if (candidateClassNames.isEmpty()) return -1
+        val pkg = packageName?.trim()
+        val normalizedPreferred = normalizeComponentClassName(pkg, preferredActivityName)
+        if (normalizedPreferred != null) {
+            for (i in candidateClassNames.indices) {
+                if (normalizeComponentClassName(pkg, candidateClassNames[i]) == normalizedPreferred) {
+                    return i
+                }
+            }
+        }
+        for (i in candidateClassNames.indices) {
+            if (isPreferredPrimaryLauncherActivity(pkg, candidateClassNames[i])) {
+                return i
+            }
+        }
+        return 0
+    }
+}
+
 data class SwitcherItemModel(
     val packageName: String,
     val activityName: String? = null,

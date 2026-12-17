@@ -20,6 +20,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import com.switchr.app.model.AppProfileKey
+import com.switchr.app.model.HostedAppIdentityResolver
 import com.switchr.app.model.WebApkIdentityResolver
 import com.switchr.app.mru.AndroidHomePackageResolver
 import com.switchr.app.mru.AndroidUserHandleBridge
@@ -170,13 +171,12 @@ class AndroidShizukuRuntimeGateway(
             val activities = runCatching {
                 launcherApps.getActivityList(packageName, userHandle)
             }.getOrNull().orEmpty()
-            val normalizedPreferred = preferredActivityName?.trim()?.takeIf { it.isNotEmpty() }
-            val chosen = if (normalizedPreferred != null) {
-                activities.firstOrNull { it.componentName.className == normalizedPreferred }
-                    ?: activities.firstOrNull()
-            } else {
-                activities.firstOrNull()
-            }
+            val chosenIndex = HostedAppIdentityResolver.selectPreferredLauncherIndex(
+                packageName = packageName,
+                candidateClassNames = activities.map { it.componentName.className },
+                preferredActivityName = preferredActivityName,
+            )
+            val chosen = activities.getOrNull(chosenIndex)
             if (chosen != null) {
                 val component = chosen.componentName
                 val className = component.className.trim()
@@ -214,7 +214,9 @@ class AndroidShizukuRuntimeGateway(
  * across all four operations so hidden-API restrictions trigger clean Level-2 shell fallback,
  * while genuine DeadObjectException / SecurityException / LinkageError reach the Circuit Breaker.
  */
-class AndroidShizukuBinderAdapter : ShizukuBinderPort {
+class AndroidShizukuBinderAdapter(
+    private val isHostedStubInstalled: (packageName: String, userId: Int) -> Boolean = { _, _ -> false },
+) : ShizukuBinderPort {
 
     override fun startActivityPrivileged(
         target: ResolvedComponentTarget,
@@ -346,32 +348,107 @@ class AndroidShizukuBinderAdapter : ShizukuBinderPort {
                 val info = entry as? ActivityManager.RunningTaskInfo ?: continue
                 val tid = info.taskId
                 if (tid < 0) continue
-                val baseIntentPkg = info.baseIntent?.component?.packageName?.trim()
-                val baseActPkg = info.baseActivity?.packageName?.trim()
-                val origActPkg = info.origActivity?.packageName?.trim()
-                val affinityWebApk = WebApkIdentityResolver.extractWebApkPackageFromAffinity(
-                    readTaskAffinitySafely(info),
-                )
+                val baseIntentComp = info.baseIntent?.component
+                val baseIntentPkg = baseIntentComp?.packageName?.trim()
+                val baseIntentCls = baseIntentComp?.className?.trim()
+                val baseActComp = info.baseActivity
+                val baseActPkg = baseActComp?.packageName?.trim()
+                val baseActCls = baseActComp?.className?.trim()
+                val origComp = info.origActivity
+                val origPkg = origComp?.packageName?.trim()
+                val origCls = origComp?.className?.trim()
+                val rawAffinity = readTaskAffinitySafely(info)
+                val affinityWebApk = WebApkIdentityResolver.extractWebApkPackageFromAffinity(rawAffinity)
                 val topComp = info.topActivity
                 val topPkg = topComp?.packageName?.trim()
-                val pkg = listOfNotNull(
+                val topCls = topComp?.className?.trim()
+                val uid = readTaskUserIdSafely(info)
+                val topIsWebApkHost = WebApkIdentityResolver.isWebApkHostActivityClass(topCls)
+
+                val webApkPkg = listOfNotNull(
                     baseIntentPkg?.takeIf { WebApkIdentityResolver.isWebApkPackage(it) },
                     baseActPkg?.takeIf { WebApkIdentityResolver.isWebApkPackage(it) },
-                    origActPkg?.takeIf { WebApkIdentityResolver.isWebApkPackage(it) },
+                    origPkg?.takeIf { WebApkIdentityResolver.isWebApkPackage(it) },
                     affinityWebApk,
-                    topPkg?.takeIf { it.isNotEmpty() },
-                    baseActPkg?.takeIf { it.isNotEmpty() },
-                    baseIntentPkg?.takeIf { it.isNotEmpty() },
-                ).firstOrNull() ?: continue
+                ).firstOrNull()
+
+                val pkg: String
+                val topIsHostedStub: Boolean
+                val topIsExplicitHostOwn: Boolean
+                if (webApkPkg != null) {
+                    pkg = webApkPkg
+                    topIsHostedStub = false
+                    topIsExplicitHostOwn = false
+                } else {
+                    val taskBasePkg = listOfNotNull(
+                        baseIntentPkg?.takeIf { it.isNotEmpty() },
+                        baseActPkg?.takeIf { it.isNotEmpty() },
+                        origPkg?.takeIf { it.isNotEmpty() },
+                    ).firstOrNull()
+                    if (!HostedAppIdentityResolver.isHostOrStubTaskBaseEligible(taskBasePkg)) {
+                        pkg = if (HostedAppIdentityResolver.isKnownHostPackage(topPkg) ||
+                            HostedAppIdentityResolver.isKnownStubPackage(topPkg)
+                        ) {
+                            taskBasePkg!!
+                        } else {
+                            topPkg?.takeIf { it.isNotEmpty() } ?: taskBasePkg!!
+                        }
+                        topIsHostedStub = false
+                        topIsExplicitHostOwn = false
+                    } else if (HostedAppIdentityResolver.isExplicitHostOwnActivityClass(topPkg, topCls)) {
+                        pkg = topPkg!!
+                        topIsHostedStub = false
+                        topIsExplicitHostOwn = true
+                    } else {
+                        val stubCandidates = listOfNotNull(
+                            topPkg?.takeIf { HostedAppIdentityResolver.isKnownStubPackage(it) },
+                            HostedAppIdentityResolver.resolveHostedStubFromComponent(topPkg, topCls),
+                            origPkg?.takeIf { HostedAppIdentityResolver.isKnownStubPackage(it) },
+                            baseIntentPkg?.takeIf { HostedAppIdentityResolver.isKnownStubPackage(it) },
+                            baseActPkg?.takeIf { HostedAppIdentityResolver.isKnownStubPackage(it) },
+                            HostedAppIdentityResolver.extractStubPackageFromAffinity(rawAffinity),
+                            HostedAppIdentityResolver.resolveHostedStubFromComponent(origPkg, origCls),
+                            HostedAppIdentityResolver.resolveHostedStubFromComponent(baseActPkg, baseActCls),
+                            HostedAppIdentityResolver.resolveHostedStubFromComponent(baseIntentPkg, baseIntentCls),
+                        )
+                        val matchedStub = stubCandidates.firstOrNull { cand ->
+                            PackageTokenValidator.isValidPackageName(cand) && isHostedStubInstalled(cand, uid)
+                        }
+                        if (matchedStub != null) {
+                            pkg = matchedStub
+                            topIsHostedStub = true
+                            topIsExplicitHostOwn = false
+                        } else {
+                            pkg = topPkg?.takeIf {
+                                it.isNotEmpty() && !HostedAppIdentityResolver.isKnownStubPackage(it)
+                            }
+                                ?: baseActPkg?.takeIf {
+                                    it.isNotEmpty() && !HostedAppIdentityResolver.isKnownStubPackage(it)
+                                }
+                                ?: baseIntentPkg?.takeIf {
+                                    it.isNotEmpty() && !HostedAppIdentityResolver.isKnownStubPackage(it)
+                                }
+                                ?: HostedAppIdentityResolver.hostPackageForStub(
+                                    topPkg ?: baseActPkg ?: baseIntentPkg,
+                                )
+                                ?: topPkg?.takeIf { it.isNotEmpty() }
+                                ?: baseActPkg?.takeIf { it.isNotEmpty() }
+                                ?: baseIntentPkg?.takeIf { it.isNotEmpty() }
+                                ?: continue
+                            topIsHostedStub = false
+                            topIsExplicitHostOwn = false
+                        }
+                    }
+                }
                 if (!PackageTokenValidator.isValidPackageName(pkg)) continue
-                val uid = readTaskUserIdSafely(info)
-                val topIsWebApkHost = WebApkIdentityResolver.isWebApkHostActivityClass(topComp?.className)
                 observed += ObservedRunningTask(
                     taskId = tid,
                     packageName = pkg,
                     isVisible = readTaskIsVisibleSafely(info),
                     userId = uid,
                     topActivityIsWebApkHost = topIsWebApkHost,
+                    topActivityIsHostedStub = topIsHostedStub,
+                    topActivityIsExplicitHostOwn = topIsExplicitHostOwn,
                 )
             }
             observed
@@ -885,10 +962,23 @@ object SwitchrPrivilegedStoreProvider {
         ).also { sharedDataStore = it }
 
         val homeResolver = AndroidHomePackageResolver(appContext, ownPackage)
+        val runtimeGateway = AndroidShizukuRuntimeGateway(appContext)
+        val isHostedStubInstalled: (String, Int) -> Boolean = { stubPkg, uid ->
+            val mruSnap = SwitchrMruStoreProvider.peekEngineOrNull()?.state?.value
+            if (mruSnap != null &&
+                mruSnap.isHydrated &&
+                !mruSnap.isPersistenceDegraded &&
+                mruSnap.launchableApps.isNotEmpty()
+            ) {
+                mruSnap.launchableApps.any { it.packageName == stubPkg && it.userId == uid }
+            } else {
+                runtimeGateway.resolveLaunchComponent(stubPkg, uid, null) != null
+            }
+        }
         val controller = ShizukuController(
             standardFallback = StandardController(appContext),
-            gateway = AndroidShizukuRuntimeGateway(appContext),
-            binderPort = AndroidShizukuBinderAdapter(),
+            gateway = runtimeGateway,
+            binderPort = AndroidShizukuBinderAdapter(isHostedStubInstalled = isHostedStubInstalled),
             shellPort = AndroidShizukuShellAdapter(),
             clock = PrivilegedClock { SystemClock.uptimeMillis() },
             ownPackageName = ownPackage,
@@ -917,6 +1007,7 @@ object SwitchrPrivilegedStoreProvider {
                 Log.e(TAG, message, error)
             },
             sleeper = PrivilegedSleeper { ms -> if (ms > 0L) Thread.sleep(ms) },
+            isHostedStubInstalled = isHostedStubInstalled,
         )
 
         val repository = PrivilegedConfigRepository(

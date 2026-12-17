@@ -2,6 +2,7 @@ package com.switchr.app.trigger
 
 import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.EdgeSide
+import com.switchr.app.model.HostedAppIdentityResolver
 import com.switchr.app.model.WebApkIdentityResolver
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -2525,5 +2526,610 @@ class EdgeTriggerEngineTest {
             nowUptimeMs = 3_200L,
         )
         assertTrue(reopenedEmptyLookups.isEmpty())
+    }
+
+    @Test
+    fun hostedGoogleAppsDisambiguationHandlesGeminiLensAssistantWalletAndCounterexamples() {
+        val ownPkg = "com.switchr.app"
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val whatsappPkg = "com.whatsapp"
+        val gsa = HostedAppIdentityResolver.GSA_PACKAGE
+        val gms = HostedAppIdentityResolver.GMS_PACKAGE
+        val gemini = HostedAppIdentityResolver.GEMINI_STUB_PACKAGE
+        val lens = HostedAppIdentityResolver.LENS_STUB_PACKAGE
+        val assistant = HostedAppIdentityResolver.ASSISTANT_STUB_PACKAGE
+        val wallet = HostedAppIdentityResolver.WALLET_STUB_PACKAGE
+
+        val nonApps = WindowSnapshotAnalyzer.DEFAULT_NON_APP_PACKAGES
+        val homePkgs = setOf(homePkg)
+        val validPkgs = setOf(whatsappPkg, gsa, gemini, lens, assistant, wallet, homePkg)
+        val validApps = setOf(
+            AppProfileKey(whatsappPkg, 0),
+            AppProfileKey(gsa, 0),
+            AppProfileKey(gemini, 0),
+            AppProfileKey(lens, 0),
+            AppProfileKey(assistant, 0),
+            AppProfileKey(wallet, 0),
+            AppProfileKey(homePkg, 0),
+        )
+
+        val coord = ForegroundResolutionCoordinator()
+
+        // 1. Flow: Gemini trampoline -> GSA/RobinActivity -> internal Dialog -> CustomTabsActivity -> WhatsApp -> Gemini
+        val geminiWin = ObservedWindow(42, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+        val trampoline = coord.onWindowStateChanged(
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = -1,
+            eventPackageName = gemini,
+            windows = listOf(geminiWin),
+            knownNonAppPackages = nonApps,
+            ownPackageName = ownPkg,
+            knownValidForegroundPackages = validPkgs,
+            homePackages = homePkgs,
+            nowUptimeMs = 1_000L,
+            knownValidForegroundApps = validApps,
+        )
+        assertEquals(gemini, trampoline.packageName)
+        assertEquals(WindowSnapshotAnalyzer.REASON_ACCEPTED_APP, trampoline.reason)
+
+        val robinRes = coord.onWindowStateChanged(
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 42,
+            eventPackageName = gsa,
+            windows = listOf(geminiWin),
+            knownNonAppPackages = nonApps,
+            ownPackageName = ownPkg,
+            knownValidForegroundPackages = validPkgs,
+            homePackages = homePkgs,
+            nowUptimeMs = 1_040L,
+            eventClassName = "com.google.android.apps.search.assistant.surfaces.voice.robin.RobinActivity",
+            knownValidForegroundApps = validApps,
+        )
+        assertEquals(gemini, robinRes.packageName)
+        assertEquals(AppProfileKey(gemini, 0), coord.peekTrackedWindowApp(42))
+
+        val dialogRes = coord.onWindowStateChanged(
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 42,
+            eventPackageName = gsa,
+            windows = listOf(geminiWin),
+            knownNonAppPackages = nonApps,
+            ownPackageName = ownPkg,
+            knownValidForegroundPackages = validPkgs,
+            homePackages = homePkgs,
+            nowUptimeMs = 1_100L,
+            eventClassName = "android.app.Dialog",
+            knownValidForegroundApps = validApps,
+        )
+        assertEquals(gemini, dialogRes.packageName)
+
+        val customTabsRes = coord.onWindowStateChanged(
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 43,
+            eventPackageName = gsa,
+            windows = listOf(
+                geminiWin.copy(isActive = false),
+                ObservedWindow(43, WindowKind.APPLICATION, pixel9Portrait, isActive = true),
+            ),
+            knownNonAppPackages = nonApps,
+            ownPackageName = ownPkg,
+            knownValidForegroundPackages = validPkgs,
+            homePackages = homePkgs,
+            nowUptimeMs = 1_150L,
+            eventClassName = "com.google.android.apps.gsa.customtabs.CustomTabsActivity",
+            knownValidForegroundApps = validApps,
+        )
+        assertEquals(gemini, customTabsRes.packageName)
+        // Branch 3(e) must NOT poison secondary window 43 with gemini
+        assertNull(coord.peekTrackedWindowApp(43))
+
+        val waWin = ObservedWindow(50, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+        val waRes = coord.onWindowStateChanged(
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 50,
+            eventPackageName = whatsappPkg,
+            windows = listOf(waWin),
+            knownNonAppPackages = nonApps,
+            ownPackageName = ownPkg,
+            knownValidForegroundPackages = validPkgs,
+            homePackages = homePkgs,
+            nowUptimeMs = 1_300L,
+            knownValidForegroundApps = validApps,
+        )
+        assertEquals(whatsappPkg, waRes.packageName)
+
+        coord.onLaunchConfirmed(
+            primaryPackage = gemini,
+            launchStartedAtUptimeMs = 1_400L,
+            confirmedAtUptimeMs = 1_400L,
+            currentWindows = listOf(waWin),
+            ownPackageName = ownPkg,
+        )
+        val geminiSplashWin = ObservedWindow(51, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+        val geminiSplashRes = coord.onWindowStateChanged(
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 51,
+            eventPackageName = gsa,
+            windows = listOf(geminiSplashWin),
+            knownNonAppPackages = nonApps,
+            ownPackageName = ownPkg,
+            knownValidForegroundPackages = validPkgs,
+            homePackages = homePkgs,
+            nowUptimeMs = 1_460L,
+            eventClassName = null,
+            knownValidForegroundApps = validApps,
+        )
+        assertEquals(gemini, geminiSplashRes.packageName)
+        assertEquals(AppProfileKey(gemini, 0), coord.peekTrackedWindowApp(51))
+
+        // Lens, Assistant & Wallet (even though GMS is NOT in validPkgs/validApps)
+        val lensWin = ObservedWindow(52, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+        assertEquals(
+            lens,
+            coord.onWindowStateChanged(
+                WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                52,
+                gsa,
+                listOf(lensWin),
+                nonApps,
+                ownPkg,
+                validPkgs,
+                homePkgs,
+                nowUptimeMs = 2_000L,
+                eventClassName = "com.google.android.apps.search.lens.LensActivity",
+                knownValidForegroundApps = validApps,
+            ).packageName,
+        )
+        val opaWin = ObservedWindow(53, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+        assertEquals(
+            assistant,
+            coord.onWindowStateChanged(
+                WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                53,
+                gsa,
+                listOf(opaWin),
+                nonApps,
+                ownPkg,
+                validPkgs,
+                homePkgs,
+                nowUptimeMs = 2_500L,
+                eventClassName = "com.google.android.apps.gsa.staticplugins.opa.OpaActivity",
+                knownValidForegroundApps = validApps,
+            ).packageName,
+        )
+        val walletWin = ObservedWindow(54, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+        assertEquals(
+            wallet,
+            coord.onWindowStateChanged(
+                WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                54,
+                gms,
+                listOf(walletWin),
+                nonApps,
+                ownPkg,
+                validPkgs,
+                homePkgs,
+                nowUptimeMs = 3_000L,
+                eventClassName = "com.google.android.gms.pay.main.PayActivity",
+                knownValidForegroundApps = validApps,
+            ).packageName,
+        )
+        // Return to WhatsApp before merchant in-app checkout sheet in GMS:
+        // GMS/.gms.wallet.PaymentSheetActivity MUST be rejected as UNLAUNCHABLE (GMS not in catalog)
+        assertEquals(
+            whatsappPkg,
+            coord.onWindowStateChanged(
+                WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                50,
+                whatsappPkg,
+                listOf(waWin),
+                nonApps,
+                ownPkg,
+                validPkgs,
+                homePkgs,
+                nowUptimeMs = 3_050L,
+                knownValidForegroundApps = validApps,
+            ).packageName,
+        )
+        val merchantSheetRes = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            55,
+            gms,
+            listOf(ObservedWindow(55, WindowKind.APPLICATION, pixel9Portrait, isActive = true)),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 3_100L,
+            eventClassName = "com.google.android.gms.wallet.PaymentSheetActivity",
+            knownValidForegroundApps = validApps,
+        )
+        assertEquals(WindowSnapshotAnalyzer.REASON_REJECTED_UNLAUNCHABLE, merchantSheetRes.reason)
+        assertFalse(merchantSheetRes.shouldPropagateToMru)
+        assertEquals(whatsappPkg, coord.state.currentForegroundPackage)
+
+        // Counterexample #2: Back < 3,000 ms from Gemini (winId=42) to GSA CustomTabsActivity / Settings (winId=60)
+        // Binding winId=42 consumes lastObservedHostedTrampoline immediately -> 3(c) NEVER poisons winId=60;
+        // when winId=60 is mapped to GSA or fresh 4B reports GSA, it yields immediately to GSA_PACKAGE.
+        coord.clear()
+        val gsaWin60 = ObservedWindow(60, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+        coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            60,
+            gsa,
+            listOf(gsaWin60),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 10_000L,
+            eventClassName = HostedAppIdentityResolver.GSA_PRIMARY_SEARCH_ACTIVITY,
+            knownValidForegroundApps = validApps,
+        )
+        assertEquals(AppProfileKey(gsa, 0), coord.peekTrackedWindowApp(60))
+
+        // Open Gemini via trampoline + winId=42
+        coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            -1,
+            gemini,
+            listOf(gsaWin60),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 10_200L,
+            knownValidForegroundApps = validApps,
+        )
+        coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            42,
+            gsa,
+            listOf(geminiWin),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 10_250L,
+            eventClassName = "com.google.android.apps.search.assistant.surfaces.voice.robin.RobinActivity",
+            knownValidForegroundApps = validApps,
+        )
+        // Also test unmapped winId=61 within <3,000ms: MUST NOT get poisoned with bard by 3(c)
+        coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            61,
+            gsa,
+            listOf(ObservedWindow(61, WindowKind.APPLICATION, pixel9Portrait, isActive = true)),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 10_500L,
+            eventClassName = "com.google.android.apps.gsa.customtabs.CustomTabsActivity",
+            knownValidForegroundApps = validApps,
+        )
+        assertNull(coord.peekTrackedWindowApp(61))
+
+        // Returning to mapped GSA window 60 within < 3,000 ms yields immediately to GSA_PACKAGE
+        val backTo60 = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            60,
+            gsa,
+            listOf(gsaWin60),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 10_600L,
+            eventClassName = "com.google.android.apps.gsa.customtabs.CustomTabsActivity",
+            knownValidForegroundApps = validApps,
+        )
+        assertEquals(gsa, backTo60.packageName)
+
+        // Fresh 4B reporting GSA on unmapped winId=61 also yields immediately to GSA_PACKAGE
+        coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            42,
+            gsa,
+            listOf(geminiWin),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 11_000L,
+            eventClassName = "com.google.android.apps.search.assistant.surfaces.voice.robin.RobinActivity",
+            knownValidForegroundApps = validApps,
+        )
+        coord.onPrivilegedTopTaskObserved(
+            topPackageName = gsa,
+            topUserId = 0,
+            isVisible = true,
+            nowUptimeMs = 11_050L,
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            topActivityIsExplicitHostOwn = true,
+        )
+        val backToUnmapped61With4b = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            61,
+            gsa,
+            listOf(ObservedWindow(61, WindowKind.APPLICATION, pixel9Portrait, isActive = true)),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 11_100L,
+            eventClassName = "com.google.android.apps.gsa.customtabs.CustomTabsActivity",
+            knownValidForegroundApps = validApps,
+        )
+        assertEquals(gsa, backToUnmapped61With4b.packageName)
+
+        // Counterexample #3: reconcileFromObservedWindows with underlying GSA window winId=40
+        coord.clear()
+        val gsaWin40 = ObservedWindow(40, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+        coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            40,
+            gsa,
+            listOf(gsaWin40),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 20_000L,
+            eventClassName = HostedAppIdentityResolver.GSA_PRIMARY_SEARCH_ACTIVITY,
+            knownValidForegroundApps = validApps,
+        )
+        // Trampoline activates Gemini over underlying winId=40 (GSA)
+        val geminiOverGsa = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            -1,
+            gemini,
+            listOf(gsaWin40),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 20_100L,
+            knownValidForegroundApps = validApps,
+        )
+        assertEquals(gemini, geminiOverGsa.packageName)
+        assertEquals(WindowSnapshotAnalyzer.REASON_ACCEPTED_APP, geminiOverGsa.reason)
+        // TYPE_WINDOWS_CHANGED within TTL MUST NOT overwrite Gemini with GSA
+        assertNull(
+            coord.reconcileFromObservedWindows(
+                windows = listOf(gsaWin40),
+                nowUptimeMs = 20_500L,
+                ownPackageName = ownPkg,
+                homePackages = homePkgs,
+                knownNonAppPackages = nonApps,
+                knownValidForegroundPackages = validPkgs,
+                knownValidForegroundApps = validApps,
+            ),
+        )
+        assertEquals(gemini, coord.state.currentForegroundPackage)
+
+        // Once trampoline expires (> 3,000ms) & no 4B confirms stub, reconcile yields cleanly to GSA
+        val reconciledAfterExpiry = coord.reconcileFromObservedWindows(
+            windows = listOf(gsaWin40),
+            nowUptimeMs = 23_500L,
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            knownNonAppPackages = nonApps,
+            knownValidForegroundPackages = validPkgs,
+            knownValidForegroundApps = validApps,
+        )
+        assertEquals(gsa, reconciledAfterExpiry?.nextForeground)
+        assertEquals(gsa, coord.state.currentForegroundPackage)
+
+        // Same protection with pendingLaunch(bard) launched from WhatsApp over underlying winId=40 (GSA),
+        // yielding cleanly when 4B flips to explicit host own (SearchActivity)
+        coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            50,
+            whatsappPkg,
+            listOf(waWin),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 23_900L,
+            knownValidForegroundApps = validApps,
+        )
+        coord.onLaunchConfirmed(
+            primaryPackage = gemini,
+            launchStartedAtUptimeMs = 24_000L,
+            confirmedAtUptimeMs = 24_000L,
+            currentWindows = listOf(waWin),
+            ownPackageName = ownPkg,
+        )
+        assertNull(
+            coord.reconcileFromObservedWindows(
+                windows = listOf(gsaWin40),
+                nowUptimeMs = 24_200L,
+                ownPackageName = ownPkg,
+                homePackages = homePkgs,
+                knownNonAppPackages = nonApps,
+                knownValidForegroundPackages = validPkgs,
+                knownValidForegroundApps = validApps,
+            ),
+        )
+        assertEquals(gemini, coord.state.currentForegroundPackage)
+        coord.onPrivilegedTopTaskObserved(
+            topPackageName = gsa,
+            topUserId = 0,
+            isVisible = true,
+            nowUptimeMs = 24_300L,
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            topActivityIsExplicitHostOwn = true,
+        )
+        val reconciledAfter4bFlip = coord.reconcileFromObservedWindows(
+            windows = listOf(gsaWin40),
+            nowUptimeMs = 24_400L,
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            knownNonAppPackages = nonApps,
+            knownValidForegroundPackages = validPkgs,
+            knownValidForegroundApps = validApps,
+        )
+        assertEquals(gsa, reconciledAfter4bFlip?.nextForeground)
+
+        // Counterexample #4: Multi-profile isolation (u0 vs u10)
+        coord.clear()
+        val u0OnlyValidApps = setOf(
+            AppProfileKey(gemini, 0),
+            AppProfileKey(gsa, 0),
+            AppProfileKey(gsa, 10),
+        )
+        val u0OnlyValidPkgs = setOf(gemini, gsa)
+        val gsaWorkWin = ObservedWindow(70, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+        val workEventExplicit = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            70,
+            gsa,
+            listOf(gsaWorkWin),
+            nonApps,
+            ownPkg,
+            u0OnlyValidPkgs,
+            homePkgs,
+            nowUptimeMs = 30_000L,
+            eventClassName = "com.google.android.apps.search.assistant.surfaces.voice.robin.RobinActivity",
+            eventUserId = 10,
+            knownValidForegroundApps = u0OnlyValidApps,
+        )
+        assertEquals(AppProfileKey(gsa, 10), workEventExplicit.foregroundApp)
+
+        // Same when GSA@10 is identified via 4B or windowTracker (bard@0 MUST NOT be synthesized!)
+        coord.onPrivilegedTopTaskObserved(
+            topPackageName = gsa,
+            topUserId = 10,
+            isVisible = true,
+            nowUptimeMs = 30_200L,
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+        )
+        val workEventFrom4b = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            70,
+            gsa,
+            listOf(gsaWorkWin),
+            nonApps,
+            ownPkg,
+            u0OnlyValidPkgs,
+            homePkgs,
+            nowUptimeMs = 30_300L,
+            eventClassName = "com.google.android.apps.search.assistant.surfaces.voice.robin.RobinActivity",
+            knownValidForegroundApps = u0OnlyValidApps,
+        )
+        assertEquals(AppProfileKey(gsa, 10), workEventFrom4b.foregroundApp)
+
+        // When bard exists ONLY in u10, Standard Mode (eventUserId=null) resolves bard@10 cleanly
+        coord.clear()
+        val u10OnlyValidApps = setOf(
+            AppProfileKey(gemini, 10),
+            AppProfileKey(gsa, 0),
+            AppProfileKey(gsa, 10),
+        )
+        val u10StandardRes = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            71,
+            gsa,
+            listOf(ObservedWindow(71, WindowKind.APPLICATION, pixel9Portrait, isActive = true)),
+            nonApps,
+            ownPkg,
+            u0OnlyValidPkgs,
+            homePkgs,
+            nowUptimeMs = 31_000L,
+            eventClassName = "com.google.android.apps.search.assistant.surfaces.voice.robin.RobinActivity",
+            uniqueProfileUserIdResolver = { pkg -> if (pkg == gemini) 10 else null },
+            knownValidForegroundApps = u10OnlyValidApps,
+        )
+        assertEquals(AppProfileKey(gemini, 10), u10StandardRes.foregroundApp)
+
+        // Counterexamples: uninstalled Lens breaks Gemini stickiness; launch TTL restores origin; stale backfill
+        coord.clear()
+        val validWithoutLens = setOf(
+            AppProfileKey(gemini, 0),
+            AppProfileKey(gsa, 0),
+            AppProfileKey(whatsappPkg, 0),
+        )
+        val pkgsWithoutLens = setOf(gemini, gsa, whatsappPkg)
+        coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            80,
+            gsa,
+            listOf(ObservedWindow(80, WindowKind.APPLICATION, pixel9Portrait, isActive = true)),
+            nonApps,
+            ownPkg,
+            pkgsWithoutLens,
+            homePkgs,
+            nowUptimeMs = 40_000L,
+            eventClassName = "com.google.android.apps.search.assistant.surfaces.voice.robin.RobinActivity",
+            knownValidForegroundApps = validWithoutLens,
+        )
+        assertEquals(gemini, coord.state.currentForegroundPackage)
+        val uninstalledLensRes = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            81,
+            gsa,
+            listOf(ObservedWindow(81, WindowKind.APPLICATION, pixel9Portrait, isActive = true)),
+            nonApps,
+            ownPkg,
+            pkgsWithoutLens,
+            homePkgs,
+            nowUptimeMs = 40_100L,
+            eventClassName = "com.google.android.apps.search.lens.LensActivity",
+            knownValidForegroundApps = validWithoutLens,
+        )
+        assertEquals(gsa, uninstalledLensRes.packageName)
+
+        // Stale backfill maps RobinActivity -> bard, while ambiguous GSA event (null className) is ignored
+        val activeWa = ObservedWindow(82, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+        coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            82,
+            whatsappPkg,
+            listOf(activeWa),
+            nonApps,
+            ownPkg,
+            pkgsWithoutLens,
+            homePkgs,
+            nowUptimeMs = 41_000L,
+            knownValidForegroundApps = validWithoutLens,
+        )
+        // Seen window 83 (< 82) with RobinActivity -> rejected stale, backfills bard
+        val staleRobin = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            79,
+            gsa,
+            listOf(activeWa),
+            nonApps,
+            ownPkg,
+            pkgsWithoutLens,
+            homePkgs,
+            nowUptimeMs = 41_100L,
+            eventClassName = "com.google.android.apps.search.assistant.surfaces.voice.robin.RobinActivity",
+            knownValidForegroundApps = validWithoutLens,
+        )
+        assertEquals(WindowSnapshotAnalyzer.REASON_REJECTED_STALE_MISSING_WINDOW, staleRobin.reason)
+        assertEquals(AppProfileKey(gemini, 0), coord.peekTrackedWindowApp(79))
+
+        // Ambiguous stale GSA event on unmapped winId=78 MUST NOT backfill
+        val staleAmbiguousGsa = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            78,
+            gsa,
+            listOf(activeWa),
+            nonApps,
+            ownPkg,
+            pkgsWithoutLens,
+            homePkgs,
+            nowUptimeMs = 41_200L,
+            eventClassName = null,
+            knownValidForegroundApps = validWithoutLens,
+        )
+        assertEquals(WindowSnapshotAnalyzer.REASON_REJECTED_STALE_MISSING_WINDOW, staleAmbiguousGsa.reason)
+        assertNull(coord.peekTrackedWindowApp(78))
     }
 }

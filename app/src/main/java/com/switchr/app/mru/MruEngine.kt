@@ -2,6 +2,7 @@ package com.switchr.app.mru
 
 import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.EdgeSide
+import com.switchr.app.model.HostedAppIdentityResolver
 import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.model.WebApkIdentityResolver
 import com.switchr.app.privileged.PrivilegedCapabilityState
@@ -1661,12 +1662,18 @@ class MruEngine(
                         val newestMruTs = candidateState.mruEntries.firstOrNull()?.lastActiveEpochMs ?: 0L
                         val safeNow = nowMs.coerceAtLeast(0L)
                         val nonAppPackages = queriedIme + excludedPackages
+                        val allowedWhenNonAuthoritative =
+                            candidateState.mruEntries.mapTo(LinkedHashSet()) { it.profileKey } +
+                                queriedCatalog.appsByKey.keys
                         var bestUsagePkg: String? = null
                         var bestUsageTs = Long.MIN_VALUE
                         for (ev in usageEvents) {
                             if (ev.timestampEpochMs < 0L) continue
-                            val evPkg = ev.packageName.trim()
-                            if (evPkg.isEmpty()) continue
+                            val evPkg = resolveEligibleUsageEventPackage(
+                                event = ev,
+                                catalogSnapshot = queriedCatalog,
+                                allowedWhenNonAuthoritative = allowedWhenNonAuthoritative,
+                            ) ?: continue
                             val clampedTs = ev.timestampEpochMs.coerceAtMost(safeNow)
                             val eligible = if (evPkg in activeHome) {
                                 clampedTs >= newestMruTs
@@ -2176,6 +2183,47 @@ class MruEngine(
         private const val EVENT_CHANNEL_CAPACITY: Int = 64
         private const val MAX_PENDING_PRE_HYDRATION: Int = 64
 
+        internal fun resolveUsageEventPackage(
+            event: UsageResumeEvent,
+            catalogSnapshot: CatalogSnapshot,
+            allowedWhenNonAuthoritative: Set<AppProfileKey> = emptySet(),
+        ): String {
+            val rawPkg = event.packageName.trim()
+            if (rawPkg.isEmpty()) return rawPkg
+            val hostedStub = HostedAppIdentityResolver.resolveHostedStubFromComponent(rawPkg, event.activityName)
+                ?: return rawPkg
+            val stubKey = AppProfileKey(hostedStub, AppProfileKey.PERSONAL_USER_ID)
+            val isAllowed = if (catalogSnapshot.isAuthoritative) {
+                catalogSnapshot.find(stubKey) != null
+            } else {
+                stubKey in allowedWhenNonAuthoritative
+            }
+            return if (isAllowed) hostedStub else rawPkg
+        }
+
+        private fun resolveEligibleUsageEventPackage(
+            event: UsageResumeEvent,
+            catalogSnapshot: CatalogSnapshot,
+            allowedWhenNonAuthoritative: Set<AppProfileKey> = emptySet(),
+        ): String? {
+            val rawPkg = event.packageName.trim()
+            if (rawPkg.isEmpty()) return null
+            val resolved = resolveUsageEventPackage(
+                event = event,
+                catalogSnapshot = catalogSnapshot,
+                allowedWhenNonAuthoritative = allowedWhenNonAuthoritative,
+            )
+            if (resolved.isEmpty()) return null
+            // Components targeting an uninstalled hosted stub (e.g. Assistant UI inside GSA)
+            // must not fall back and pollute MRU under the host container package.
+            if (resolved == rawPkg &&
+                HostedAppIdentityResolver.resolveHostedStubFromComponent(rawPkg, event.activityName) != null
+            ) {
+                return null
+            }
+            return resolved
+        }
+
         internal fun mergePersistedAndUsageEvents(
             inMemoryMru: List<MruEntry>,
             diskMru: List<MruEntry>,
@@ -2291,8 +2339,12 @@ class MruEngine(
             for (i in usageEvents.lastIndex downTo 0) {
                 val event = usageEvents[i]
                 if (event.timestampEpochMs < 0L) continue
-                val pkg = event.packageName.trim()
-                if (pkg.isEmpty() || pkg.contains('@') || pkg.any { it.isWhitespace() } || pkg in nonAppPackages) {
+                val pkg = resolveEligibleUsageEventPackage(
+                    event = event,
+                    catalogSnapshot = catalogSnapshot,
+                    allowedWhenNonAuthoritative = allowedWhenNonAuthoritative,
+                ) ?: continue
+                if (pkg.contains('@') || pkg.any { it.isWhitespace() } || pkg in nonAppPackages) {
                     continue
                 }
                 val key = AppProfileKey(pkg, AppProfileKey.PERSONAL_USER_ID)
