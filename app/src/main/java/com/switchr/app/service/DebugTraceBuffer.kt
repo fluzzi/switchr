@@ -281,6 +281,24 @@ class DebugTraceHub(
     }
 }
 
+private const val MAX_DIAGNOSTIC_CLASS_NAME_LENGTH: Int = 128
+
+internal fun sanitizeDiagnosticClassName(raw: String?): String? {
+    val trimmed = raw?.trim() ?: return null
+    if (trimmed.isEmpty() || trimmed.length > MAX_DIAGNOSTIC_CLASS_NAME_LENGTH) return null
+    for (i in 0 until trimmed.length) {
+        val ch = trimmed[i]
+        val allowed = (ch in 'A'..'Z') ||
+            (ch in 'a'..'z') ||
+            (ch in '0'..'9') ||
+            ch == '_' ||
+            ch == '.' ||
+            ch == '$'
+        if (!allowed) return null
+    }
+    return trimmed
+}
+
 /**
  * Pure JVM session-scoped debug tracer bridging AccessibilityService events, Shizuku 4B updates,
  * and SwitcherStateMachine gesture diagnostics into [DebugTraceHub] and an injectable log sink.
@@ -302,11 +320,15 @@ internal class ServiceDebugTracer(
         prevForeground: String?,
         nextForeground: String?,
         reason: String,
+        eventClassName: String? = null,
     ) {
         emit(DebugTraceEventKind.WIN_EVENT) {
+            val cls = sanitizeDiagnosticClassName(eventClassName)
+            val clsSuffix = if (cls != null) " cls=$cls" else ""
             "pkg=${eventPackageName ?: "null"} winId=$eventWindowId " +
                 "kind=${matchedWindowKind?.name ?: "NONE"} " +
-                "prev=${prevForeground ?: "null"} next=${nextForeground ?: "null"} reason=$reason"
+                "prev=${prevForeground ?: "null"} next=${nextForeground ?: "null"} " +
+                "reason=$reason$clsSuffix"
         }
     }
 

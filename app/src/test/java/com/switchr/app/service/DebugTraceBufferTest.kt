@@ -328,6 +328,82 @@ class DebugTraceBufferTest {
         assertTrue(messages[1].contains("topTask=com.slack@u10 "))
     }
 
+    @Test
+    fun recordWinEventIncludesSanitizedClassNameAndRejectsPiiCounterexamples() {
+        val hub = DebugTraceHub(capacity = 20).apply { setEnabled(true) }
+        val tracer = ServiceDebugTracer(
+            hub = hub,
+            clock = { 900L },
+            logSink = {},
+            isSessionValid = { true },
+        )
+
+        val maxLenValid = "a".repeat(128)
+        val tooLongInvalid = "a".repeat(129)
+        assertEquals(maxLenValid, sanitizeDiagnosticClassName("  $maxLenValid  "))
+        assertNull(sanitizeDiagnosticClassName(tooLongInvalid))
+        assertNull(sanitizeDiagnosticClassName(null))
+        assertNull(sanitizeDiagnosticClassName("   "))
+        assertNull(sanitizeDiagnosticClassName("com.foo Bar"))
+        assertNull(sanitizeDiagnosticClassName("com.foo\nBar"))
+        assertNull(sanitizeDiagnosticClassName("com.foo:123"))
+        assertNull(sanitizeDiagnosticClassName("user@example.com"))
+        assertNull(sanitizeDiagnosticClassName("com.foo/Bar"))
+
+        // Valid class name <= 128 chars emits cls=...
+        tracer.recordWinEvent(
+            eventPackageName = "com.google.android.googlequicksearchbox",
+            eventWindowId = 42,
+            matchedWindowKind = com.switchr.app.trigger.WindowKind.APPLICATION,
+            prevForeground = "com.whatsapp",
+            nextForeground = "com.google.android.apps.bard",
+            reason = "accepted_app",
+            eventClassName = "com.google.android.apps.search.assistant.surfaces.voice.robin.RobinActivity\$Inner_1",
+        )
+        // Null class name preserves exact 6 space-separated fields without cls=
+        tracer.recordWinEvent(
+            eventPackageName = "com.whatsapp",
+            eventWindowId = 10,
+            matchedWindowKind = com.switchr.app.trigger.WindowKind.APPLICATION,
+            prevForeground = null,
+            nextForeground = "com.whatsapp",
+            reason = "accepted_app",
+            eventClassName = null,
+        )
+        // Counterexamples: spaces, newline, colon, PII, 129 chars omit cls= completely
+        for (badCls in listOf(
+            "Bad Activity",
+            "Line1\nLine2",
+            "pkg:secret_title",
+            "alice@corp.com?q=secret",
+            tooLongInvalid,
+        )) {
+            tracer.recordWinEvent(
+                eventPackageName = "com.google.android.googlequicksearchbox",
+                eventWindowId = 43,
+                matchedWindowKind = com.switchr.app.trigger.WindowKind.APPLICATION,
+                prevForeground = "com.whatsapp",
+                nextForeground = "com.google.android.googlequicksearchbox",
+                reason = "accepted_app",
+                eventClassName = badCls,
+            )
+        }
+
+        val entries = hub.snapshot().entries
+        assertEquals(7, entries.size)
+        assertTrue(
+            entries[0].message.endsWith(
+                "cls=com.google.android.apps.search.assistant.surfaces.voice.robin.RobinActivity\$Inner_1",
+            ),
+        )
+        assertFalse(entries[1].message.contains("cls="))
+        assertEquals(6, entries[1].message.split(' ').size)
+        for (idx in 2 until entries.size) {
+            assertFalse("Entry $idx must omit rejected cls=", entries[idx].message.contains("cls="))
+            assertEquals("Entry $idx must preserve 6 fields", 6, entries[idx].message.split(' ').size)
+        }
+    }
+
     private fun assertThrowsIllegalArgument(caseName: String, block: () -> Unit) {
         try {
             block()

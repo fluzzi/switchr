@@ -1,6 +1,7 @@
 package com.switchr.app.privileged
 
 import com.switchr.app.model.AppProfileKey
+import com.switchr.app.model.HostedAppIdentityResolver
 import com.switchr.app.model.WebApkIdentityResolver
 import java.lang.reflect.InvocationTargetException
 import java.util.IdentityHashMap
@@ -84,6 +85,8 @@ data class ObservedRunningTask(
     val hasLiveActivities: Boolean = true,
     val userId: Int = AppProfileKey.PERSONAL_USER_ID,
     val topActivityIsWebApkHost: Boolean = false,
+    val topActivityIsHostedStub: Boolean = false,
+    val topActivityIsExplicitHostOwn: Boolean = false,
 ) {
     init {
         require(taskId >= 0) { "taskId ($taskId) must be >= 0" }
@@ -275,6 +278,7 @@ class ShizukuController(
     private val onErrorLogger: (String, Throwable) -> Unit = { _, _ -> },
     private val isPostHomeBypassNeeded: (() -> Boolean)? = null,
     private val sleeper: PrivilegedSleeper = PrivilegedSleeper { ms -> if (ms > 0L) Thread.sleep(ms) },
+    private val isHostedStubInstalled: (packageName: String, userId: Int) -> Boolean = { _, _ -> false },
 ) : PrivilegedController {
 
     private val stateLock = Any()
@@ -1336,27 +1340,35 @@ class ShizukuController(
 
     override fun invalidateRunningTasksCache() {
         synchronized(stateLock) {
-            runningTasksCacheEpoch++
-            runningTasksCacheValid = false
-            val prev = cachedRunningTasksSnapshot
-            if (prev.topTaskPackage != null ||
-                prev.isTopTaskVisible ||
-                prev.topTaskIsWebApkHost ||
-                prev.visibleApps.isNotEmpty()
-            ) {
-                cachedRunningTasksSnapshot = RunningTasksSnapshot(
-                    runningPackages = prev.runningPackages,
-                    taskIdsByPackage = prev.taskIdsByPackage,
-                    topTaskPackage = null,
-                    capturedAtUptimeMs = prev.capturedAtUptimeMs,
-                    isTopTaskVisible = false,
-                    runningApps = prev.runningApps,
-                    taskIdsByApp = prev.taskIdsByApp,
-                    topTaskUserId = AppProfileKey.PERSONAL_USER_ID,
-                    topTaskIsWebApkHost = false,
-                    visibleApps = emptySet(),
-                )
-            }
+            invalidateRunningTasksCacheLocked()
+        }
+    }
+
+    private fun invalidateRunningTasksCacheLocked() {
+        runningTasksCacheEpoch++
+        runningTasksCacheValid = false
+        val prev = cachedRunningTasksSnapshot
+        if (prev.topTaskPackage != null ||
+            prev.isTopTaskVisible ||
+            prev.topTaskIsWebApkHost ||
+            prev.topTaskIsHostedStub ||
+            prev.topTaskIsExplicitHostOwn ||
+            prev.visibleApps.isNotEmpty()
+        ) {
+            cachedRunningTasksSnapshot = RunningTasksSnapshot(
+                runningPackages = prev.runningPackages,
+                taskIdsByPackage = prev.taskIdsByPackage,
+                topTaskPackage = null,
+                capturedAtUptimeMs = prev.capturedAtUptimeMs,
+                isTopTaskVisible = false,
+                runningApps = prev.runningApps,
+                taskIdsByApp = prev.taskIdsByApp,
+                topTaskUserId = AppProfileKey.PERSONAL_USER_ID,
+                topTaskIsWebApkHost = false,
+                visibleApps = emptySet(),
+                topTaskIsHostedStub = false,
+                topTaskIsExplicitHostOwn = false,
+            )
         }
     }
 
@@ -1429,7 +1441,7 @@ class ShizukuController(
                 onErrorLogger("Shizuku 4B shell query failed non-fatally", ShizukuRemoteExecutionException(reason))
                 RunningTasksSnapshot()
             } else {
-                val parsedTasks = parseShellStackList(winningRes.stdout)
+                val parsedTasks = parseShellStackList(winningRes.stdout, isHostedStubInstalled)
                 val snap = buildSnapshotFromTasks(parsedTasks, queryStartedAtUptimeMs)
                 if (commitRunningTasksCache(snap, ShizukuBackendKind.SHELL_FALLBACK, startEpoch, startCacheEpoch)) {
                     snap
@@ -1477,17 +1489,130 @@ class ShizukuController(
         }
 
         val targetKey = AppProfileKey(trimmed, userId)
-        val effectiveTaskId = taskId?.takeIf { it >= 0 }
-            ?: cachedRunningTasksSnapshot.taskIdsByApp[targetKey]
-            ?: if (userId == AppProfileKey.PERSONAL_USER_ID) {
-                cachedRunningTasksSnapshot.taskIdsByPackage[trimmed]
-            } else {
-                null
+        val isHostedStub = HostedAppIdentityResolver.isKnownStubPackage(trimmed)
+        if (!isHostedStub) {
+            val effectiveTaskId = taskId?.takeIf { it >= 0 }
+                ?: cachedRunningTasksSnapshot.taskIdsByApp[targetKey]
+                ?: if (userId == AppProfileKey.PERSONAL_USER_ID) {
+                    cachedRunningTasksSnapshot.taskIdsByPackage[trimmed]
+                } else {
+                    null
+                }
+            val (forceStopBackend, forceStopFailure) = executeForceStopPackage(trimmed, userId, targetKey)
+            if (forceStopFailure != null) {
+                return forceStopFailure
             }
+            val resolvedForceBackend = forceStopBackend ?: ShizukuBackendKind.BINDER
+            synchronized(stateLock) {
+                if (!isCircuitOpen && publishedCapabilityState is PrivilegedCapabilityState.ShizukuReady) {
+                    activeBackend = resolvedForceBackend
+                }
+                invalidateCacheRemovingAppLocked(targetKey)
+            }
+            var removedFromRecents = false
+            var resolvedBackend = resolvedForceBackend
+            if (effectiveTaskId != null && effectiveTaskId >= 0 && removeTaskSupportedFlag) {
+                val (removed, removeBackend) = executeRemoveTask(effectiveTaskId, userId, targetKey)
+                removedFromRecents = removed
+                if (removeBackend != null) {
+                    resolvedBackend = removeBackend
+                }
+            }
+            synchronized(stateLock) {
+                if (!isCircuitOpen && publishedCapabilityState is PrivilegedCapabilityState.ShizukuReady) {
+                    activeBackend = resolvedBackend
+                }
+                publishSnapshotLocked()
+            }
+            return CloseAppResult.Closed(removedFromRecents = removedFromRecents)
+        }
 
+        // Hosted stub close path (fail-closed): always query fresh 4B first to avoid stale taskId
+        // and to detect tasks already dismissed via Back/Recents without force-stopping GSA/GMS.
+        invalidateRunningTasksCache()
+        val freshSnap = queryRunningTasksSnapshot()
+        if (publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady || isCircuitOpen) {
+            return CloseAppResult.FailedSafe(trimmed, circuitTripReason ?: "hosted_task_query_failed")
+        }
+        val refreshCommitted = synchronized(stateLock) { runningTasksCacheValid }
+        val liveTid = freshSnap.taskIdsByApp[targetKey]?.takeIf { it >= 0 }
+        val effectiveTaskId: Int?
+        var confirmedAbsentInFresh4b: Boolean
+        if (refreshCommitted) {
+            effectiveTaskId = liveTid
+            confirmedAbsentInFresh4b = liveTid == null && targetKey !in freshSnap.runningApps
+        } else {
+            effectiveTaskId = taskId?.takeIf { it >= 0 }
+            confirmedAbsentInFresh4b = false
+        }
+
+        val (forceStopBackend, forceStopFailure) = executeForceStopPackage(trimmed, userId, targetKey)
+        if (forceStopFailure != null) {
+            return forceStopFailure
+        }
+
+        var resolvedBackend = forceStopBackend ?: ShizukuBackendKind.BINDER
+        var removedFromRecents = false
+        if (effectiveTaskId != null && effectiveTaskId >= 0 && removeTaskSupportedFlag) {
+            val (removed, removeBackend) = executeRemoveTask(effectiveTaskId, userId, targetKey)
+            removedFromRecents = removed
+            if (removeBackend != null) {
+                resolvedBackend = removeBackend
+            }
+            if (!removedFromRecents &&
+                removeTaskSupportedFlag &&
+                publishedCapabilityState is PrivilegedCapabilityState.ShizukuReady &&
+                !isCircuitOpen
+            ) {
+                invalidateRunningTasksCache()
+                val verifySnap = queryRunningTasksSnapshot()
+                val verifyCommitted = synchronized(stateLock) { runningTasksCacheValid }
+                if (verifyCommitted) {
+                    val retryTid = verifySnap.taskIdsByApp[targetKey]?.takeIf { it >= 0 }
+                    if (targetKey !in verifySnap.runningApps && retryTid == null) {
+                        confirmedAbsentInFresh4b = true
+                    } else if (retryTid != null && retryTid != effectiveTaskId && removeTaskSupportedFlag) {
+                        val (retryRemoved, retryBackend) = executeRemoveTask(retryTid, userId, targetKey)
+                        if (retryRemoved) {
+                            removedFromRecents = true
+                        }
+                        if (retryBackend != null) {
+                            resolvedBackend = retryBackend
+                        }
+                    }
+                }
+            }
+        }
+
+        return if (removedFromRecents || confirmedAbsentInFresh4b) {
+            synchronized(stateLock) {
+                if (!isCircuitOpen && publishedCapabilityState is PrivilegedCapabilityState.ShizukuReady) {
+                    activeBackend = resolvedBackend
+                }
+                invalidateCacheRemovingAppLocked(targetKey)
+                publishSnapshotLocked()
+            }
+            CloseAppResult.Closed(removedFromRecents = removedFromRecents)
+        } else {
+            synchronized(stateLock) {
+                if (!isCircuitOpen && publishedCapabilityState is PrivilegedCapabilityState.ShizukuReady) {
+                    activeBackend = resolvedBackend
+                }
+                invalidateRunningTasksCacheLocked()
+                publishSnapshotLocked()
+            }
+            CloseAppResult.FailedSafe(trimmed, "hosted_task_remove_failed")
+        }
+    }
+
+    private fun executeForceStopPackage(
+        trimmedPkg: String,
+        userId: Int,
+        targetKey: AppProfileKey,
+    ): Pair<ShizukuBackendKind?, CloseAppResult.FailedSafe?> {
         var forceStopBackend: ShizukuBackendKind? = null
         val forceStopError = try {
-            val stopped = binderPort.forceStopPackage(trimmed, userId)
+            val stopped = binderPort.forceStopPackage(trimmedPkg, userId)
             if (stopped) {
                 forceStopBackend = ShizukuBackendKind.BINDER
                 null
@@ -1498,145 +1623,137 @@ class ShizukuController(
             t
         }
 
-        if (forceStopError != null) {
-            val chain = causalChain(forceStopError)
-            rethrowVmErrors(chain)
-            if (isCrossProfileRestrictedFailure(userId, chain)) {
-                onErrorLogger("Cross-profile forceStop restricted for ${targetKey.toDiagnosticToken()}", forceStopError)
-                return CloseAppResult.FailedSafe(trimmed, CROSS_PROFILE_RESTRICTED_REASON)
-            }
-            if (isFatalBinderOrPermissionFailure(chain) || !isBinderFallbackEligible(chain)) {
-                val reason = reasonFromChain(chain)
-                tripCircuitBreaker(reason, forceStopError)
-                return CloseAppResult.FailedSafe(trimmed, reason)
-            }
-            val shell = shellPort
-            if (shell == null) {
-                val reason = reasonFromChain(chain)
-                tripCircuitBreaker(reason, forceStopError)
-                return CloseAppResult.FailedSafe(trimmed, reason)
-            }
-            val shellOutcome = try {
-                val res = shell.executeCommand(
-                    listOf("cmd", "activity", "force-stop", "--user", userId.toString(), trimmed),
-                    shellTimeoutMs,
+        if (forceStopError == null) {
+            return forceStopBackend to null
+        }
+
+        val chain = causalChain(forceStopError)
+        rethrowVmErrors(chain)
+        if (isCrossProfileRestrictedFailure(userId, chain)) {
+            onErrorLogger("Cross-profile forceStop restricted for ${targetKey.toDiagnosticToken()}", forceStopError)
+            return null to CloseAppResult.FailedSafe(trimmedPkg, CROSS_PROFILE_RESTRICTED_REASON)
+        }
+        if (isFatalBinderOrPermissionFailure(chain) || !isBinderFallbackEligible(chain)) {
+            val reason = reasonFromChain(chain)
+            tripCircuitBreaker(reason, forceStopError)
+            return null to CloseAppResult.FailedSafe(trimmedPkg, reason)
+        }
+        val shell = shellPort
+        if (shell == null) {
+            val reason = reasonFromChain(chain)
+            tripCircuitBreaker(reason, forceStopError)
+            return null to CloseAppResult.FailedSafe(trimmedPkg, reason)
+        }
+        val shellOutcome = try {
+            val res = shell.executeCommand(
+                listOf("cmd", "activity", "force-stop", "--user", userId.toString(), trimmedPkg),
+                shellTimeoutMs,
+            )
+            if (!res.timedOut && isCrossProfileRestrictedFailure(userId, emptyList(), res)) {
+                onErrorLogger(
+                    "Cross-profile shell forceStop denied for ${targetKey.toDiagnosticToken()}",
+                    ShizukuRemoteExecutionException(
+                        res.stderr.ifBlank { res.stdout }.ifBlank { CROSS_PROFILE_RESTRICTED_REASON }.take(200),
+                    ),
                 )
-                if (!res.timedOut && isCrossProfileRestrictedFailure(userId, emptyList(), res)) {
-                    onErrorLogger(
-                        "Cross-profile shell forceStop denied for ${targetKey.toDiagnosticToken()}",
-                        ShizukuRemoteExecutionException(
-                            res.stderr.ifBlank { res.stdout }.ifBlank { CROSS_PROFILE_RESTRICTED_REASON }.take(200),
-                        ),
-                    )
-                    CloseAppResult.FailedSafe(trimmed, CROSS_PROFILE_RESTRICTED_REASON)
-                } else if (!res.timedOut && res.exitCode == 0) {
-                    forceStopBackend = ShizukuBackendKind.SHELL_FALLBACK
-                    null
-                } else {
-                    val reason = if (res.timedOut) {
-                        "shell_force_stop_timeout"
-                    } else {
-                        "shell_force_stop_exit_${res.exitCode}"
-                    }
-                    tripCircuitBreaker(reason, null)
-                    CloseAppResult.FailedSafe(trimmed, reason)
-                }
-            } catch (t: Throwable) {
-                val sChain = causalChain(t)
-                rethrowVmErrors(sChain)
-                if (isCrossProfileRestrictedFailure(userId, sChain)) {
-                    onErrorLogger("Cross-profile shell forceStop exception for ${targetKey.toDiagnosticToken()}", t)
-                    CloseAppResult.FailedSafe(trimmed, CROSS_PROFILE_RESTRICTED_REASON)
-                } else {
-                    val reason = reasonFromChain(sChain)
-                    tripCircuitBreaker(reason, t)
-                    CloseAppResult.FailedSafe(trimmed, reason)
-                }
-            }
-            if (shellOutcome != null) {
-                return shellOutcome
-            }
-        }
-
-        // Force-stop succeeded: invalidate 4B cache immediately before attempting removeTask.
-        val resolvedForceBackend = forceStopBackend ?: ShizukuBackendKind.BINDER
-        synchronized(stateLock) {
-            if (!isCircuitOpen && publishedCapabilityState is PrivilegedCapabilityState.ShizukuReady) {
-                activeBackend = resolvedForceBackend
-            }
-            invalidateCacheRemovingAppLocked(targetKey)
-        }
-
-        var removedFromRecents = false
-        val canAttemptRemoveTask = effectiveTaskId != null &&
-            effectiveTaskId >= 0 &&
-            removeTaskSupportedFlag
-
-        if (canAttemptRemoveTask && effectiveTaskId != null) {
-            val removeErr = try {
-                removedFromRecents = binderPort.removeTask(effectiveTaskId)
+                CloseAppResult.FailedSafe(trimmedPkg, CROSS_PROFILE_RESTRICTED_REASON)
+            } else if (!res.timedOut && res.exitCode == 0) {
+                forceStopBackend = ShizukuBackendKind.SHELL_FALLBACK
                 null
-            } catch (t: Throwable) {
-                t
+            } else {
+                val reason = if (res.timedOut) {
+                    "shell_force_stop_timeout"
+                } else {
+                    "shell_force_stop_exit_${res.exitCode}"
+                }
+                tripCircuitBreaker(reason, null)
+                CloseAppResult.FailedSafe(trimmedPkg, reason)
             }
-            if (removeErr != null) {
-                val rChain = causalChain(removeErr)
-                rethrowVmErrors(rChain)
-                if (isCrossProfileRestrictedFailure(userId, rChain)) {
-                    onErrorLogger(
-                        "Cross-profile removeTask restricted for ${targetKey.toDiagnosticToken()}",
-                        removeErr,
-                    )
-                } else if (isFatalBinderOrPermissionFailure(rChain)) {
-                    tripCircuitBreaker(reasonFromChain(rChain), removeErr)
-                } else if (isBinderFallbackEligible(rChain)) {
-                    val shell = shellPort
-                    if (shell != null) {
-                        try {
-                            val res = shell.executeCommand(
-                                listOf("cmd", "activity", "stack", "remove", effectiveTaskId.toString()),
-                                shellTimeoutMs,
+        } catch (t: Throwable) {
+            val sChain = causalChain(t)
+            rethrowVmErrors(sChain)
+            if (isCrossProfileRestrictedFailure(userId, sChain)) {
+                onErrorLogger("Cross-profile shell forceStop exception for ${targetKey.toDiagnosticToken()}", t)
+                CloseAppResult.FailedSafe(trimmedPkg, CROSS_PROFILE_RESTRICTED_REASON)
+            } else {
+                val reason = reasonFromChain(sChain)
+                tripCircuitBreaker(reason, t)
+                CloseAppResult.FailedSafe(trimmedPkg, reason)
+            }
+        }
+        return if (shellOutcome != null) {
+            null to shellOutcome
+        } else {
+            forceStopBackend to null
+        }
+    }
+
+    private fun executeRemoveTask(
+        effectiveTaskId: Int,
+        userId: Int,
+        targetKey: AppProfileKey,
+    ): Pair<Boolean, ShizukuBackendKind?> {
+        var removedFromRecents = false
+        var backendUsed: ShizukuBackendKind? = null
+        val removeErr = try {
+            removedFromRecents = binderPort.removeTask(effectiveTaskId)
+            null
+        } catch (t: Throwable) {
+            t
+        }
+        if (removeErr != null) {
+            val rChain = causalChain(removeErr)
+            rethrowVmErrors(rChain)
+            if (isCrossProfileRestrictedFailure(userId, rChain)) {
+                onErrorLogger(
+                    "Cross-profile removeTask restricted for ${targetKey.toDiagnosticToken()}",
+                    removeErr,
+                )
+            } else if (isFatalBinderOrPermissionFailure(rChain)) {
+                tripCircuitBreaker(reasonFromChain(rChain), removeErr)
+            } else if (isBinderFallbackEligible(rChain)) {
+                val shell = shellPort
+                if (shell != null) {
+                    try {
+                        val res = shell.executeCommand(
+                            listOf("cmd", "activity", "stack", "remove", effectiveTaskId.toString()),
+                            shellTimeoutMs,
+                        )
+                        if (!res.timedOut && res.exitCode == 0) {
+                            removedFromRecents = true
+                            backendUsed = ShizukuBackendKind.SHELL_FALLBACK
+                        } else if (!res.timedOut && isCrossProfileRestrictedFailure(userId, emptyList(), res)) {
+                            onErrorLogger(
+                                "Cross-profile shell removeTask denied for ${targetKey.toDiagnosticToken()}",
+                                ShizukuRemoteExecutionException(
+                                    res.stderr.ifBlank { res.stdout }.ifBlank { CROSS_PROFILE_RESTRICTED_REASON }.take(200),
+                                ),
                             )
-                            if (!res.timedOut && res.exitCode == 0) {
-                                removedFromRecents = true
-                                updateActiveBackend(ShizukuBackendKind.SHELL_FALLBACK)
-                            } else if (!res.timedOut && isCrossProfileRestrictedFailure(userId, emptyList(), res)) {
-                                onErrorLogger(
-                                    "Cross-profile shell removeTask denied for ${targetKey.toDiagnosticToken()}",
-                                    ShizukuRemoteExecutionException(
-                                        res.stderr.ifBlank { res.stdout }.ifBlank { CROSS_PROFILE_RESTRICTED_REASON }.take(200),
-                                    ),
-                                )
-                            } else {
-                                markRemoveTaskUnsupported()
-                            }
-                        } catch (t: Throwable) {
-                            val sChain = causalChain(t)
-                            rethrowVmErrors(sChain)
-                            if (isCrossProfileRestrictedFailure(userId, sChain)) {
-                                onErrorLogger(
-                                    "Cross-profile shell removeTask exception for ${targetKey.toDiagnosticToken()}",
-                                    t,
-                                )
-                            } else if (isFatalBinderOrPermissionFailure(sChain)) {
-                                tripCircuitBreaker(reasonFromChain(sChain), t)
-                            } else {
-                                markRemoveTaskUnsupported()
-                            }
+                        } else {
+                            markRemoveTaskUnsupported()
                         }
-                    } else {
-                        markRemoveTaskUnsupported()
+                    } catch (t: Throwable) {
+                        val sChain = causalChain(t)
+                        rethrowVmErrors(sChain)
+                        if (isCrossProfileRestrictedFailure(userId, sChain)) {
+                            onErrorLogger(
+                                "Cross-profile shell removeTask exception for ${targetKey.toDiagnosticToken()}",
+                                t,
+                            )
+                        } else if (isFatalBinderOrPermissionFailure(sChain)) {
+                            tripCircuitBreaker(reasonFromChain(sChain), t)
+                        } else {
+                            markRemoveTaskUnsupported()
+                        }
                     }
                 } else {
                     markRemoveTaskUnsupported()
                 }
+            } else {
+                markRemoveTaskUnsupported()
             }
         }
-
-        synchronized(stateLock) {
-            publishSnapshotLocked()
-        }
-        return CloseAppResult.Closed(removedFromRecents = removedFromRecents)
+        return removedFromRecents to backendUsed
     }
 
     override fun querySystemBackGestureState(): SystemBackGestureState {
@@ -2029,6 +2146,8 @@ class ShizukuController(
             val nextTop = if (topRemoved) nextApps.firstOrNull() else prev.topTaskApp
             val nextTopVisible = if (topRemoved) false else prev.isTopTaskVisible
             val nextTopWebApkHost = if (topRemoved) false else prev.topTaskIsWebApkHost
+            val nextTopHostedStub = if (topRemoved) false else prev.topTaskIsHostedStub
+            val nextTopExplicitHostOwn = if (topRemoved) false else prev.topTaskIsExplicitHostOwn
             cachedRunningTasksSnapshot = RunningTasksSnapshot(
                 runningPackages = nextPkgs,
                 taskIdsByPackage = nextPkgTasks,
@@ -2040,6 +2159,8 @@ class ShizukuController(
                 topTaskUserId = nextTop?.userId ?: AppProfileKey.PERSONAL_USER_ID,
                 topTaskIsWebApkHost = nextTopWebApkHost,
                 visibleApps = java.util.Collections.unmodifiableSet(nextVisibleApps),
+                topTaskIsHostedStub = nextTopHostedStub,
+                topTaskIsExplicitHostOwn = nextTopExplicitHostOwn,
             )
         }
     }
@@ -2174,6 +2295,8 @@ class ShizukuController(
             topTaskUserId = topTask?.userId ?: AppProfileKey.PERSONAL_USER_ID,
             topTaskIsWebApkHost = topTask?.topActivityIsWebApkHost ?: false,
             visibleApps = java.util.Collections.unmodifiableSet(visibleApps),
+            topTaskIsHostedStub = topTask?.topActivityIsHostedStub ?: false,
+            topTaskIsExplicitHostOwn = topTask?.topActivityIsExplicitHostOwn ?: false,
         )
     }
 
@@ -2310,7 +2433,9 @@ class ShizukuController(
         private const val MAX_CAUSAL_CHAIN_DEPTH: Int = 16
 
         private val TASK_ID_LINE_REGEX = Regex("""\btaskId=(\d+):\s*([^\s/]+)/([^\s]+)""")
-        private val TOP_ACTIVITY_COMP_REGEX = Regex("""\btopActivity=ComponentInfo\{([^\s/}]+)/([^\s}]+)\}""")
+        private val TOP_ACTIVITY_COMP_REGEX = Regex("""\btopActivity=(?:ComponentInfo\{)?([^\s/}]+)/([^\s}]+)\}?""")
+        private val REAL_OR_ORIG_ACTIVITY_REGEX =
+            Regex("""\b(?:realActivity|origActivity|mActivityComponent)=(?:ComponentInfo\{)?([^\s/}]+)/([^\s}]+)\}?""")
         private val USER_ID_PROP_REGEX = Regex("""\buserId=(\d+)\b""")
         private val TASK_BLOCK_REGEX = Regex("""Task\{([^}]*)\}""")
         private val HASH_TASK_ID_REGEX = Regex("""#(\d+)\b""")
@@ -2384,7 +2509,10 @@ class ShizukuController(
             return false
         }
 
-        internal fun parseShellStackList(stdout: String): List<ObservedRunningTask> {
+        internal fun parseShellStackList(
+            stdout: String,
+            isHostedStubInstalled: (packageName: String, userId: Int) -> Boolean = { _, _ -> false },
+        ): List<ObservedRunningTask> {
             if (stdout.isBlank()) return emptyList()
             val hasRecentTasksSection = stdout.lineSequence().any {
                 it.trim().equals("Recent tasks:", ignoreCase = true)
@@ -2398,6 +2526,25 @@ class ShizukuController(
             var activeRecentTaskIndent = Int.MAX_VALUE
             var activeRecentHasExplicitU = false
             var activeRecentIsWebApkPkg = false
+            var activeRecentTaskSz: Int? = null
+            var activeRecentBaseEligible = false
+            var activeRecentSawTopActivity = false
+            var activeRecentTopStubCandidate: String? = null
+            var activeRecentBaseStubCandidate: String? = null
+            var activeRecentFallbackHostPkg = ""
+
+            fun resetRecentTaskContext() {
+                activeRecentTaskIdx = -1
+                activeRecentTaskIndent = Int.MAX_VALUE
+                activeRecentHasExplicitU = false
+                activeRecentIsWebApkPkg = false
+                activeRecentTaskSz = null
+                activeRecentBaseEligible = false
+                activeRecentSawTopActivity = false
+                activeRecentTopStubCandidate = null
+                activeRecentBaseStubCandidate = null
+                activeRecentFallbackHostPkg = ""
+            }
 
             for (line in stdout.lineSequence()) {
                 val firstNonWs = line.indexOfFirst { !it.isWhitespace() }
@@ -2420,7 +2567,7 @@ class ShizukuController(
                     continue
                 }
                 if (trimmed.startsWith("RootTask", ignoreCase = true)) {
-                    activeRecentTaskIdx = -1
+                    resetRecentTaskContext()
                     continue
                 }
 
@@ -2429,7 +2576,7 @@ class ShizukuController(
                         if (trimmed.equals("Recent tasks:", ignoreCase = true)) {
                             inRecentTasks = true
                             recentHeaderIndent = leadingSpaces
-                            activeRecentTaskIdx = -1
+                            resetRecentTaskContext()
                         }
                         continue
                     } else {
@@ -2439,7 +2586,7 @@ class ShizukuController(
                             !trimmed.equals("Recent tasks:", ignoreCase = true)
                         ) {
                             inRecentTasks = false
-                            activeRecentTaskIdx = -1
+                            resetRecentTaskContext()
                             continue
                         }
                         if (FIELD_ASSIGNED_TASK_REGEX.containsMatchIn(trimmed)) {
@@ -2450,32 +2597,243 @@ class ShizukuController(
                             (leadingSpaces <= recentHeaderIndent && trimmed.startsWith("Task{"))
                         if (!isRecentEntryLine) {
                             if (activeRecentTaskIdx >= 0 && leadingSpaces > activeRecentTaskIndent) {
-                                val current = tasks[activeRecentTaskIdx]
+                                var current = tasks[activeRecentTaskIdx]
+                                val hasIntentToken = trimmed.contains("intent=", ignoreCase = true) ||
+                                    trimmed.contains("baseIntent", ignoreCase = true) ||
+                                    trimmed.contains("origActivity=", ignoreCase = true)
+                                val topCompMatch = TOP_ACTIVITY_COMP_REGEX.find(trimmed)
+                                val topPkgRaw = topCompMatch?.groupValues?.getOrNull(1)?.trim()
+                                val topClsRaw = topCompMatch?.groupValues?.getOrNull(2)?.trim()
+                                if (topClsRaw != null &&
+                                    WebApkIdentityResolver.isWebApkHostActivityClass(topClsRaw) &&
+                                    !current.topActivityIsWebApkHost
+                                ) {
+                                    current = current.copy(topActivityIsWebApkHost = true)
+                                    tasks[activeRecentTaskIdx] = current
+                                }
+
+                                val baseMatches = REAL_OR_ORIG_ACTIVITY_REGEX.findAll(trimmed).toList()
+                                val cmpMatch = if (hasIntentToken) CMP_TOKEN_REGEX.find(trimmed) else null
+
+                                // 1. Child WebAPK / third-party base isolation
+                                if (!activeRecentIsWebApkPkg) {
+                                    var promotedWebApk: String? = null
+                                    if (hasIntentToken && cmpMatch != null) {
+                                        val cmpPkg = cmpMatch.groupValues[1].trim()
+                                        if (WebApkIdentityResolver.isWebApkPackage(cmpPkg) &&
+                                            PackageTokenValidator.isValidPackageName(cmpPkg)
+                                        ) {
+                                            promotedWebApk = cmpPkg
+                                        }
+                                    }
+                                    if (promotedWebApk == null) {
+                                        for (bm in baseMatches) {
+                                            val bPkg = bm.groupValues[1].trim()
+                                            if (WebApkIdentityResolver.isWebApkPackage(bPkg) &&
+                                                PackageTokenValidator.isValidPackageName(bPkg)
+                                            ) {
+                                                promotedWebApk = bPkg
+                                                break
+                                            }
+                                        }
+                                    }
+                                    if (promotedWebApk != null) {
+                                        current = current.copy(
+                                            packageName = promotedWebApk,
+                                            topActivityIsHostedStub = false,
+                                            topActivityIsExplicitHostOwn = false,
+                                        )
+                                        tasks[activeRecentTaskIdx] = current
+                                        activeRecentIsWebApkPkg = true
+                                        activeRecentBaseEligible = false
+                                    } else {
+                                        var thirdPartyBasePkg: String? = null
+                                        for (bm in baseMatches) {
+                                            val bPkg = bm.groupValues[1].trim()
+                                            if (PackageTokenValidator.isValidPackageName(bPkg) &&
+                                                !HostedAppIdentityResolver.isHostOrStubTaskBaseEligible(bPkg)
+                                            ) {
+                                                thirdPartyBasePkg = bPkg
+                                                break
+                                            }
+                                        }
+                                        if (thirdPartyBasePkg == null && hasIntentToken && cmpMatch != null) {
+                                            val cmpPkg = cmpMatch.groupValues[1].trim()
+                                            if (PackageTokenValidator.isValidPackageName(cmpPkg) &&
+                                                !HostedAppIdentityResolver.isHostOrStubTaskBaseEligible(cmpPkg)
+                                            ) {
+                                                thirdPartyBasePkg = cmpPkg
+                                            }
+                                        }
+                                        if (thirdPartyBasePkg != null) {
+                                            activeRecentBaseEligible = false
+                                            current = current.copy(
+                                                packageName = thirdPartyBasePkg,
+                                                topActivityIsHostedStub = false,
+                                                topActivityIsExplicitHostOwn = false,
+                                            )
+                                            tasks[activeRecentTaskIdx] = current
+                                        }
+                                    }
+                                }
+
+                                // 2. Child userId=<uid> propagation & stub re-evaluation
                                 if (!activeRecentHasExplicitU) {
                                     val childUid = USER_ID_PROP_REGEX.find(trimmed)
                                         ?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it >= 0 }
                                     if (childUid != null) {
-                                        tasks[activeRecentTaskIdx] = current.copy(userId = childUid)
                                         activeRecentHasExplicitU = true
+                                        current = current.copy(userId = childUid)
+                                        if (activeRecentBaseEligible && !activeRecentIsWebApkPkg) {
+                                            val stubCand = activeRecentTopStubCandidate ?: activeRecentBaseStubCandidate
+                                            if (stubCand != null && !current.topActivityIsExplicitHostOwn) {
+                                                current = if (PackageTokenValidator.isValidPackageName(stubCand) &&
+                                                    isHostedStubInstalled(stubCand, childUid)
+                                                ) {
+                                                    current.copy(
+                                                        packageName = stubCand,
+                                                        topActivityIsHostedStub = true,
+                                                        topActivityIsExplicitHostOwn = false,
+                                                    )
+                                                } else {
+                                                    current.copy(
+                                                        packageName = activeRecentFallbackHostPkg.ifEmpty { current.packageName },
+                                                        topActivityIsHostedStub = false,
+                                                        topActivityIsExplicitHostOwn = false,
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        tasks[activeRecentTaskIdx] = current
                                     }
                                 }
-                                if (!activeRecentIsWebApkPkg &&
-                                    (trimmed.contains("intent=", ignoreCase = true) ||
-                                        trimmed.contains("baseIntent", ignoreCase = true) ||
-                                        trimmed.contains("origActivity=", ignoreCase = true))
-                                ) {
-                                    val cmpMatch = CMP_TOKEN_REGEX.find(trimmed)
-                                    val cmpPkg = cmpMatch?.groupValues?.getOrNull(1)?.trim()
-                                    if (cmpPkg != null &&
-                                        WebApkIdentityResolver.isWebApkPackage(cmpPkg) &&
-                                        PackageTokenValidator.isValidPackageName(cmpPkg)
-                                    ) {
-                                        tasks[activeRecentTaskIdx] = tasks[activeRecentTaskIdx].copy(packageName = cmpPkg)
-                                        activeRecentIsWebApkPkg = true
+
+                                // 3. Hosted stub vs explicit GSA own classification when base is eligible
+                                if (activeRecentBaseEligible && !activeRecentIsWebApkPkg) {
+                                    if (topCompMatch != null && topPkgRaw != null) {
+                                        activeRecentSawTopActivity = true
+                                        if (HostedAppIdentityResolver.isExplicitHostOwnActivityClass(topPkgRaw, topClsRaw)) {
+                                            activeRecentTopStubCandidate = null
+                                            if (PackageTokenValidator.isValidPackageName(topPkgRaw)) {
+                                                current = current.copy(
+                                                    packageName = topPkgRaw,
+                                                    topActivityIsHostedStub = false,
+                                                    topActivityIsExplicitHostOwn = true,
+                                                )
+                                                tasks[activeRecentTaskIdx] = current
+                                            }
+                                        } else {
+                                            val topStub = topPkgRaw.takeIf { HostedAppIdentityResolver.isKnownStubPackage(it) }
+                                                ?: HostedAppIdentityResolver.resolveHostedStubFromComponent(topPkgRaw, topClsRaw)
+                                            if (topStub != null) {
+                                                activeRecentTopStubCandidate = topStub
+                                                current = if (PackageTokenValidator.isValidPackageName(topStub) &&
+                                                    isHostedStubInstalled(topStub, current.userId)
+                                                ) {
+                                                    current.copy(
+                                                        packageName = topStub,
+                                                        topActivityIsHostedStub = true,
+                                                        topActivityIsExplicitHostOwn = false,
+                                                    )
+                                                } else {
+                                                    current.copy(
+                                                        packageName = activeRecentFallbackHostPkg.ifEmpty { current.packageName },
+                                                        topActivityIsHostedStub = false,
+                                                        topActivityIsExplicitHostOwn = false,
+                                                    )
+                                                }
+                                                tasks[activeRecentTaskIdx] = current
+                                            } else {
+                                                activeRecentTopStubCandidate = null
+                                                val baseStub = activeRecentBaseStubCandidate
+                                                current = if (baseStub != null &&
+                                                    PackageTokenValidator.isValidPackageName(baseStub) &&
+                                                    isHostedStubInstalled(baseStub, current.userId)
+                                                ) {
+                                                    current.copy(
+                                                        packageName = baseStub,
+                                                        topActivityIsHostedStub = true,
+                                                        topActivityIsExplicitHostOwn = false,
+                                                    )
+                                                } else {
+                                                    current.copy(
+                                                        packageName = activeRecentFallbackHostPkg.ifEmpty { current.packageName },
+                                                        topActivityIsHostedStub = false,
+                                                        topActivityIsExplicitHostOwn = false,
+                                                    )
+                                                }
+                                                tasks[activeRecentTaskIdx] = current
+                                            }
+                                        }
+                                    } else if (!activeRecentSawTopActivity) {
+                                        var detectedBaseStub: String? = null
+                                        var detectedExplicitHostOwnPkg: String? = null
+                                        for (bm in baseMatches) {
+                                            val bPkg = bm.groupValues[1].trim()
+                                            val bCls = bm.groupValues[2].trim()
+                                            val stub = bPkg.takeIf { HostedAppIdentityResolver.isKnownStubPackage(it) }
+                                                ?: HostedAppIdentityResolver.resolveHostedStubFromComponent(bPkg, bCls)
+                                            if (stub != null) {
+                                                detectedBaseStub = stub
+                                                break
+                                            }
+                                            val isRealOrActivityComp = bm.value.startsWith("realActivity=") ||
+                                                bm.value.startsWith("mActivityComponent=")
+                                            if (isRealOrActivityComp &&
+                                                HostedAppIdentityResolver.isExplicitHostOwnActivityClass(bPkg, bCls)
+                                            ) {
+                                                detectedExplicitHostOwnPkg = bPkg
+                                            }
+                                        }
+                                        if (detectedBaseStub == null && hasIntentToken && cmpMatch != null) {
+                                            val cPkg = cmpMatch.groupValues[1].trim()
+                                            val cCls = cmpMatch.groupValues[2].trim()
+                                            detectedBaseStub = cPkg.takeIf { HostedAppIdentityResolver.isKnownStubPackage(it) }
+                                                ?: HostedAppIdentityResolver.resolveHostedStubFromComponent(cPkg, cCls)
+                                        }
+                                        if (detectedBaseStub != null) {
+                                            activeRecentBaseStubCandidate = detectedBaseStub
+                                            if (!current.topActivityIsExplicitHostOwn) {
+                                                current = if (PackageTokenValidator.isValidPackageName(detectedBaseStub) &&
+                                                    isHostedStubInstalled(detectedBaseStub, current.userId)
+                                                ) {
+                                                    current.copy(
+                                                        packageName = detectedBaseStub,
+                                                        topActivityIsHostedStub = true,
+                                                        topActivityIsExplicitHostOwn = false,
+                                                    )
+                                                } else {
+                                                    current.copy(
+                                                        packageName = activeRecentFallbackHostPkg.ifEmpty { current.packageName },
+                                                        topActivityIsHostedStub = false,
+                                                        topActivityIsExplicitHostOwn = false,
+                                                    )
+                                                }
+                                                tasks[activeRecentTaskIdx] = current
+                                            }
+                                        } else if (detectedExplicitHostOwnPkg != null &&
+                                            PackageTokenValidator.isValidPackageName(detectedExplicitHostOwnPkg)
+                                        ) {
+                                            if (activeRecentTaskSz == null || activeRecentTaskSz!! <= 1) {
+                                                current = current.copy(
+                                                    packageName = detectedExplicitHostOwnPkg,
+                                                    topActivityIsHostedStub = false,
+                                                    topActivityIsExplicitHostOwn = true,
+                                                )
+                                                tasks[activeRecentTaskIdx] = current
+                                            } else if (activeRecentBaseStubCandidate == null) {
+                                                current = current.copy(
+                                                    packageName = detectedExplicitHostOwnPkg,
+                                                    topActivityIsHostedStub = false,
+                                                    topActivityIsExplicitHostOwn = false,
+                                                )
+                                                tasks[activeRecentTaskIdx] = current
+                                            }
+                                        }
                                     }
                                 }
                             } else {
-                                activeRecentTaskIdx = -1
+                                resetRecentTaskContext()
                             }
                             continue
                         }
@@ -2508,8 +2866,11 @@ class ShizukuController(
                         val cmpPkg = cmpMatch?.groupValues?.get(1)?.trim()
                             ?.takeIf { PackageTokenValidator.isValidPackageName(it) }
                         val cmpCls = cmpMatch?.groupValues?.get(2)?.trim()
-                        val pkg = affinityWebApk ?: aCandidate ?: iPkg ?: cmpPkg
-                        if (pkg != null && seenTaskIds.add(tid)) {
+                        val topCompMatch = TOP_ACTIVITY_COMP_REGEX.find(trimmed)
+                        val topPkgRaw = topCompMatch?.groupValues?.get(1)?.trim()
+                        val topClsRaw = topCompMatch?.groupValues?.get(2)?.trim()
+                        val headerBasePkg = affinityWebApk ?: aCandidate ?: iPkg ?: cmpPkg
+                        if (headerBasePkg != null && seenTaskIds.add(tid)) {
                             val szVal = SZ_REGEX.find(body)?.groupValues?.get(1)?.toIntOrNull()
                             val hasLive = szVal == null || szVal > 0
                             val explicitVisible = VISIBLE_REGEX.find(body)?.groupValues?.get(1)?.toBooleanStrictOrNull()
@@ -2521,23 +2882,129 @@ class ShizukuController(
                                     ?.takeIf { it >= 0 }
                                 ?: AppProfileKey.PERSONAL_USER_ID
                             val isWebApkHost = WebApkIdentityResolver.isWebApkHostActivityClass(iCls) ||
-                                WebApkIdentityResolver.isWebApkHostActivityClass(cmpCls)
-                            tasks += ObservedRunningTask(
-                                taskId = tid,
-                                packageName = pkg,
-                                isVisible = isVisible,
-                                hasLiveActivities = hasLive,
-                                userId = taskUserId,
-                                topActivityIsWebApkHost = isWebApkHost,
-                            )
-                            activeRecentTaskIdx = tasks.lastIndex
-                            activeRecentTaskIndent = leadingSpaces
-                            activeRecentHasExplicitU = explicitUidMatch != null
-                            activeRecentIsWebApkPkg = WebApkIdentityResolver.isWebApkPackage(pkg)
-                            continue
+                                WebApkIdentityResolver.isWebApkHostActivityClass(cmpCls) ||
+                                WebApkIdentityResolver.isWebApkHostActivityClass(topClsRaw)
+                            val isWebApkPkg = WebApkIdentityResolver.isWebApkPackage(headerBasePkg)
+
+                            val resolvedPkg: String
+                            val topIsHostedStub: Boolean
+                            val topIsExplicitHostOwn: Boolean
+                            val baseEligible: Boolean
+                            val sawTop: Boolean
+                            var headerTopStubCand: String? = null
+                            var headerBaseStubCand: String? = null
+                            var fallbackHostPkg = ""
+
+                            if (isWebApkPkg) {
+                                resolvedPkg = headerBasePkg
+                                topIsHostedStub = false
+                                topIsExplicitHostOwn = false
+                                baseEligible = false
+                                sawTop = false
+                            } else if (!HostedAppIdentityResolver.isHostOrStubTaskBaseEligible(headerBasePkg) &&
+                                HostedAppIdentityResolver.extractStubPackageFromAffinity(rawAToken) == null
+                            ) {
+                                resolvedPkg = headerBasePkg
+                                topIsHostedStub = false
+                                topIsExplicitHostOwn = false
+                                baseEligible = false
+                                sawTop = false
+                            } else {
+                                baseEligible = true
+                                val affinityStub = HostedAppIdentityResolver.extractStubPackageFromAffinity(rawAToken)
+                                val iStub = HostedAppIdentityResolver.resolveHostedStubFromComponent(iPkg, iCls)
+                                val cmpStub = HostedAppIdentityResolver.resolveHostedStubFromComponent(cmpPkg, cmpCls)
+                                headerBaseStubCand = listOfNotNull(
+                                    aCandidate?.takeIf { HostedAppIdentityResolver.isKnownStubPackage(it) },
+                                    affinityStub,
+                                    iPkg?.takeIf { HostedAppIdentityResolver.isKnownStubPackage(it) },
+                                    iStub,
+                                    cmpPkg?.takeIf { HostedAppIdentityResolver.isKnownStubPackage(it) },
+                                    cmpStub,
+                                ).firstOrNull()
+                                fallbackHostPkg = iPkg?.takeIf { HostedAppIdentityResolver.isKnownHostPackage(it) }
+                                    ?: cmpPkg?.takeIf { HostedAppIdentityResolver.isKnownHostPackage(it) }
+                                    ?: HostedAppIdentityResolver.hostPackageForStub(affinityStub)
+                                    ?: HostedAppIdentityResolver.hostPackageForStub(headerBasePkg)
+                                    ?: headerBasePkg
+
+                                if (topCompMatch != null && topPkgRaw != null) {
+                                    sawTop = true
+                                    if (HostedAppIdentityResolver.isExplicitHostOwnActivityClass(topPkgRaw, topClsRaw) &&
+                                        PackageTokenValidator.isValidPackageName(topPkgRaw)
+                                    ) {
+                                        resolvedPkg = topPkgRaw
+                                        topIsHostedStub = false
+                                        topIsExplicitHostOwn = true
+                                    } else {
+                                        val topStub = topPkgRaw.takeIf { HostedAppIdentityResolver.isKnownStubPackage(it) }
+                                            ?: HostedAppIdentityResolver.resolveHostedStubFromComponent(topPkgRaw, topClsRaw)
+                                        headerTopStubCand = topStub
+                                        val chosenStub = topStub ?: headerBaseStubCand
+                                        if (chosenStub != null &&
+                                            PackageTokenValidator.isValidPackageName(chosenStub) &&
+                                            isHostedStubInstalled(chosenStub, taskUserId)
+                                        ) {
+                                            resolvedPkg = chosenStub
+                                            topIsHostedStub = true
+                                            topIsExplicitHostOwn = false
+                                        } else {
+                                            resolvedPkg = fallbackHostPkg
+                                            topIsHostedStub = false
+                                            topIsExplicitHostOwn = false
+                                        }
+                                    }
+                                } else {
+                                    sawTop = false
+                                    if (headerBaseStubCand != null &&
+                                        PackageTokenValidator.isValidPackageName(headerBaseStubCand) &&
+                                        isHostedStubInstalled(headerBaseStubCand, taskUserId)
+                                    ) {
+                                        resolvedPkg = headerBaseStubCand
+                                        topIsHostedStub = true
+                                        topIsExplicitHostOwn = false
+                                    } else if (headerBaseStubCand == null &&
+                                        (szVal == null || szVal <= 1) &&
+                                        (HostedAppIdentityResolver.isExplicitHostOwnActivityClass(iPkg, iCls) ||
+                                            HostedAppIdentityResolver.isExplicitHostOwnActivityClass(cmpPkg, cmpCls))
+                                    ) {
+                                        resolvedPkg = fallbackHostPkg
+                                        topIsHostedStub = false
+                                        topIsExplicitHostOwn = true
+                                    } else {
+                                        resolvedPkg = fallbackHostPkg
+                                        topIsHostedStub = false
+                                        topIsExplicitHostOwn = false
+                                    }
+                                }
+                            }
+
+                            if (PackageTokenValidator.isValidPackageName(resolvedPkg)) {
+                                tasks += ObservedRunningTask(
+                                    taskId = tid,
+                                    packageName = resolvedPkg,
+                                    isVisible = isVisible,
+                                    hasLiveActivities = hasLive,
+                                    userId = taskUserId,
+                                    topActivityIsWebApkHost = isWebApkHost,
+                                    topActivityIsHostedStub = topIsHostedStub,
+                                    topActivityIsExplicitHostOwn = topIsExplicitHostOwn,
+                                )
+                                activeRecentTaskIdx = tasks.lastIndex
+                                activeRecentTaskIndent = leadingSpaces
+                                activeRecentHasExplicitU = explicitUidMatch != null
+                                activeRecentIsWebApkPkg = isWebApkPkg
+                                activeRecentTaskSz = szVal
+                                activeRecentBaseEligible = baseEligible
+                                activeRecentSawTopActivity = sawTop
+                                activeRecentTopStubCandidate = headerTopStubCand
+                                activeRecentBaseStubCandidate = headerBaseStubCand
+                                activeRecentFallbackHostPkg = fallbackHostPkg
+                                continue
+                            }
                         }
                     }
-                    activeRecentTaskIdx = -1
+                    resetRecentTaskContext()
                 }
                 val legacyMatch = TASK_ID_LINE_REGEX.find(trimmed) ?: continue
                 val tid = legacyMatch.groupValues[1].toIntOrNull() ?: continue
@@ -2546,20 +3013,71 @@ class ShizukuController(
                 val topCompMatch = TOP_ACTIVITY_COMP_REGEX.find(trimmed)
                 val topPkgRaw = topCompMatch?.groupValues?.get(1)?.trim()
                 val topClsRaw = topCompMatch?.groupValues?.get(2)?.trim()
-                val pkg = when {
-                    WebApkIdentityResolver.isWebApkPackage(taskPkgRaw) -> taskPkgRaw
+                val taskUserId = USER_ID_PROP_REGEX.find(trimmed)?.groupValues?.get(1)?.toIntOrNull()
+                    ?.takeIf { it >= 0 }
+                    ?: AppProfileKey.PERSONAL_USER_ID
+                val isWebApkHost = WebApkIdentityResolver.isWebApkHostActivityClass(topClsRaw) ||
+                    WebApkIdentityResolver.isWebApkHostActivityClass(taskClsRaw)
+
+                val pkg: String
+                val topIsHostedStub: Boolean
+                val topIsExplicitHostOwn: Boolean
+                when {
+                    WebApkIdentityResolver.isWebApkPackage(taskPkgRaw) -> {
+                        pkg = taskPkgRaw
+                        topIsHostedStub = false
+                        topIsExplicitHostOwn = false
+                    }
                     topPkgRaw != null &&
                         WebApkIdentityResolver.isWebApkPackage(topPkgRaw) &&
-                        PackageTokenValidator.isValidPackageName(topPkgRaw) -> topPkgRaw
-                    else -> taskPkgRaw
+                        PackageTokenValidator.isValidPackageName(topPkgRaw) -> {
+                        pkg = topPkgRaw
+                        topIsHostedStub = false
+                        topIsExplicitHostOwn = false
+                    }
+                    !HostedAppIdentityResolver.isHostOrStubTaskBaseEligible(taskPkgRaw) -> {
+                        pkg = taskPkgRaw
+                        topIsHostedStub = false
+                        topIsExplicitHostOwn = false
+                    }
+                    topCompMatch != null &&
+                        topPkgRaw != null &&
+                        HostedAppIdentityResolver.isExplicitHostOwnActivityClass(topPkgRaw, topClsRaw) &&
+                        PackageTokenValidator.isValidPackageName(topPkgRaw) -> {
+                        pkg = topPkgRaw
+                        topIsHostedStub = false
+                        topIsExplicitHostOwn = true
+                    }
+                    else -> {
+                        val stubCand = listOfNotNull(
+                            topPkgRaw?.takeIf { HostedAppIdentityResolver.isKnownStubPackage(it) },
+                            HostedAppIdentityResolver.resolveHostedStubFromComponent(topPkgRaw, topClsRaw),
+                            taskPkgRaw.takeIf { HostedAppIdentityResolver.isKnownStubPackage(it) },
+                            HostedAppIdentityResolver.resolveHostedStubFromComponent(taskPkgRaw, taskClsRaw),
+                        ).firstOrNull { cand ->
+                            PackageTokenValidator.isValidPackageName(cand) &&
+                                isHostedStubInstalled(cand, taskUserId)
+                        }
+                        if (stubCand != null) {
+                            pkg = stubCand
+                            topIsHostedStub = true
+                            topIsExplicitHostOwn = false
+                        } else {
+                            val topExplicitNullFallback = topCompMatch == null &&
+                                HostedAppIdentityResolver.isExplicitHostOwnActivityClass(taskPkgRaw, taskClsRaw)
+                            pkg = topPkgRaw?.takeIf {
+                                !HostedAppIdentityResolver.isKnownStubPackage(it) &&
+                                    PackageTokenValidator.isValidPackageName(it)
+                            }
+                                ?: HostedAppIdentityResolver.hostPackageForStub(taskPkgRaw)
+                                ?: taskPkgRaw
+                            topIsHostedStub = false
+                            topIsExplicitHostOwn = topExplicitNullFallback
+                        }
+                    }
                 }
                 if (tid >= 0 && PackageTokenValidator.isValidPackageName(pkg) && seenTaskIds.add(tid)) {
                     val explicitVisible = VISIBLE_REGEX.find(trimmed)?.groupValues?.get(1)?.toBooleanStrictOrNull() ?: true
-                    val taskUserId = USER_ID_PROP_REGEX.find(trimmed)?.groupValues?.get(1)?.toIntOrNull()
-                        ?.takeIf { it >= 0 }
-                        ?: AppProfileKey.PERSONAL_USER_ID
-                    val isWebApkHost = WebApkIdentityResolver.isWebApkHostActivityClass(topClsRaw) ||
-                        WebApkIdentityResolver.isWebApkHostActivityClass(taskClsRaw)
                     tasks += ObservedRunningTask(
                         taskId = tid,
                         packageName = pkg,
@@ -2567,6 +3085,8 @@ class ShizukuController(
                         hasLiveActivities = true,
                         userId = taskUserId,
                         topActivityIsWebApkHost = isWebApkHost,
+                        topActivityIsHostedStub = topIsHostedStub,
+                        topActivityIsExplicitHostOwn = topIsExplicitHostOwn,
                     )
                 }
             }

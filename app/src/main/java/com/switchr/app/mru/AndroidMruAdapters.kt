@@ -19,6 +19,7 @@ import android.view.inputmethod.InputMethodManager
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import com.switchr.app.model.AppProfileKey
+import com.switchr.app.model.HostedAppIdentityResolver
 import com.switchr.app.service.SwitchrAccessibilityService
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
@@ -250,8 +251,14 @@ internal class AndroidLaunchableAppCatalog(
                     } ?: continue
                     if (pkg == ownPackageName || pkg in excludedHomePackages) continue
                     val key = AppProfileKey(pkg, uid)
-                    if (key in appsByKey) continue
                     val act = component.className.trim().takeIf { it.isNotEmpty() }
+                    val existing = appsByKey[key]
+                    if (existing != null) {
+                        val replaceWithPreferred =
+                            !HostedAppIdentityResolver.isPreferredPrimaryLauncherActivity(pkg, existing.activityName) &&
+                                HostedAppIdentityResolver.isPreferredPrimaryLauncherActivity(pkg, act)
+                        if (!replaceWithPreferred) continue
+                    }
                     val label = runCatching { info.label?.toString()?.trim() }
                         .getOrNull()
                         ?.takeIf { it.isNotEmpty() }
@@ -287,8 +294,14 @@ internal class AndroidLaunchableAppCatalog(
                 } ?: continue
                 if (pkg == ownPackageName || pkg in excludedHomePackages) continue
                 val key = AppProfileKey(pkg, uid)
-                if (key in appsByKey) continue
                 val act = activityInfo.name?.trim()?.takeIf { it.isNotEmpty() }
+                val existing = appsByKey[key]
+                if (existing != null) {
+                    val replaceWithPreferred =
+                        !HostedAppIdentityResolver.isPreferredPrimaryLauncherActivity(pkg, existing.activityName) &&
+                            HostedAppIdentityResolver.isPreferredPrimaryLauncherActivity(pkg, act)
+                    if (!replaceWithPreferred) continue
+                }
                 val label = runCatching { info.loadLabel(pm)?.toString()?.trim() }
                     .getOrNull()
                     ?.takeIf { it.isNotEmpty() }

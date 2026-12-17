@@ -33,6 +33,8 @@ class RunningTasksSnapshot private constructor(
     val topTaskUserId: Int,
     val topTaskIsWebApkHost: Boolean,
     val visibleApps: Set<AppProfileKey>,
+    val topTaskIsHostedStub: Boolean,
+    val topTaskIsExplicitHostOwn: Boolean,
 ) {
     val topTaskApp: AppProfileKey? =
         topTaskPackage?.let { AppProfileKey(it, topTaskUserId) }
@@ -78,6 +80,8 @@ class RunningTasksSnapshot private constructor(
             } else {
                 this.visibleApps
             },
+        topTaskIsHostedStub: Boolean = this.topTaskIsHostedStub,
+        topTaskIsExplicitHostOwn: Boolean = this.topTaskIsExplicitHostOwn,
     ): RunningTasksSnapshot {
         val nextRunningApps = if (runningApps == this.runningApps && runningPackages != this.runningPackages) {
             runningPackages.mapNotNullTo(LinkedHashSet()) { raw ->
@@ -114,6 +118,8 @@ class RunningTasksSnapshot private constructor(
             topTaskUserId = topTaskUserId,
             topTaskIsWebApkHost = topTaskIsWebApkHost,
             visibleApps = visibleApps,
+            topTaskIsHostedStub = topTaskIsHostedStub,
+            topTaskIsExplicitHostOwn = topTaskIsExplicitHostOwn,
         )
     }
 
@@ -129,7 +135,9 @@ class RunningTasksSnapshot private constructor(
             taskIdsByApp == other.taskIdsByApp &&
             topTaskUserId == other.topTaskUserId &&
             topTaskIsWebApkHost == other.topTaskIsWebApkHost &&
-            visibleApps == other.visibleApps
+            visibleApps == other.visibleApps &&
+            topTaskIsHostedStub == other.topTaskIsHostedStub &&
+            topTaskIsExplicitHostOwn == other.topTaskIsExplicitHostOwn
     }
 
     override fun hashCode(): Int {
@@ -143,13 +151,17 @@ class RunningTasksSnapshot private constructor(
         result = 31 * result + topTaskUserId
         result = 31 * result + topTaskIsWebApkHost.hashCode()
         result = 31 * result + visibleApps.hashCode()
+        result = 31 * result + topTaskIsHostedStub.hashCode()
+        result = 31 * result + topTaskIsExplicitHostOwn.hashCode()
         return result
     }
 
     override fun toString(): String =
         "RunningTasksSnapshot(runningPackages=$runningPackages, taskIdsByPackage=$taskIdsByPackage, " +
             "topTaskPackage=$topTaskPackage, topTaskUserId=$topTaskUserId, " +
-            "topTaskIsWebApkHost=$topTaskIsWebApkHost, capturedAtUptimeMs=$capturedAtUptimeMs, " +
+            "topTaskIsWebApkHost=$topTaskIsWebApkHost, topTaskIsHostedStub=$topTaskIsHostedStub, " +
+            "topTaskIsExplicitHostOwn=$topTaskIsExplicitHostOwn, " +
+            "capturedAtUptimeMs=$capturedAtUptimeMs, " +
             "isTopTaskVisible=$isTopTaskVisible, runningApps=$runningApps, taskIdsByApp=$taskIdsByApp, " +
             "visibleApps=$visibleApps)"
 
@@ -187,6 +199,8 @@ class RunningTasksSnapshot private constructor(
                 topTaskUserId = topTaskUserId,
                 isTopTaskVisible = isTopTaskVisible,
             ),
+            topTaskIsHostedStub: Boolean = false,
+            topTaskIsExplicitHostOwn: Boolean = false,
         ): RunningTasksSnapshot {
             require(topTaskUserId >= 0) { "topTaskUserId ($topTaskUserId) must be >= 0" }
             val normalizedPkgs = LinkedHashSet<String>(runningPackages.size + runningApps.size)
@@ -242,6 +256,8 @@ class RunningTasksSnapshot private constructor(
                 topTaskUserId = effectiveTopUid,
                 topTaskIsWebApkHost = normalizedTop != null && topTaskIsWebApkHost,
                 visibleApps = normalizedVisibleApps,
+                topTaskIsHostedStub = normalizedTop != null && topTaskIsHostedStub,
+                topTaskIsExplicitHostOwn = normalizedTop != null && topTaskIsExplicitHostOwn && !topTaskIsHostedStub,
             )
         }
     }
