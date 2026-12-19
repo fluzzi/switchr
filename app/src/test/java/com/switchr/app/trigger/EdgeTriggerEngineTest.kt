@@ -3132,4 +3132,428 @@ class EdgeTriggerEngineTest {
         assertEquals(WindowSnapshotAnalyzer.REASON_REJECTED_STALE_MISSING_WINDOW, staleAmbiguousGsa.reason)
         assertNull(coord.peekTrackedWindowApp(78))
     }
+
+    @Test
+    fun unresolvedWebApkHostWindowsPersistPostTtlPreventChromePoisoningAndHonorEpochAndLru() {
+        val ownPkg = "com.switchr.app"
+        val homePkgs = setOf("com.google.android.apps.nexuslauncher")
+        val nonApps = WindowSnapshotAnalyzer.DEFAULT_NON_APP_PACKAGES
+        val chromePkg = WebApkIdentityResolver.CHROME_PACKAGE
+        val pwaA = "org.chromium.webapk.a1b2c3"
+        val pwaB = "org.chromium.webapk.d4e5f6"
+        val slackPkg = "com.slack"
+        val validPkgs = setOf(pwaA, pwaB, chromePkg, slackPkg)
+
+        // 1. Post-TTL (> 3_000 ms) persistence of unresolved host winId=620, expireStaleStateLocked epoch reset,
+        //    and protection against Dialog / PopupWindow / stacked Dialog / null className poisoning.
+        val coord = ForegroundResolutionCoordinator()
+        val hostWin = ObservedWindow(620, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+        val slackWin = ObservedWindow(615, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+        coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            615,
+            slackPkg,
+            listOf(slackWin),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 9_000L,
+        )
+        assertEquals(slackPkg, coord.state.currentForegroundPackage)
+
+        val deferred = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            620,
+            chromePkg,
+            listOf(hostWin),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 10_000L,
+            eventClassName = "org.chromium.chrome.browser.webapps.SameTaskWebApkActivity",
+            uniqueInstalledWebApkResolver = { null },
+        )
+        assertEquals(WindowSnapshotAnalyzer.REASON_DEFERRED_WEBAPK_DISAMBIGUATION, deferred.reason)
+        assertTrue(deferred.shouldClearExternalForegroundInMru)
+        assertEquals(620, deferred.deferredWebApkWindowId)
+        assertTrue(deferred.deferredWebApkEpoch > 0L)
+        assertNull(coord.state.currentForegroundPackage)
+        assertEquals(620, coord.state.pendingDeferredWebApkWindowId)
+        assertEquals(620, coord.state.activeUnresolvedWebApkHostWindowId)
+        assertTrue(coord.isUnresolvedWebApkHostWindow(620))
+
+        // At t = 13_500 (> 3_000 ms TTL), expireStaleStateLocked via non-app event clears pending/epoch
+        // while keeping activeUnresolvedWebApkHostWindowId == 620.
+        coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            -1,
+            WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE,
+            listOf(hostWin),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 13_500L,
+        )
+        assertEquals(-1, coord.state.pendingDeferredWebApkWindowId)
+        assertEquals(620, coord.state.activeUnresolvedWebApkHostWindowId)
+        assertNull(
+            coord.onExternalWebApkResolved(
+                AppProfileKey(pwaA, 0),
+                nowUptimeMs = 13_550L,
+                expectedWindowId = 620,
+                expectedEpoch = deferred.deferredWebApkEpoch,
+            ),
+        )
+
+        // Dialog on 620, PopupWindow on -1, stacked Dialog APPLICATION 625 (>= 50% overlap), and null className
+        // must all stay deferred and never bind com.android.chrome into WindowPackageTracker.
+        val dialog620 = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            620,
+            chromePkg,
+            listOf(hostWin),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 14_000L,
+            eventClassName = "android.app.Dialog",
+            uniqueInstalledWebApkResolver = { null },
+        )
+        assertEquals(WindowSnapshotAnalyzer.REASON_DEFERRED_WEBAPK_DISAMBIGUATION, dialog620.reason)
+        assertNull(coord.peekLatestTrackedWindowPackage(620))
+
+        val popupWindowless = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            -1,
+            chromePkg,
+            listOf(hostWin),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 17_500L,
+            eventClassName = "android.widget.PopupWindow",
+            uniqueInstalledWebApkResolver = { null },
+        )
+        assertEquals(WindowSnapshotAnalyzer.REASON_DEFERRED_WEBAPK_DISAMBIGUATION, popupWindowless.reason)
+        assertEquals(620, popupWindowless.deferredWebApkWindowId)
+        assertNull(coord.peekLatestTrackedWindowPackage(620))
+
+        val stackedDialog625 = ObservedWindow(
+            625,
+            WindowKind.APPLICATION,
+            ScreenRect(60, 200, 1020, 2100),
+            layer = 2,
+            isActive = true,
+        )
+        val stackedRes = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            625,
+            chromePkg,
+            listOf(hostWin, stackedDialog625),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 21_000L,
+            eventClassName = "android.app.Dialog",
+            uniqueInstalledWebApkResolver = { null },
+        )
+        assertEquals(WindowSnapshotAnalyzer.REASON_DEFERRED_WEBAPK_DISAMBIGUATION, stackedRes.reason)
+        assertEquals(620, stackedRes.deferredWebApkWindowId)
+        assertNull(coord.peekLatestTrackedWindowPackage(620))
+        assertNull(coord.peekLatestTrackedWindowPackage(625))
+
+        val nullClassRes = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            620,
+            chromePkg,
+            listOf(hostWin),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 25_000L,
+            eventClassName = null,
+            uniqueInstalledWebApkResolver = { null },
+        )
+        assertEquals(WindowSnapshotAnalyzer.REASON_DEFERRED_WEBAPK_DISAMBIGUATION, nullClassRes.reason)
+        assertNull(coord.peekLatestTrackedWindowPackage(620))
+        assertNull(coord.state.currentForegroundPackage)
+
+        // 2. Interleaving: onPackagesInvalidated("com.android.chrome") while 620 is alive must NOT strip
+        //    its unresolved marker or allow Dialog to bind com.android.chrome.
+        coord.onPackagesInvalidated(chromePkg)
+        assertTrue(coord.isUnresolvedWebApkHostWindow(620))
+        val afterInvalidateDialog = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            620,
+            chromePkg,
+            listOf(hostWin),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 29_000L,
+            eventClassName = "android.app.Dialog",
+            uniqueInstalledWebApkResolver = { null },
+        )
+        assertEquals(WindowSnapshotAnalyzer.REASON_DEFERRED_WEBAPK_DISAMBIGUATION, afterInvalidateDialog.reason)
+        assertNull(coord.peekLatestTrackedWindowPackage(620))
+
+        // 3. Empty windows snapshot on eventWindowId=-1 must NOT prune live unresolved host 620.
+        coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            -1,
+            WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE,
+            emptyList(),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 33_000L,
+        )
+        assertTrue(coord.isUnresolvedWebApkHostWindow(620))
+        assertEquals(620, coord.state.activeUnresolvedWebApkHostWindowId)
+
+        // 4. Negative test: windowTracker[620] already mapped to pwaA receiving SameTaskWebApkActivity
+        //    without hints must preserve pwaA and must NOT mark 620 unresolved.
+        coord.clear()
+        coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            620,
+            pwaA,
+            listOf(hostWin),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 40_000L,
+        )
+        assertEquals(pwaA, coord.peekLatestTrackedWindowPackage(620))
+        val reEmitHost = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            620,
+            chromePkg,
+            listOf(hostWin),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 45_000L,
+            eventClassName = "org.chromium.chrome.browser.webapps.SameTaskWebApkActivity",
+            uniqueInstalledWebApkResolver = { null },
+        )
+        assertEquals(pwaA, reEmitHost.packageName)
+        assertEquals(WindowSnapshotAnalyzer.REASON_ACCEPTED_APP, reEmitHost.reason)
+        assertEquals(pwaA, coord.peekLatestTrackedWindowPackage(620))
+        assertFalse(coord.isUnresolvedWebApkHostWindow(620))
+
+        // 5. Starting-window grace survives <= 3_000 ms without APPLICATION window and prunes > 3_000 ms.
+        coord.clear()
+        val otherWin = ObservedWindow(700, WindowKind.APPLICATION, pixel9Portrait, isActive = false)
+        coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            620,
+            chromePkg,
+            listOf(hostWin),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 50_000L,
+            eventClassName = "org.chromium.chrome.browser.webapps.WebappActivity0",
+            uniqueInstalledWebApkResolver = { null },
+        )
+        coord.reconcileFromObservedWindows(
+            windows = listOf(otherWin),
+            nowUptimeMs = 52_500L,
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            knownNonAppPackages = nonApps,
+            knownValidForegroundPackages = validPkgs,
+        )
+        assertTrue(coord.isUnresolvedWebApkHostWindow(620))
+        coord.reconcileFromObservedWindows(
+            windows = listOf(otherWin),
+            nowUptimeMs = 53_100L,
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            knownNonAppPackages = nonApps,
+            knownValidForegroundPackages = validPkgs,
+        )
+        assertFalse(coord.isUnresolvedWebApkHostWindow(620))
+
+        // 6. LRU eviction with 33 unresolved windows drops oldest (winId=1000) and retains newest (winId=1032).
+        coord.clear()
+        val all33 = (1000..1032).map { id ->
+            ObservedWindow(id, WindowKind.APPLICATION, pixel9Portrait, isActive = (id == 1032))
+        }
+        var tLru = 60_000L
+        for (id in 1000..1032) {
+            coord.onWindowStateChanged(
+                WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                id,
+                chromePkg,
+                all33,
+                nonApps,
+                ownPkg,
+                validPkgs,
+                homePkgs,
+                nowUptimeMs = tLru,
+                eventClassName = "org.chromium.chrome.browser.webapps.SameTaskWebApkActivity",
+                uniqueInstalledWebApkResolver = { null },
+            )
+            tLru += 10L
+        }
+        assertFalse(coord.isUnresolvedWebApkHostWindow(1000))
+        assertTrue(coord.isUnresolvedWebApkHostWindow(1001))
+        assertTrue(coord.isUnresolvedWebApkHostWindow(1032))
+
+        // 7. Monotonic epoch across clear() rejects stale in-flight onExternalWebApkResolved on windowId=-1.
+        coord.clear()
+        val firstWindowless = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            -1,
+            chromePkg,
+            emptyList(),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 70_000L,
+            eventClassName = "org.chromium.chrome.browser.webapps.SameTaskWebApkActivity",
+            uniqueInstalledWebApkResolver = { null },
+        )
+        coord.clear()
+        val secondWindowless = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            -1,
+            chromePkg,
+            emptyList(),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 70_100L,
+            eventClassName = "org.chromium.chrome.browser.webapps.SameTaskWebApkActivity",
+            uniqueInstalledWebApkResolver = { null },
+        )
+        assertTrue(secondWindowless.deferredWebApkEpoch > firstWindowless.deferredWebApkEpoch)
+        assertNull(
+            coord.onExternalWebApkResolved(
+                AppProfileKey(pwaB, 0),
+                nowUptimeMs = 70_150L,
+                expectedWindowId = -1,
+                expectedEpoch = firstWindowless.deferredWebApkEpoch,
+            ),
+        )
+        assertEquals(
+            AppProfileKey(pwaA, 0),
+            coord.onExternalWebApkResolved(
+                AppProfileKey(pwaA, 0),
+                nowUptimeMs = 70_160L,
+                expectedWindowId = -1,
+                expectedEpoch = secondWindowless.deferredWebApkEpoch,
+            ),
+        )
+        assertEquals(pwaA, coord.state.currentForegroundPackage)
+
+        // 8. Split-Screen (620 unresolved + 700 ChromeTabbedActivity active) keeps Chrome foreground & 620 unmarked-free.
+        coord.clear()
+        val split620 = ObservedWindow(620, WindowKind.APPLICATION, ScreenRect(0, 0, 1080, 1200), isActive = false)
+        val split700 = ObservedWindow(700, WindowKind.APPLICATION, ScreenRect(0, 1224, 1080, 2424), isActive = true)
+        coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            620,
+            chromePkg,
+            listOf(split620, split700),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 80_000L,
+            eventClassName = "org.chromium.chrome.browser.webapps.SameTaskWebApkActivity",
+            uniqueInstalledWebApkResolver = { null },
+        )
+        val realChrome = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            700,
+            chromePkg,
+            listOf(split620, split700),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 80_100L,
+            eventClassName = "org.chromium.chrome.browser.ChromeTabbedActivity",
+            uniqueInstalledWebApkResolver = { null },
+        )
+        assertEquals(chromePkg, realChrome.packageName)
+        assertEquals(chromePkg, coord.peekLatestTrackedWindowPackage(700))
+        assertTrue(coord.isUnresolvedWebApkHostWindow(620))
+        assertEquals(-1, coord.state.activeUnresolvedWebApkHostWindowId)
+        val bgDialogOn620 = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            620,
+            chromePkg,
+            listOf(split620, split700),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 80_200L,
+            eventClassName = "android.app.Dialog",
+            uniqueInstalledWebApkResolver = { null },
+        )
+        assertFalse(bgDialogOn620.shouldClearExternalForegroundInMru)
+        assertEquals(chromePkg, coord.state.currentForegroundPackage)
+        assertNull(coord.peekLatestTrackedWindowPackage(620))
+
+        // 9. 5A cleanup when entering unresolved host from com.slack with LEFT_ONLY exclusion on Slack.
+        coord.clear()
+        coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            615,
+            slackPkg,
+            listOf(slackWin),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 90_000L,
+        )
+        val trigCfg5a = EdgeTriggerConfig(appExclusions = mapOf(slackPkg to EdgeExclusionMode.LEFT_ONLY))
+        assertFalse(
+            EdgeTriggerGeometryCalculator.evaluate(
+                trigCfg5a,
+                env(foregroundAppPackage = coord.state.currentForegroundPackage),
+            ).leftStrip.isVisible,
+        )
+        val leftSlackForPwa = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            620,
+            chromePkg,
+            listOf(hostWin),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 90_100L,
+            eventClassName = "org.chromium.chrome.browser.webapps.SameTaskWebApkActivity",
+            uniqueInstalledWebApkResolver = { null },
+        )
+        assertTrue(leftSlackForPwa.shouldClearExternalForegroundInMru)
+        assertNull(coord.state.currentForegroundPackage)
+        assertTrue(
+            EdgeTriggerGeometryCalculator.evaluate(
+                trigCfg5a,
+                env(foregroundAppPackage = coord.state.currentForegroundPackage),
+            ).leftStrip.isVisible,
+        )
+    }
 }

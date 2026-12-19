@@ -6,6 +6,7 @@ import com.switchr.app.model.SwitcherItemIdentityKey
 import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.model.SwitcherMode
 import com.switchr.app.model.SwitcherRenderState
+import com.switchr.app.model.WebApkIdentityResolver
 import com.switchr.app.mru.AppSwitcherActionCoordinator
 import com.switchr.app.mru.LaunchableAppInfo
 import com.switchr.app.mru.MruListCombiner
@@ -1874,6 +1875,7 @@ class SwitcherStateMachine(
     private val onCloseUnsupportedFeedback: (EdgeSide, SwitcherItemModel) -> Unit = { _, _ -> },
     private val liveVisibleForegroundAppsProvider: (() -> Set<AppProfileKey>)? = null,
     private val onDelegatedBackVisualChanged: (DelegatedBackVisualState, Float?) -> Unit = { _, _ -> },
+    private val liveOriginIsUnresolvedExternalAppProvider: () -> Boolean = { false },
 ) {
     private enum class LatchedPointerMode {
         NONE,
@@ -2057,9 +2059,18 @@ class SwitcherStateMachine(
                 it.isNotEmpty() && !it.contains('@') && it.none(Char::isWhitespace)
             }?.let { AppProfileKey(it, AppProfileKey.PERSONAL_USER_ID) }
         val confirmedLiveHome = rawLiveApp == null && liveOriginIsHomeProvider()
+        val confirmedLiveUnknownExternal = rawLiveApp == null &&
+            !confirmedLiveHome &&
+            liveOriginIsUnresolvedExternalAppProvider()
         val snapshotApp = mruSnapshot.currentExternalForegroundApp
+        val snapshotIsWebApk = snapshotApp != null &&
+            WebApkIdentityResolver.isWebApkPackage(snapshotApp.packageName)
         val snapshotFg = snapshotApp?.packageName
-        val effectiveApp = if (confirmedLiveHome) null else (rawLiveApp ?: snapshotApp)
+        val effectiveApp = when {
+            confirmedLiveHome -> null
+            confirmedLiveUnknownExternal -> if (snapshotIsWebApk) snapshotApp else null
+            else -> rawLiveApp ?: snapshotApp
+        }
         val effectiveFg = effectiveApp?.packageName
         val effectiveIsHome = confirmedLiveHome ||
             (effectiveFg != null && (effectiveFg == ownPackageName || effectiveFg in homePackages))
@@ -2103,6 +2114,7 @@ class SwitcherStateMachine(
         originVisibleSplitApps = effectiveVisibleSplitApps
         originIsHome = effectiveIsHome
         val quickSwitchIsStale = confirmedLiveHome ||
+            (confirmedLiveUnknownExternal && effectiveApp != snapshotApp) ||
             (rawLiveApp != null && rawLiveApp != snapshotApp) ||
             (effectiveVisibleSplitApps != snapshotVisibleSplitApps)
         val effectiveQuickSwitchTarget = if (quickSwitchIsStale) {
@@ -4635,6 +4647,7 @@ internal class SwitcherSessionCoordinator(
         attemptStartedAtUptimeMs: Long,
         isConfirmedSplitEntry: Boolean,
     ) -> Unit)? = null,
+    private val liveOriginIsUnresolvedExternalAppProvider: () -> Boolean = { false },
 ) {
     private val gestureGeneration = AtomicLong(0L)
     @Volatile
@@ -4741,6 +4754,7 @@ internal class SwitcherSessionCoordinator(
                 }
             }
         },
+        liveOriginIsUnresolvedExternalAppProvider = liveOriginIsUnresolvedExternalAppProvider,
     )
 
     private var ignoreCurrentEdgeStreamUntilUp: Boolean = false

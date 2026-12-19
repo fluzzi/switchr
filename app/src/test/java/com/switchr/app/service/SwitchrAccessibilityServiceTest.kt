@@ -3028,4 +3028,366 @@ class SwitchrAccessibilityServiceTest {
         coord.teardown()
         engine.close()
     }
+
+    @Test
+    fun unresolvedWebApkHostArbitrationAndEndToEndPreservePwaAndRestoreSlack() = runTest {
+        val ownPkg = "com.switchr.app"
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val homePkgs = setOf(homePkg)
+        val nonApps = WindowSnapshotAnalyzer.DEFAULT_NON_APP_PACKAGES
+        val chromePkg = WebApkIdentityResolver.CHROME_PACKAGE
+        val spotifyPkg = "com.spotify.music"
+        val slackPkg = "com.slack"
+        val pwaA = "org.chromium.webapk.a1b2c3"
+        val pwaB = "org.chromium.webapk.d4e5f6"
+        val screen = ScreenRect(0, 0, 1080, 2424)
+        val strip = ScreenRect(0, 500, 53, 1025)
+
+        // 1. Unit arbitration of resolveLiveExternalForegroundApp with tier1UnresolvedWebApkWindowActive = true
+        assertNull(
+            resolveLiveExternalForegroundApp(
+                currentForegroundApp = null,
+                shizukuTopTaskApp = null,
+                mruExternalForegroundApp = AppProfileKey(slackPkg, 0),
+                ownPackageName = ownPkg,
+                knownNonAppPackages = nonApps,
+                tier1UnresolvedWebApkWindowActive = true,
+            ),
+        )
+        assertNull(
+            resolveLiveExternalForegroundApp(
+                currentForegroundApp = null,
+                shizukuTopTaskApp = AppProfileKey(chromePkg, 0),
+                mruExternalForegroundApp = AppProfileKey(slackPkg, 0),
+                ownPackageName = ownPkg,
+                knownNonAppPackages = nonApps,
+                tier1UpdatedAtUptimeMs = 5_000L,
+                shizukuCapturedAtUptimeMs = 5_500L,
+                shizukuTopTaskIsVisible = true,
+                tier1UnresolvedWebApkWindowActive = true,
+            ),
+        )
+        assertEquals(
+            AppProfileKey(pwaA, 0),
+            resolveLiveExternalForegroundApp(
+                currentForegroundApp = null,
+                shizukuTopTaskApp = AppProfileKey(chromePkg, 0),
+                mruExternalForegroundApp = AppProfileKey(pwaA, 0),
+                ownPackageName = ownPkg,
+                knownNonAppPackages = nonApps,
+                tier1UpdatedAtUptimeMs = 5_000L,
+                shizukuCapturedAtUptimeMs = 5_500L,
+                shizukuTopTaskIsVisible = true,
+                tier1UnresolvedWebApkWindowActive = true,
+            ),
+        )
+
+        // 2. End-to-end integration: ForegroundResolutionCoordinator + MruEngine + SwitcherSessionCoordinator
+        val catalogMap = mapOf(
+            AppProfileKey(spotifyPkg, 0) to LaunchableAppInfo(spotifyPkg, "SpotifyMain", "Spotify"),
+            AppProfileKey(slackPkg, 0) to LaunchableAppInfo(slackPkg, "SlackMain", "Slack"),
+            AppProfileKey(chromePkg, 0) to LaunchableAppInfo(chromePkg, "ChromeTabbedActivity", "Chrome"),
+            AppProfileKey(pwaA, 0) to LaunchableAppInfo(pwaA, "H2OOpaqueMainActivity", "PWA A"),
+            AppProfileKey(pwaB, 0) to LaunchableAppInfo(pwaB, "H2OOpaqueMainActivity", "PWA B"),
+        )
+        val validPkgs = setOf(spotifyPkg, slackPkg, chromePkg, pwaA, pwaB, homePkg)
+        val validApps = catalogMap.keys + AppProfileKey(homePkg, 0)
+
+        fun createEngine(): MruEngine {
+            var persisted = MruPersistedState()
+            return MruEngine(
+                ownPackageName = ownPkg,
+                catalog = object : LaunchableAppCatalog {
+                    override fun queryLaunchableApps(): CatalogSnapshot = CatalogSnapshot.fromKeyedApps(catalogMap)
+                },
+                imeResolver = object : ImePackageResolver {
+                    override fun queryImePackages(): Set<String> = emptySet()
+                },
+                homeResolver = { homePkgs },
+                usageStatsGateway = object : UsageStatsGateway {
+                    override fun checkPermission(): UsageStatsPermissionState = UsageStatsPermissionState.DENIED
+                    override fun queryResumeEvents(beginEpochMs: Long, endEpochMs: Long): List<UsageResumeEvent> = emptyList()
+                },
+                persistence = object : MruPersistenceStore {
+                    override suspend fun readState(): MruPersistedState = persisted
+                    override suspend fun writeState(state: MruPersistedState) { persisted = state }
+                    override suspend fun writeMruEntries(entries: List<MruEntry>) {
+                        persisted = persisted.copy(mruEntries = entries)
+                    }
+                },
+                engineScope = backgroundScope,
+            )
+        }
+
+        fun createCoordinator(
+            fgCoord: ForegroundResolutionCoordinator,
+            engine: MruEngine,
+            nowProvider: () -> Long,
+            windowsProvider: () -> List<ObservedWindow>,
+            renderer: NoOpSwitcherRenderer,
+        ): SwitcherSessionCoordinator {
+            val switcherHub = SwitcherRuntimeHub().apply {
+                publishConfig(SwitcherConfig(quickFlipEnabled = false, liveSwitchingEnabled = false))
+            }
+            return SwitcherSessionCoordinator(
+                sessionId = 1L,
+                isSessionActive = { true },
+                renderer = renderer,
+                actionCoordinator = AppSwitcherActionCoordinator(
+                    sessionId = 1L,
+                    isSessionActive = { true },
+                    globalActionPerformer = { true },
+                    privilegedController = StandardController(
+                        launchStrategy = object : com.switchr.app.privileged.AppLaunchStrategy {
+                            override fun resolveLaunchTarget(packageName: String): Any? = packageName
+                            override fun startResolvedTarget(target: Any, flags: Int) = Unit
+                        },
+                    ),
+                ),
+                triggerRuntimeHub = EdgeTriggerRuntimeHub(ownPackageName = ownPkg),
+                switcherRuntimeHub = switcherHub,
+                clock = SwitcherClock { nowProvider() },
+                timerScheduler = object : GestureTimerScheduler {
+                    override fun scheduleAt(token: TimerToken, uptimeMs: Long) = Unit
+                    override fun cancel(token: TimerToken) = Unit
+                    override fun cancelAll() = Unit
+                },
+                frameClockDriver = object : FrameClockDriver {
+                    override var isRunning: Boolean = false
+                    override fun start(callback: FrameTickCallback) { isRunning = true }
+                    override fun stop() { isRunning = false }
+                },
+                hapticPerformer = {},
+                scrollerPort = DeterministicInertialScroller(SwitcherClock { nowProvider() }),
+                onDelegatedBack = { true },
+                mruSnapshotProvider = { engine.state.value },
+                homePackagesProvider = { homePkgs },
+                actionExecutor = SwitcherActionExecutor.INLINE,
+                ownPackageName = ownPkg,
+                liveForegroundAppProvider = {
+                    resolveServiceEffectiveLiveForegroundApp(
+                        fgState = fgCoord.state,
+                        shizukuSnap = null,
+                        mruExternalForegroundApp = engine.state.value.currentExternalForegroundApp,
+                        observedWindows = windowsProvider(),
+                        windowAppLookup = { winId -> fgCoord.peekTrackedWindowApp(winId) },
+                        ownPackageName = ownPkg,
+                        knownNonAppPackages = nonApps,
+                        nowUptimeMs = nowProvider(),
+                    )
+                },
+                liveOriginIsUnresolvedExternalAppProvider = {
+                    isServiceLiveOriginUnresolvedExternalApp(
+                        fgState = fgCoord.state,
+                        shizukuSnap = null,
+                        ownPackageName = ownPkg,
+                        knownNonAppPackages = nonApps,
+                    )
+                },
+            )
+        }
+
+        // Flow A: Spotify -> pwaA resolved -> clear() (A11y restart) -> unresolved host 620 + >3s Dialog -> gesture
+        val engineA = createEngine()
+        engineA.hydrate()
+        val fgA = ForegroundResolutionCoordinator()
+        var nowA = 1_000L
+        var windowsA: List<ObservedWindow> = emptyList()
+        val rendererA = NoOpSwitcherRenderer()
+        val coordA = createCoordinator(fgA, engineA, { nowA }, { windowsA }, rendererA)
+
+        windowsA = listOf(ObservedWindow(500, WindowKind.APPLICATION, screen, isActive = true))
+        fgA.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            500,
+            spotifyPkg,
+            windowsA,
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowA,
+            knownValidForegroundApps = validApps,
+        )
+        engineA.enqueueWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 500, spotifyPkg)
+        engineA.awaitEventQueueIdle()
+
+        nowA = 1_500L
+        windowsA = listOf(ObservedWindow(620, WindowKind.APPLICATION, screen, isActive = true))
+        fgA.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            620,
+            pwaA,
+            windowsA,
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowA,
+            knownValidForegroundApps = validApps,
+        )
+        engineA.enqueueWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 620, pwaA)
+        engineA.awaitEventQueueIdle()
+
+        // Accessibility restart clears fgCoord while singleton MruEngine still remembers pwaA
+        fgA.clear()
+        nowA = 5_000L
+        val hostDeferredA = fgA.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            620,
+            chromePkg,
+            windowsA,
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowA,
+            eventClassName = "org.chromium.chrome.browser.webapps.SameTaskWebApkActivity",
+            uniqueInstalledWebApkResolver = { null },
+            knownValidForegroundApps = validApps,
+        )
+        // After fgA.clear(), prevFg is null so ForegroundResolutionCoordinator requests defensive cleanup,
+        // while MruEngine.recordUnknownExternalForeground() preserves the already-known WebAPK pwaA.
+        assertTrue(hostDeferredA.shouldClearExternalForegroundInMru)
+        assertTrue(engineA.enqueueUnknownExternalForeground())
+        engineA.awaitEventQueueIdle()
+        assertEquals(pwaA, engineA.state.value.currentExternalForegroundPackage)
+
+        nowA = 9_000L
+        fgA.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            620,
+            chromePkg,
+            windowsA,
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowA,
+            eventClassName = "android.app.Dialog",
+            uniqueInstalledWebApkResolver = { null },
+            knownValidForegroundApps = validApps,
+        )
+        assertNull(fgA.peekLatestTrackedWindowPackage(620))
+
+        assertTrue(
+            coordA.onEdgeTouch(
+                EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+                10f, 800f, nowA, strip, emptyList(), screen, 2.625f,
+            ),
+        )
+        coordA.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            320f, 800f, nowA + 20L, strip, emptyList(), screen, 2.625f,
+        )
+        assertEquals(listOf(spotifyPkg, pwaA), rendererA.currentState.items.map { it.packageName })
+        assertEquals(0, rendererA.currentState.selectedIndex)
+        assertEquals(spotifyPkg, rendererA.currentState.items[0].packageName)
+        coordA.teardown()
+        engineA.close()
+
+        // Flow B: Spotify -> Slack -> unresolved host 620 -> gesture BEFORE & AFTER draining MruEngine
+        val engineB = createEngine()
+        engineB.hydrate()
+        val fgB = ForegroundResolutionCoordinator()
+        var nowB = 1_000L
+        var windowsB: List<ObservedWindow> = emptyList()
+        val rendererB = NoOpSwitcherRenderer()
+        val coordB = createCoordinator(fgB, engineB, { nowB }, { windowsB }, rendererB)
+
+        windowsB = listOf(ObservedWindow(500, WindowKind.APPLICATION, screen, isActive = true))
+        fgB.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            500,
+            spotifyPkg,
+            windowsB,
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowB,
+            knownValidForegroundApps = validApps,
+        )
+        engineB.enqueueWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 500, spotifyPkg)
+        engineB.awaitEventQueueIdle()
+
+        nowB = 1_500L
+        windowsB = listOf(ObservedWindow(615, WindowKind.APPLICATION, screen, isActive = true))
+        fgB.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            615,
+            slackPkg,
+            windowsB,
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowB,
+            knownValidForegroundApps = validApps,
+        )
+        engineB.enqueueWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 615, slackPkg)
+        engineB.awaitEventQueueIdle()
+
+        nowB = 2_000L
+        windowsB = listOf(ObservedWindow(620, WindowKind.APPLICATION, screen, isActive = true))
+        val hostDeferredB = fgB.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            620,
+            chromePkg,
+            windowsB,
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowB,
+            eventClassName = "org.chromium.chrome.browser.webapps.SameTaskWebApkActivity",
+            uniqueInstalledWebApkResolver = { null },
+            knownValidForegroundApps = validApps,
+        )
+        assertTrue(hostDeferredB.shouldClearExternalForegroundInMru)
+
+        // Gesture BEFORE draining MruEngine (snapshot still has Slack demoted) -> synchronous reconciliation restores Slack at index 0!
+        assertTrue(
+            coordB.onEdgeTouch(
+                EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+                10f, 800f, nowB, strip, emptyList(), screen, 2.625f,
+            ),
+        )
+        coordB.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            320f, 800f, nowB + 20L, strip, emptyList(), screen, 2.625f,
+        )
+        assertEquals(listOf(slackPkg, spotifyPkg), rendererB.currentState.items.map { it.packageName })
+        assertEquals(0, rendererB.currentState.selectedIndex)
+        coordB.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_CANCEL,
+            320f, 800f, nowB + 40L, strip, emptyList(), screen, 2.625f,
+        )
+
+        // Now drain enqueueUnknownExternalForeground() and verify repeated reconcile doesn't need to re-enqueue
+        assertTrue(engineB.enqueueUnknownExternalForeground())
+        engineB.awaitEventQueueIdle()
+        assertNull(engineB.state.value.currentExternalForegroundPackage)
+        assertEquals(listOf(slackPkg, spotifyPkg), engineB.state.value.leftSwitcherItems.map { it.packageName })
+        val snapAfterDrain = engineB.state.value
+        assertFalse(
+            !snapAfterDrain.currentExternalForegroundPackage.isNullOrBlank() &&
+                !WebApkIdentityResolver.isWebApkPackage(snapAfterDrain.currentExternalForegroundPackage),
+        )
+
+        assertTrue(
+            coordB.onEdgeTouch(
+                EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_DOWN,
+                10f, 800f, nowB + 100L, strip, emptyList(), screen, 2.625f,
+            ),
+        )
+        coordB.onEdgeTouch(
+            EdgeSide.LEFT, com.switchr.app.trigger.EdgeRole.SLIDE, OverlayTouchListener.ACTION_MOVE,
+            320f, 800f, nowB + 120L, strip, emptyList(), screen, 2.625f,
+        )
+        assertEquals(listOf(slackPkg, spotifyPkg), rendererB.currentState.items.map { it.packageName })
+        assertEquals(0, rendererB.currentState.selectedIndex)
+        coordB.teardown()
+        engineB.close()
+    }
 }

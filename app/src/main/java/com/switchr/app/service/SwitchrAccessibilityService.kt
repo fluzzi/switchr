@@ -48,6 +48,7 @@ import com.switchr.app.mru.SystemGlobalAction
 import com.switchr.app.mru.TriggerMruSyncCoordinator
 import com.switchr.app.privileged.LaunchAppResult
 import com.switchr.app.privileged.PrivilegedCapabilityState
+import com.switchr.app.privileged.RunningTasksSnapshot
 import com.switchr.app.privileged.ShizukuController
 import com.switchr.app.privileged.ShizukuDiagnosticsSnapshot
 import com.switchr.app.privileged.SwitchrPrivilegedStoreProvider
@@ -76,6 +77,7 @@ import com.switchr.app.trigger.EdgeTriggerDiagnosticsState
 import com.switchr.app.trigger.EdgeTriggerOverlayCoordinator
 import com.switchr.app.trigger.EdgeTriggerPersistenceSnapshot
 import com.switchr.app.trigger.EdgeTriggerRuntimeHub
+import com.switchr.app.trigger.ForegroundCoordinatorState
 import com.switchr.app.trigger.ForegroundResolutionCoordinator
 import com.switchr.app.trigger.ObservedWindow
 import com.switchr.app.trigger.PendingLaunchState
@@ -475,6 +477,14 @@ class SwitchrAccessibilityService : AccessibilityService() {
             },
             ownPackageName = resolvedOwnPackage,
             liveForegroundAppProvider = { resolveEffectiveLiveForegroundApp() },
+            liveOriginIsUnresolvedExternalAppProvider = {
+                isServiceLiveOriginUnresolvedExternalApp(
+                    fgState = foregroundCoordinator.state,
+                    shizukuSnap = shizukuController?.peekCachedRunningTasksSnapshot(),
+                    ownPackageName = resolvedOwnPackage,
+                    knownNonAppPackages = knownNonAppPackages,
+                )
+            },
             liveVisibleForegroundAppsProvider = {
                 computeLiveVisibleSplitApps(
                     screenBounds = cachedScreenBoundsOrRead(),
@@ -1062,6 +1072,11 @@ class SwitchrAccessibilityService : AccessibilityService() {
                     eventUserId = outcome.userId,
                 )
             }
+            if (outcome.shouldClearExternalForegroundInMru &&
+                shouldEnqueueMruUnknownExternalForeground(mruEngine, allowWhenUnhydrated = true)
+            ) {
+                mruEngine?.enqueueUnknownExternalForeground()
+            }
             if (outcome.enteredOwnOrHome) {
                 shizukuController?.invalidateRunningTasksCache()
             }
@@ -1074,6 +1089,8 @@ class SwitchrAccessibilityService : AccessibilityService() {
                 val engineRef = mruEngine
                 val activeScope = serviceScope
                 val capturedSessionId = instanceSessionId
+                val expectedWinId = outcome.deferredWebApkWindowId
+                val expectedEpoch = outcome.deferredWebApkEpoch
                 if (engineRef != null && activeScope != null && capturedSessionId != 0L) {
                     activeScope.launch(Dispatchers.IO) {
                         if (instanceSessionId != capturedSessionId) return@launch
@@ -1082,11 +1099,13 @@ class SwitchrAccessibilityService : AccessibilityService() {
                             val resolved = foregroundCoordinator.onExternalWebApkResolved(
                                 webApkApp = recentWebApk,
                                 nowUptimeMs = SystemClock.uptimeMillis(),
+                                expectedWindowId = expectedWinId,
+                                expectedEpoch = expectedEpoch,
                             )
                             if (resolved != null) {
                                 engineRef.enqueueWindowStateChanged(
                                     eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
-                                    eventWindowId = windowId,
+                                    eventWindowId = expectedWinId,
                                     eventPackageName = resolved.packageName,
                                     observedWindows = latestObservedWindows,
                                     dynamicImePackages = nonAppPkgs,
@@ -1433,6 +1452,10 @@ class SwitchrAccessibilityService : AccessibilityService() {
                     eventUserId = outcome.userId,
                 )
             }
+        } else if (foregroundCoordinator.state.activeUnresolvedWebApkHostWindowId >= 0 &&
+            shouldEnqueueMruUnknownExternalForeground(mruEngine, allowWhenUnhydrated = false)
+        ) {
+            mruEngine?.enqueueUnknownExternalForeground()
         }
         if (emitRefreshIfCacheExpired) {
             val ctrl = shizukuController
@@ -1646,57 +1669,31 @@ class SwitchrAccessibilityService : AccessibilityService() {
     private fun cachedScreenBoundsOrRead(): ScreenRect =
         lastObservedScreenBounds.takeIf { !it.isEmpty } ?: readScreenBoundsAndStatusBarInset().first
 
+    private fun shouldEnqueueMruUnknownExternalForeground(
+        engine: MruEngine?,
+        allowWhenUnhydrated: Boolean,
+    ): Boolean {
+        val snap = engine?.state?.value ?: return false
+        if (!snap.isHydrated) return allowWhenUnhydrated
+        val fg = snap.currentExternalForegroundPackage
+        return !fg.isNullOrBlank() && !WebApkIdentityResolver.isWebApkPackage(fg)
+    }
+
     private fun resolveEffectiveLiveForegroundApp(
         nowUptimeMs: Long = SystemClock.uptimeMillis(),
-    ): AppProfileKey? {
-        val fgState = foregroundCoordinator.state
-        val shizukuSnap = shizukuController?.peekCachedRunningTasksSnapshot()
-        val fgApp = fgState.currentForegroundApp
-        var tier1TrackedWebApkWindowPresent = false
-        var tier1TrackedHostedWindowPresent = false
-        if (fgApp != null) {
-            val isWebApk = WebApkIdentityResolver.isWebApkPackage(fgApp.packageName)
-            val isHostedStub = HostedAppIdentityResolver.isKnownStubPackage(fgApp.packageName)
-            if (isWebApk || isHostedStub) {
-                val obs = latestObservedWindows
-                for (i in 0 until obs.size) {
-                    val win = obs[i]
-                    if (win.kind == WindowKind.APPLICATION) {
-                        val trackedApp = foregroundCoordinator.peekTrackedWindowApp(win.id)
-                        if (isWebApk && trackedApp?.packageName == fgApp.packageName) {
-                            tier1TrackedWebApkWindowPresent = true
-                            break
-                        }
-                        if (isHostedStub && trackedApp == fgApp) {
-                            tier1TrackedHostedWindowPresent = true
-                            break
-                        }
-                    }
-                }
-            }
-        }
-        return resolveLiveExternalForegroundApp(
-            currentForegroundApp = fgApp,
-            shizukuTopTaskApp = shizukuSnap?.topTaskApp,
-            mruExternalForegroundApp = mruEngine?.state?.value?.currentExternalForegroundApp,
-            ownPackageName = resolvedOwnPackage,
-            knownNonAppPackages = knownNonAppPackages,
-            tier1UpdatedAtUptimeMs = fgState.tier1UpdatedAtUptimeMs,
-            shizukuCapturedAtUptimeMs = shizukuSnap?.capturedAtUptimeMs ?: 0L,
-            shizukuTopTaskIsVisible = shizukuSnap?.isTopTaskVisible ?: false,
-            pendingLaunch = fgState.pendingLaunch,
-            nowUptimeMs = nowUptimeMs,
-            tier1IsConfirmedHomeWithoutPackage = fgState.isConfirmedHomeWithoutPackage,
-            tier1TrackedWebApkWindowPresent = tier1TrackedWebApkWindowPresent,
-            shizukuTopTaskIsWebApkHost = (shizukuSnap?.topTaskIsWebApkHost == true) ||
-                foregroundCoordinator.isShizukuWebApkHostActive(),
-            tier1TrackedHostedWindowPresent = tier1TrackedHostedWindowPresent,
-            shizukuTopTaskIsHostedStub = shizukuSnap?.topTaskIsHostedStub
-                ?: foregroundCoordinator.isShizukuHostedStubActive(),
-            shizukuTopTaskIsExplicitHostOwn = shizukuSnap?.topTaskIsExplicitHostOwn
-                ?: foregroundCoordinator.isShizukuExplicitHostOwnActive(),
-        )
-    }
+    ): AppProfileKey? = resolveServiceEffectiveLiveForegroundApp(
+        fgState = foregroundCoordinator.state,
+        shizukuSnap = shizukuController?.peekCachedRunningTasksSnapshot(),
+        mruExternalForegroundApp = mruEngine?.state?.value?.currentExternalForegroundApp,
+        observedWindows = latestObservedWindows,
+        windowAppLookup = { winId -> foregroundCoordinator.peekTrackedWindowApp(winId) },
+        ownPackageName = resolvedOwnPackage,
+        knownNonAppPackages = knownNonAppPackages,
+        nowUptimeMs = nowUptimeMs,
+        shizukuWebApkHostFallback = foregroundCoordinator.isShizukuWebApkHostActive(),
+        shizukuHostedStubFallback = foregroundCoordinator.isShizukuHostedStubActive(),
+        shizukuExplicitHostOwnFallback = foregroundCoordinator.isShizukuExplicitHostOwnActive(),
+    )
 
     private fun computeLiveVisibleSplitApps(
         screenBounds: ScreenRect,
@@ -2010,6 +2007,92 @@ internal fun resolveLiveExternalForegroundPackage(
     tier1IsConfirmedHomeWithoutPackage = tier1IsConfirmedHomeWithoutPackage,
 )?.packageName
 
+internal fun isServiceLiveOriginUnresolvedExternalApp(
+    fgState: ForegroundCoordinatorState,
+    shizukuSnap: RunningTasksSnapshot?,
+    ownPackageName: String,
+    knownNonAppPackages: Set<String>,
+): Boolean {
+    val tier2App = if (shizukuSnap != null && shizukuSnap.isTopTaskVisible) {
+        normalizeTier2ShizukuForegroundApp(
+            shizukuTopTaskApp = shizukuSnap.topTaskApp,
+            ownPackageName = ownPackageName,
+            knownNonAppPackages = knownNonAppPackages,
+        )
+    } else {
+        null
+    }
+    val tier2ValidNonChrome = tier2App != null &&
+        tier2App.packageName != WebApkIdentityResolver.CHROME_PACKAGE &&
+        (shizukuSnap?.capturedAtUptimeMs ?: 0L) >= fgState.tier1UpdatedAtUptimeMs
+    return fgState.currentForegroundPackage == null &&
+        !fgState.isConfirmedHomeWithoutPackage &&
+        fgState.activeUnresolvedWebApkHostWindowId >= 0 &&
+        !tier2ValidNonChrome
+}
+
+internal fun resolveServiceEffectiveLiveForegroundApp(
+    fgState: ForegroundCoordinatorState,
+    shizukuSnap: RunningTasksSnapshot?,
+    mruExternalForegroundApp: AppProfileKey?,
+    observedWindows: List<ObservedWindow>,
+    windowAppLookup: (Int) -> AppProfileKey?,
+    ownPackageName: String,
+    knownNonAppPackages: Set<String>,
+    nowUptimeMs: Long,
+    shizukuWebApkHostFallback: Boolean = false,
+    shizukuHostedStubFallback: Boolean = false,
+    shizukuExplicitHostOwnFallback: Boolean = false,
+): AppProfileKey? {
+    val fgApp = fgState.currentForegroundApp
+    var tier1TrackedWebApkWindowPresent = false
+    var tier1TrackedHostedWindowPresent = false
+    if (fgApp != null) {
+        val isWebApk = WebApkIdentityResolver.isWebApkPackage(fgApp.packageName)
+        val isHostedStub = HostedAppIdentityResolver.isKnownStubPackage(fgApp.packageName)
+        if (isWebApk || isHostedStub) {
+            for (i in 0 until observedWindows.size) {
+                val win = observedWindows[i]
+                if (win.kind == WindowKind.APPLICATION) {
+                    val trackedApp = windowAppLookup(win.id)
+                    if (isWebApk && trackedApp?.packageName == fgApp.packageName) {
+                        tier1TrackedWebApkWindowPresent = true
+                        break
+                    }
+                    if (isHostedStub && trackedApp == fgApp) {
+                        tier1TrackedHostedWindowPresent = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    val tier1UnresolvedWebApkWindowActive =
+        fgApp == null && fgState.activeUnresolvedWebApkHostWindowId >= 0
+    return resolveLiveExternalForegroundApp(
+        currentForegroundApp = fgApp,
+        shizukuTopTaskApp = shizukuSnap?.topTaskApp,
+        mruExternalForegroundApp = mruExternalForegroundApp,
+        ownPackageName = ownPackageName,
+        knownNonAppPackages = knownNonAppPackages,
+        tier1UpdatedAtUptimeMs = fgState.tier1UpdatedAtUptimeMs,
+        shizukuCapturedAtUptimeMs = shizukuSnap?.capturedAtUptimeMs ?: 0L,
+        shizukuTopTaskIsVisible = shizukuSnap?.isTopTaskVisible ?: false,
+        pendingLaunch = fgState.pendingLaunch,
+        nowUptimeMs = nowUptimeMs,
+        tier1IsConfirmedHomeWithoutPackage = fgState.isConfirmedHomeWithoutPackage,
+        tier1TrackedWebApkWindowPresent = tier1TrackedWebApkWindowPresent,
+        shizukuTopTaskIsWebApkHost = (shizukuSnap?.topTaskIsWebApkHost == true) ||
+            shizukuWebApkHostFallback,
+        tier1TrackedHostedWindowPresent = tier1TrackedHostedWindowPresent,
+        shizukuTopTaskIsHostedStub = shizukuSnap?.topTaskIsHostedStub
+            ?: shizukuHostedStubFallback,
+        shizukuTopTaskIsExplicitHostOwn = shizukuSnap?.topTaskIsExplicitHostOwn
+            ?: shizukuExplicitHostOwnFallback,
+        tier1UnresolvedWebApkWindowActive = tier1UnresolvedWebApkWindowActive,
+    )
+}
+
 internal fun resolveLiveExternalForegroundApp(
     currentForegroundApp: AppProfileKey?,
     shizukuTopTaskApp: AppProfileKey?,
@@ -2028,6 +2111,7 @@ internal fun resolveLiveExternalForegroundApp(
     tier1TrackedHostedWindowPresent: Boolean = false,
     shizukuTopTaskIsHostedStub: Boolean = false,
     shizukuTopTaskIsExplicitHostOwn: Boolean = false,
+    tier1UnresolvedWebApkWindowActive: Boolean = false,
 ): AppProfileKey? {
     val tier1 = normalizeTier1ExternalForegroundApp(
         currentForegroundApp = currentForegroundApp,
@@ -2088,6 +2172,22 @@ internal fun resolveLiveExternalForegroundApp(
             return tier2
         }
         return null
+    }
+
+    if (tier1 == null && tier1UnresolvedWebApkWindowActive) {
+        if (tier2 != null &&
+            tier2.packageName != WebApkIdentityResolver.CHROME_PACKAGE &&
+            shizukuCapturedAtUptimeMs >= tier1UpdatedAtUptimeMs
+        ) {
+            return tier2
+        }
+        val normalizedOwn = ownPackageName.trim()
+        return mruExternalForegroundApp?.takeIf { app ->
+            WebApkIdentityResolver.isWebApkPackage(app.packageName) &&
+                app.packageName != normalizedOwn &&
+                app.packageName != WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE &&
+                app.packageName !in knownNonAppPackages
+        }
     }
 
     if (tier1 != null && tier2 != null) {
