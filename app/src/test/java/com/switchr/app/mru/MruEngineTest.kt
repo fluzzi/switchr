@@ -5,6 +5,7 @@ package com.switchr.app.mru
 import com.switchr.app.model.AppProfileKey
 import com.switchr.app.model.EdgeSide
 import com.switchr.app.model.HostedAppIdentityResolver
+import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.model.WebApkIdentityResolver
 import com.switchr.app.privileged.CloseAppResult
 import com.switchr.app.privileged.LaunchAppResult
@@ -2215,5 +2216,260 @@ class MruEngineTest {
         assertEquals(listOf(AppProfileKey(gemini, 0), slackWork), snap.mruHistory.map { it.profileKey })
         assertEquals(slackWork, snap.quickSwitchTarget?.primaryProfileKey)
         engine.close()
+    }
+
+    @Test
+    fun unknownExternalForegroundPreservesWebApkFiltersChromeHostsAndEnforcesCausalWindow() = runTest {
+        val ownPkg = "com.switchr.app"
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val slackPkg = "com.slack"
+        val spotifyPkg = "com.spotify.music"
+        val chromePkg = WebApkIdentityResolver.CHROME_PACKAGE
+        val whatsappPkg = "com.whatsapp"
+        val pwaA = "org.chromium.webapk.a1b2c3"
+        val pwaB = "org.chromium.webapk.d4e5f6"
+        val slackWork = AppProfileKey(slackPkg, 10)
+
+        val catalogMap = linkedMapOf(
+            AppProfileKey(slackPkg, 0) to LaunchableAppInfo(slackPkg, "com.slack.Main", "Slack"),
+            slackWork to LaunchableAppInfo(slackPkg, "com.slack.Main", "Slack Work", userId = 10, isWorkProfile = true),
+            AppProfileKey(spotifyPkg, 0) to LaunchableAppInfo(spotifyPkg, "com.spotify.Main", "Spotify"),
+            AppProfileKey(whatsappPkg, 0) to LaunchableAppInfo(whatsappPkg, "com.whatsapp.Main", "WhatsApp"),
+            AppProfileKey(chromePkg, 0) to LaunchableAppInfo(chromePkg, "org.chromium.chrome.browser.ChromeTabbedActivity", "Chrome"),
+            AppProfileKey(pwaA, 0) to LaunchableAppInfo(pwaA, "org.chromium.webapk.shell_apk.h2o.H2OOpaqueMainActivity", "PWA A"),
+            AppProfileKey(pwaB, 0) to LaunchableAppInfo(pwaB, "org.chromium.webapk.shell_apk.h2o.H2OOpaqueMainActivity", "PWA B"),
+        )
+        val catSnapshot = CatalogSnapshot.fromKeyedApps(catalogMap, isAuthoritative = true)
+
+        // 1. Combiner contract: snapshotForeground=Slack demoted -> effectiveForeground=null restores Slack at index 0
+        val slackItem = SwitcherItemModel(slackPkg, label = "Slack", isPinned = false)
+        val spotifyItem = SwitcherItemModel(spotifyPkg, label = "Spotify", isPinned = false)
+        val pwaAItem = SwitcherItemModel(pwaA, label = "PWA A", isPinned = false)
+        val reconciledSlack = MruListCombiner.reconcileItemsForLiveForeground(
+            snapshotItems = listOf(spotifyItem, slackItem),
+            snapshotForegroundPackage = slackPkg,
+            mostRecentChronologicalPackage = slackPkg,
+            effectiveForegroundPackage = null,
+            ownPackageName = ownPkg,
+            homePackages = setOf(homePkg),
+            chronologicalMruOrder = listOf(AppProfileKey(slackPkg, 0), AppProfileKey(spotifyPkg, 0)),
+        )
+        assertEquals(listOf(slackPkg, spotifyPkg), reconciledSlack.map { it.packageName })
+
+        val reconciledPwa = MruListCombiner.reconcileItemsForLiveForeground(
+            snapshotItems = listOf(spotifyItem, pwaAItem),
+            snapshotForegroundPackage = pwaA,
+            mostRecentChronologicalPackage = pwaA,
+            effectiveForegroundPackage = pwaA,
+            ownPackageName = ownPkg,
+            homePackages = setOf(homePkg),
+            chronologicalMruOrder = listOf(AppProfileKey(pwaA, 0), AppProfileKey(spotifyPkg, 0)),
+        )
+        assertEquals(listOf(spotifyPkg, pwaA), reconciledPwa.map { it.packageName })
+
+        // 2. Engine dual counterexamples: non-WebAPK clears to null without touching disk/mruEntries/splitApps;
+        //    WebAPK foreground is preserved demoted at end with Spotify first.
+        var nowMs = 20_500L
+        var diskWrites = 0
+        val initialDisk = MruPersistedState(
+            mruEntries = listOf(
+                MruEntry(slackPkg, "com.slack.Main", 2_000L, userId = 0),
+                MruEntry(spotifyPkg, "com.spotify.Main", 1_000L, userId = 0),
+            ),
+        )
+        val store = object : MruPersistenceStore {
+            var data = initialDisk
+            override suspend fun readState(): MruPersistedState = data
+            override suspend fun writeState(state: MruPersistedState) {
+                diskWrites++
+                data = state
+            }
+            override suspend fun writeMruEntries(entries: List<MruEntry>) {
+                diskWrites++
+                data = data.copy(mruEntries = entries)
+            }
+        }
+        val usageGateway = FakeUsageStatsGateway(
+            permissionState = UsageStatsPermissionState.GRANTED,
+            events = emptyList(),
+        )
+        val engine = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(catSnapshot),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(setOf(homePkg)),
+            usageStatsGateway = usageGateway,
+            persistence = store,
+            clock = MruClock { nowMs },
+            engineScope = backgroundScope,
+        )
+        engine.hydrate()
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 1, spotifyPkg)
+        nowMs = 21_000L
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 2, slackPkg)
+        assertEquals(slackPkg, engine.state.value.currentExternalForegroundPackage)
+        engine.updateVisibleSplitApps(setOf(AppProfileKey(slackPkg, 0), AppProfileKey(spotifyPkg, 0)))
+        val writesBeforeUnknown = diskWrites
+        val mruBeforeUnknown = engine.state.value.mruHistory
+
+        engine.recordUnknownExternalForeground()
+        assertNull(engine.state.value.currentExternalForegroundPackage)
+        assertEquals(slackPkg, engine.state.value.quickSwitchTarget?.packageName)
+        assertEquals(listOf(slackPkg, spotifyPkg), engine.state.value.leftSwitcherItems.map { it.packageName })
+        assertEquals(mruBeforeUnknown, engine.state.value.mruHistory)
+        assertEquals(writesBeforeUnknown, diskWrites)
+        assertEquals(
+            setOf(AppProfileKey(slackPkg, 0), AppProfileKey(spotifyPkg, 0)),
+            engine.state.value.visibleSplitForegroundApps,
+        )
+
+        // Chrome WebAPK host event passed to processWindowStateSignal must be ignored
+        nowMs = 21_100L
+        engine.recordWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            620,
+            chromePkg,
+            eventClassName = "org.chromium.chrome.browser.webapps.SameTaskWebApkActivity",
+        )
+        assertNull(engine.state.value.currentExternalForegroundPackage)
+
+        // WebAPK foreground is preserved across recordUnknownExternalForeground()
+        nowMs = 21_200L
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 3, pwaA)
+        assertEquals(pwaA, engine.state.value.currentExternalForegroundPackage)
+        assertEquals(slackPkg, engine.state.value.quickSwitchTarget?.packageName)
+        engine.recordUnknownExternalForeground()
+        assertEquals(pwaA, engine.state.value.currentExternalForegroundPackage)
+        assertEquals(slackPkg, engine.state.value.quickSwitchTarget?.packageName)
+
+        // 3. Causal continuity 5_000 ms in resolveRecentWebApkFromUsageStats
+        nowMs = 10_000L
+        usageGateway.events = listOf(
+            UsageResumeEvent(pwaB, "H2OOpaqueMainActivity", 2_000L),
+            UsageResumeEvent(chromePkg, "org.chromium.chrome.browser.webapps.SameTaskWebApkActivity", 2_050L),
+            UsageResumeEvent(whatsappPkg, "com.whatsapp.Main", 5_000L),
+            UsageResumeEvent(chromePkg, "org.chromium.chrome.browser.webapps.SameTaskWebApkActivity", 9_500L),
+        )
+        assertNull(engine.resolveRecentWebApkFromUsageStats(15_000L))
+
+        nowMs = 20_500L
+        usageGateway.events = listOf(
+            UsageResumeEvent(pwaA, "H2OOpaqueMainActivity", 0L),
+            UsageResumeEvent(chromePkg, "org.chromium.chrome.browser.webapps.SameTaskWebApkActivity", 50L),
+            UsageResumeEvent(chromePkg, "org.chromium.chrome.browser.webapps.SameTaskWebApkActivity", 20_000L),
+        )
+        assertNull(engine.resolveRecentWebApkFromUsageStats(30_000L))
+
+        nowMs = 10_000L
+        usageGateway.events = listOf(
+            UsageResumeEvent(whatsappPkg, "com.whatsapp.Main", 5_000L),
+            UsageResumeEvent(pwaA, "H2OOpaqueMainActivity", 9_500L),
+            UsageResumeEvent(chromePkg, "org.chromium.chrome.browser.webapps.SameTaskWebApkActivity", 9_560L),
+        )
+        assertEquals(AppProfileKey(pwaA, 0), engine.resolveRecentWebApkFromUsageStats(15_000L))
+        engine.close()
+
+        // 4. Pre-hydration pendingPreHydrationExternalUnknown isolates Slack without mimicking HOME or clobbering pwaA
+        val preSlackEngine = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(catSnapshot),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(setOf(homePkg)),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = FakePersistenceStore(),
+            clock = MruClock { 30_000L },
+            engineScope = backgroundScope,
+        )
+        preSlackEngine.enqueueWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 1, slackPkg)
+        preSlackEngine.enqueueUnknownExternalForeground()
+        preSlackEngine.awaitEventQueueIdle()
+        val preSlackSnap = preSlackEngine.hydrate()
+        assertEquals(slackPkg, preSlackSnap.mruHistory.firstOrNull()?.packageName)
+        assertNull(preSlackSnap.currentExternalForegroundPackage)
+        preSlackEngine.close()
+
+        val prePwaEngine = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(catSnapshot),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(setOf(homePkg)),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = FakePersistenceStore(),
+            clock = MruClock { 30_000L },
+            engineScope = backgroundScope,
+        )
+        prePwaEngine.enqueueWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 1, pwaA)
+        prePwaEngine.enqueueUnknownExternalForeground()
+        prePwaEngine.awaitEventQueueIdle()
+        val prePwaSnap = prePwaEngine.hydrate()
+        assertEquals(pwaA, prePwaSnap.currentExternalForegroundPackage)
+        prePwaEngine.close()
+
+        // 5. UsageStats host filtering preserves ChromeTabbedActivity/Main/null/CustomTabActivity and u10 entries
+        val hostClasses = listOf(
+            "org.chromium.chrome.browser.webapps.SameTaskWebApkActivity",
+            "WebappActivity0",
+            "org.chromium.chrome.browser.webapps.WebApkActivity",
+            "org.chromium.chrome.browser.webapps.H2OOpaqueMainActivity",
+            "org.chromium.chrome.browser.webapps.H2OMainActivity",
+        )
+        val filteredEvents = hostClasses.mapIndexed { idx, cls ->
+            UsageResumeEvent(chromePkg, cls, 12_000L + idx * 10L)
+        }
+        val filteredMerge = MruEngine.mergePersistedAndUsageEvents(
+            inMemoryMru = emptyList(),
+            diskMru = listOf(MruEntry(slackPkg, "com.slack.Main", 5_000L, userId = 10)),
+            usageEvents = filteredEvents,
+            pendingPreHydrationEntries = emptyList(),
+            catalogSnapshot = catSnapshot,
+            ownPackageName = ownPkg,
+            knownNonAppPackages = emptySet(),
+            nowMs = 20_000L,
+        )
+        assertEquals(listOf(slackWork), filteredMerge.mergedEntries.map { it.profileKey })
+
+        val realChromeActivities = listOf(
+            "org.chromium.chrome.browser.ChromeTabbedActivity",
+            "com.google.android.apps.chrome.Main",
+            null,
+            "org.chromium.chrome.browser.customtabs.CustomTabActivity",
+        )
+        for (cls in realChromeActivities) {
+            val realMerge = MruEngine.mergePersistedAndUsageEvents(
+                inMemoryMru = emptyList(),
+                diskMru = listOf(MruEntry(slackPkg, "com.slack.Main", 5_000L, userId = 10)),
+                usageEvents = listOf(UsageResumeEvent(chromePkg, cls, 13_000L)),
+                pendingPreHydrationEntries = emptyList(),
+                catalogSnapshot = catSnapshot,
+                ownPackageName = ownPkg,
+                knownNonAppPackages = emptySet(),
+                nowMs = 20_000L,
+            )
+            assertEquals(
+                listOf(AppProfileKey(chromePkg, 0), slackWork),
+                realMerge.mergedEntries.map { it.profileKey },
+            )
+        }
+
+        // Cold hydrate() also ignores filtered host events so Chrome never overwrites foreground
+        val hydrateHostEngine = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(catSnapshot),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(setOf(homePkg)),
+            usageStatsGateway = FakeUsageStatsGateway(
+                permissionState = UsageStatsPermissionState.GRANTED,
+                events = filteredEvents,
+            ),
+            persistence = FakePersistenceStore(
+                MruPersistedState(mruEntries = listOf(MruEntry(slackPkg, "com.slack.Main", 5_000L, userId = 10))),
+            ),
+            clock = MruClock { 20_000L },
+            engineScope = backgroundScope,
+        )
+        val hostHydrated = hydrateHostEngine.hydrate()
+        assertNull(hostHydrated.currentExternalForegroundPackage)
+        assertEquals(listOf(slackWork), hostHydrated.mruHistory.map { it.profileKey })
+        hydrateHostEngine.close()
     }
 }

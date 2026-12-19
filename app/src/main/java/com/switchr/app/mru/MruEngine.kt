@@ -513,6 +513,7 @@ class MruEngine(
     private sealed interface QueueItem {
         data class Event(val signal: WindowStateEventSignal) : QueueItem
         data class HomeForeground(val homePackage: String?) : QueueItem
+        data object UnknownExternalForeground : QueueItem
         data class Barrier(val ack: CompletableDeferred<Unit>) : QueueItem
     }
 
@@ -549,6 +550,7 @@ class MruEngine(
     private var pendingLastValidForegroundApp: AppProfileKey? = null
     private var pendingPreHydrationHomePackage: String? = null
     private var pendingPreHydrationHomeClearedToNull: Boolean = false
+    private var pendingPreHydrationExternalUnknown: Boolean = false
     private var lastBootstrapMergedCount: Int = 0
     private var lastPersistenceError: String? = null
     private val pendingPreHydrationEntries = ArrayList<MruEntry>()
@@ -563,6 +565,7 @@ class MruEngine(
             when (item) {
                 is QueueItem.Event -> processWindowStateSignal(item.signal)
                 is QueueItem.HomeForeground -> recordHomeForeground(item.homePackage)
+                is QueueItem.UnknownExternalForeground -> recordUnknownExternalForeground()
                 is QueueItem.Barrier -> item.ack.complete(Unit)
             }
         }
@@ -641,6 +644,7 @@ class MruEngine(
             cachedVisibleSplitApps = emptySet()
             if (!isHydrated) {
                 pendingLastValidForegroundApp = null
+                pendingPreHydrationExternalUnknown = false
                 if (normHome != null) {
                     pendingPreHydrationHomePackage = normHome
                     pendingPreHydrationHomeClearedToNull = false
@@ -663,6 +667,38 @@ class MruEngine(
             ) {
                 publishSnapshotLocked()
             }
+        }
+    }
+
+    fun enqueueUnknownExternalForeground(): Boolean =
+        eventChannel.trySend(QueueItem.UnknownExternalForeground).isSuccess
+
+    suspend fun recordUnknownExternalForeground() {
+        mutex.withLock {
+            if (!isHydrated) {
+                if (pendingPreHydrationHomePackage == null &&
+                    !pendingPreHydrationHomeClearedToNull &&
+                    WebApkIdentityResolver.isWebApkPackage(pendingLastValidForegroundApp?.packageName)
+                ) {
+                    return@withLock
+                }
+                pendingLastValidForegroundApp = null
+                pendingPreHydrationHomePackage = null
+                pendingPreHydrationHomeClearedToNull = false
+                pendingPreHydrationExternalUnknown = true
+                return@withLock
+            }
+            if (WebApkIdentityResolver.isWebApkPackage(currentExternalForegroundPackage)) {
+                return@withLock
+            }
+            if (currentExternalForegroundPackage == null &&
+                currentExternalForegroundUserId == AppProfileKey.PERSONAL_USER_ID
+            ) {
+                return@withLock
+            }
+            currentExternalForegroundPackage = null
+            currentExternalForegroundUserId = AppProfileKey.PERSONAL_USER_ID
+            publishSnapshotLocked()
         }
     }
 
@@ -1653,7 +1689,9 @@ class MruEngine(
                     val survivingPendingFg = pendingPreHydrationEntries
                         .asReversed()
                         .firstOrNull { pending ->
-                            candidateState.mruEntries.any { it.profileKey == pending.profileKey }
+                            candidateState.mruEntries.any { it.profileKey == pending.profileKey } &&
+                                (!pendingPreHydrationExternalUnknown ||
+                                    WebApkIdentityResolver.isWebApkPackage(pending.packageName))
                         }
                     if (survivingPendingFg != null) {
                         currentExternalForegroundPackage = survivingPendingFg.packageName
@@ -1667,14 +1705,26 @@ class MruEngine(
                                 queriedCatalog.appsByKey.keys
                         var bestUsagePkg: String? = null
                         var bestUsageTs = Long.MIN_VALUE
+                        var latestFilteredWebApkHostTs = Long.MIN_VALUE
                         for (ev in usageEvents) {
                             if (ev.timestampEpochMs < 0L) continue
+                            val clampedTs = ev.timestampEpochMs.coerceAtMost(safeNow)
+                            if (isFilteredWebApkHostUsageEvent(ev)) {
+                                if (clampedTs > latestFilteredWebApkHostTs) {
+                                    latestFilteredWebApkHostTs = clampedTs
+                                }
+                                continue
+                            }
                             val evPkg = resolveEligibleUsageEventPackage(
                                 event = ev,
                                 catalogSnapshot = queriedCatalog,
                                 allowedWhenNonAuthoritative = allowedWhenNonAuthoritative,
                             ) ?: continue
-                            val clampedTs = ev.timestampEpochMs.coerceAtMost(safeNow)
+                            if (pendingPreHydrationExternalUnknown &&
+                                !WebApkIdentityResolver.isWebApkPackage(evPkg)
+                            ) {
+                                continue
+                            }
                             val eligible = if (evPkg in activeHome) {
                                 clampedTs >= newestMruTs
                             } else {
@@ -1687,6 +1737,23 @@ class MruEngine(
                             if (eligible && clampedTs >= bestUsageTs) {
                                 bestUsageTs = clampedTs
                                 bestUsagePkg = evPkg
+                            }
+                        }
+                        if (!pendingPreHydrationExternalUnknown &&
+                            latestFilteredWebApkHostTs >= newestMruTs &&
+                            latestFilteredWebApkHostTs > bestUsageTs
+                        ) {
+                            val keepTrampolineWebApk = bestUsagePkg != null &&
+                                WebApkIdentityResolver.isWebApkPackage(bestUsagePkg) &&
+                                (latestFilteredWebApkHostTs - bestUsageTs) <= WEBAPK_TRAMPOLINE_HANDOFF_MAX_GAP_MS
+                            if (!keepTrampolineWebApk) {
+                                bestUsagePkg = queriedCatalog.uniqueInstalledWebApkOrNull()
+                                    ?.takeIf {
+                                        queriedCatalog.isAuthoritative &&
+                                            it.userId == AppProfileKey.PERSONAL_USER_ID &&
+                                            candidateState.mruEntries.any { e -> e.profileKey == it.profileKey }
+                                    }
+                                    ?.packageName
                             }
                         }
                         if (bestUsagePkg != null) {
@@ -1704,6 +1771,7 @@ class MruEngine(
         pendingLastValidForegroundApp = null
         pendingPreHydrationHomePackage = null
         pendingPreHydrationHomeClearedToNull = false
+        pendingPreHydrationExternalUnknown = false
 
         val pinsChangedOnDisk = candidateState.pinnedApps != diskState.pinnedApps
         val shouldPersistFull = isPersistenceDegraded || mruDirty || pinsChangedOnDisk
@@ -1789,6 +1857,11 @@ class MruEngine(
         ) {
             return
         }
+        if (pkg == WebApkIdentityResolver.CHROME_PACKAGE &&
+            WebApkIdentityResolver.isWebApkHostActivityClass(signal.eventClassName)
+        ) {
+            return
+        }
 
         if (signal.eventWindowId >= 0) {
             val matchingWindow = signal.observedWindows.firstOrNull { it.id == signal.eventWindowId }
@@ -1828,6 +1901,7 @@ class MruEngine(
                 if (!isHydrated) {
                     pendingPreHydrationHomePackage = pkg
                     pendingPreHydrationHomeClearedToNull = false
+                    pendingPreHydrationExternalUnknown = false
                     pendingLastValidForegroundApp = null
                     return@withLock
                 }
@@ -1862,6 +1936,7 @@ class MruEngine(
                 pendingLastValidForegroundApp = eventKey
                 pendingPreHydrationHomePackage = null
                 pendingPreHydrationHomeClearedToNull = false
+                pendingPreHydrationExternalUnknown = false
                 return@withLock
             }
 
@@ -1953,7 +2028,8 @@ class MruEngine(
         if (events.isEmpty()) return null
         val catalogSnapshot = mutex.withLock { cachedCatalog }
         var bestKey: AppProfileKey? = null
-        var bestTs = Long.MIN_VALUE
+        var bestIdx = -1
+        var rawBestTs = Long.MIN_VALUE
         for (i in events.lastIndex downTo 0) {
             val ev = events[i]
             if (ev.timestampEpochMs < 0L || ev.timestampEpochMs < beginMs) continue
@@ -1962,9 +2038,25 @@ class MruEngine(
             val key = AppProfileKey(pkg, AppProfileKey.PERSONAL_USER_ID)
             if (catalogSnapshot.find(key) == null) continue
             val clampedTs = ev.timestampEpochMs.coerceAtMost(nowMs)
-            if (clampedTs > bestTs) {
-                bestTs = clampedTs
+            if (clampedTs > rawBestTs) {
+                rawBestTs = clampedTs
                 bestKey = key
+                bestIdx = i
+            }
+        }
+        if (bestKey == null || bestIdx < 0) return null
+        for (i in (bestIdx + 1) until events.size) {
+            val ev = events[i]
+            if (ev.timestampEpochMs < 0L || ev.timestampEpochMs < beginMs) continue
+            val evPkg = ev.packageName.trim()
+            if (evPkg.isEmpty()) continue
+            val evTs = ev.timestampEpochMs.coerceAtMost(nowMs)
+            if (evTs < rawBestTs) continue
+            if (evPkg == bestKey.packageName) continue
+            val isNonBrowserChrome = evPkg == WebApkIdentityResolver.CHROME_PACKAGE &&
+                !WebApkIdentityResolver.isBrowserOrCustomTabActivityClass(ev.activityName)
+            if (!isNonBrowserChrome || (evTs - rawBestTs) > WEBAPK_TRAMPOLINE_HANDOFF_MAX_GAP_MS) {
+                return null
             }
         }
         return bestKey
@@ -2180,8 +2272,13 @@ class MruEngine(
     companion object {
         const val DEFAULT_OWN_PACKAGE_NAME: String = "com.switchr.app"
         const val DEFAULT_USAGE_STATS_LOOKBACK_MS: Long = 24L * 60L * 60L * 1000L
+        internal const val WEBAPK_TRAMPOLINE_HANDOFF_MAX_GAP_MS: Long = 5_000L
         private const val EVENT_CHANNEL_CAPACITY: Int = 64
         private const val MAX_PENDING_PRE_HYDRATION: Int = 64
+
+        internal fun isFilteredWebApkHostUsageEvent(event: UsageResumeEvent): Boolean =
+            event.packageName.trim() == WebApkIdentityResolver.CHROME_PACKAGE &&
+                WebApkIdentityResolver.isWebApkHostActivityClass(event.activityName)
 
         internal fun resolveUsageEventPackage(
             event: UsageResumeEvent,
@@ -2206,6 +2303,7 @@ class MruEngine(
             catalogSnapshot: CatalogSnapshot,
             allowedWhenNonAuthoritative: Set<AppProfileKey> = emptySet(),
         ): String? {
+            if (isFilteredWebApkHostUsageEvent(event)) return null
             val rawPkg = event.packageName.trim()
             if (rawPkg.isEmpty()) return null
             val resolved = resolveUsageEventPackage(

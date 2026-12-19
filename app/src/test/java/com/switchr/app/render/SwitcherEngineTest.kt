@@ -13,6 +13,7 @@ import com.switchr.app.model.EdgeSide
 import com.switchr.app.model.SwitcherItemModel
 import com.switchr.app.model.SwitcherMode
 import com.switchr.app.model.SwitcherRenderState
+import com.switchr.app.model.WebApkIdentityResolver
 import com.switchr.app.mru.AppSwitcherActionCoordinator
 import com.switchr.app.mru.MruEntry
 import com.switchr.app.mru.MruListCombiner
@@ -5763,5 +5764,95 @@ class SwitcherEngineTest {
         )
         assertEquals(30f, repo.state.value.diagonalMinAngleDeg, 0.0001f)
         assertEquals(30f, persistedOnDisk.diagonalMinAngleDeg, 0.0001f)
+    }
+
+    @Test
+    fun unresolvedExternalOriginRestoresNonWebApkToFirstAndPreservesDemotedWebApk() {
+        val ownPkg = "com.switchr.app"
+        val homePkgs = setOf("com.google.android.apps.nexuslauncher")
+        val spotify = item("com.spotify.music", "Spotify")
+        val slack = item("com.slack", "Slack")
+        val pwaA = item("org.chromium.webapk.a1b2c3", "PWA A")
+        assertTrue(WebApkIdentityResolver.isWebApkPackage(pwaA.packageName))
+
+        val globalActions = mutableListOf<SystemGlobalAction>()
+        val hClock = FakeClock(1000L)
+        val hTimers = FakeTimerScheduler()
+        val sm = SwitcherStateMachine(
+            clock = hClock,
+            timerScheduler = hTimers,
+            frameClockDriver = FakeFrameClockDriver(),
+            hapticPerformer = {},
+            scrollerPort = DeterministicInertialScroller(hClock),
+            ownPackageName = ownPkg,
+            liveForegroundAppProvider = { null },
+            liveOriginIsHomeProvider = { false },
+            liveOriginIsUnresolvedExternalAppProvider = { true },
+            onCancelRollbackApp = { _, originIsHome, _ ->
+                if (originIsHome) globalActions += SystemGlobalAction.HOME
+            },
+        )
+
+        // Counterexample 1: snapshot had Slack demoted -> effectiveApp = null, Slack restored to index 0,
+        // originIsHome = false (CANCEL never invokes GLOBAL_ACTION_HOME).
+        val slackSnap = MruRuntimeSnapshot(
+            isHydrated = true,
+            currentExternalForegroundPackage = slack.packageName,
+            currentExternalForegroundUserId = 0,
+            mruHistory = listOf(
+                MruEntry(slack.packageName, lastActiveEpochMs = 200L),
+                MruEntry(spotify.packageName, lastActiveEpochMs = 100L),
+            ),
+            quickSwitchTarget = spotify,
+            leftSwitcherItems = listOf(spotify, slack),
+        )
+        sm.onEdgeTouchDown(
+            EdgeSide.LEFT,
+            EdgeRole.SLIDE,
+            10f,
+            1200f,
+            1000L,
+            pixel9Screen,
+            pixel9Density,
+            slackSnap,
+            homePkgs,
+            SwitcherConfig(quickFlipEnabled = false, liveSwitchingEnabled = false),
+        )
+        assertEquals(listOf(slack.packageName, spotify.packageName), sm.gestureItems.map { it.packageName })
+        assertEquals(0, sm.selectedIndex)
+        assertEquals(slack.packageName, sm.gestureItems[sm.selectedIndex].packageName)
+        sm.onEdgeTouchCancel()
+        assertTrue(globalActions.isEmpty())
+
+        // Counterexample 2: snapshot had pwaA demoted -> effectiveApp preserved as pwaA, Spotify stays at index 0.
+        val pwaSnap = MruRuntimeSnapshot(
+            isHydrated = true,
+            currentExternalForegroundPackage = pwaA.packageName,
+            currentExternalForegroundUserId = 0,
+            mruHistory = listOf(
+                MruEntry(pwaA.packageName, lastActiveEpochMs = 200L),
+                MruEntry(spotify.packageName, lastActiveEpochMs = 100L),
+            ),
+            quickSwitchTarget = spotify,
+            leftSwitcherItems = listOf(spotify, pwaA),
+        )
+        sm.onEdgeTouchDown(
+            EdgeSide.LEFT,
+            EdgeRole.SLIDE,
+            10f,
+            1200f,
+            1200L,
+            pixel9Screen,
+            pixel9Density,
+            pwaSnap,
+            homePkgs,
+            SwitcherConfig(quickFlipEnabled = false, liveSwitchingEnabled = false),
+        )
+        assertEquals(listOf(spotify.packageName, pwaA.packageName), sm.gestureItems.map { it.packageName })
+        assertEquals(0, sm.selectedIndex)
+        assertEquals(spotify.packageName, sm.gestureItems[sm.selectedIndex].packageName)
+        assertEquals(pwaA.primaryProfileKey, sm.activeOriginForegroundApp)
+        sm.onEdgeTouchCancel()
+        assertTrue(globalActions.isEmpty())
     }
 }
