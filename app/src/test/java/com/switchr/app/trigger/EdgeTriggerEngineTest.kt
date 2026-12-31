@@ -3556,4 +3556,487 @@ class EdgeTriggerEngineTest {
             ).leftStrip.isVisible,
         )
     }
+
+    @Test
+    fun dualProfileChainsStampContinuouslyUpgradeCaseBAndSurviveLongStartingWindow() {
+        val ownPkg = "com.switchr.app"
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val dualPkg = "com.pedidosya"
+        val slackPkg = "com.slack"
+        val nonApps = setOf(WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE)
+        val homePkgs = setOf(homePkg)
+        val validPkgs = setOf(dualPkg, slackPkg, homePkg)
+        val validApps = setOf(
+            AppProfileKey(dualPkg, 0),
+            AppProfileKey(dualPkg, 10),
+            AppProfileKey(slackPkg, 0),
+            AppProfileKey(homePkg, 0),
+        )
+        val dualResolver: (String) -> Int? = { if (it == dualPkg) 10 else null }
+        val coord = ForegroundResolutionCoordinator()
+        val win758 = ObservedWindow(758, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+
+        // 1. Caso A (FrameLayout) -> intermediate FrameLayout stamps chainId -> Caso B (MainActivity) bumps epoch, keeps chainId
+        val caseA = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            758,
+            dualPkg,
+            listOf(win758),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 1_000L,
+            eventClassName = "android.widget.FrameLayout",
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = 60_000L,
+        )
+        assertTrue(caseA.requiresDualProfileDisambiguation)
+        assertTrue(caseA.isDualProfileStartingWindow)
+        assertTrue(caseA.dualProfileChainId > 0L)
+        assertEquals(10, caseA.dualProfileSecondaryUserId)
+
+        val mid = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            758,
+            dualPkg,
+            listOf(win758),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 1_200L,
+            eventClassName = "android.widget.FrameLayout",
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = 60_200L,
+        )
+        assertFalse(mid.requiresDualProfileDisambiguation)
+        assertEquals(caseA.dualProfileChainId, mid.dualProfileChainId)
+        assertEquals(caseA.dualProfileEpoch, mid.dualProfileEpoch)
+
+        // Survives > 4_000 ms (4_500 ms) while win 758 stays present
+        coord.reconcileFromObservedWindows(
+            windows = listOf(win758),
+            nowUptimeMs = 5_500L,
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            knownNonAppPackages = nonApps,
+            knownValidForegroundPackages = validPkgs,
+            knownValidForegroundApps = validApps,
+        )
+        assertTrue(coord.isDualProfileEpochActive(caseA.dualProfileEpoch))
+
+        // Caso B upgrades to MainActivity keeping chainId & startedAtWallEpochMs while incrementing epoch
+        val caseB = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            758,
+            dualPkg,
+            listOf(win758),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 5_600L,
+            eventClassName = "com.pedidosya.MainActivity",
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = 64_600L,
+        )
+        assertTrue(caseB.requiresDualProfileDisambiguation)
+        assertFalse(caseB.isDualProfileStartingWindow)
+        assertEquals(caseA.dualProfileChainId, caseB.dualProfileChainId)
+        assertTrue(caseB.dualProfileEpoch > caseA.dualProfileEpoch)
+        assertEquals(60_000L, caseB.dualProfileTransitionStartedEpochMs)
+        assertFalse(coord.isDualProfileEpochActive(caseA.dualProfileEpoch))
+        assertTrue(coord.isDualProfileEpochActive(caseB.dualProfileEpoch))
+
+        // Background resolution after switching to Slack@0 corrects win 758 without stealing Slack@0 foreground
+        val winSlack = ObservedWindow(800, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+        coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            800,
+            slackPkg,
+            listOf(winSlack, win758.copy(isActive = false)),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 5_700L,
+            eventClassName = "com.slack.Main",
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = 64_700L,
+        )
+        val bgResolved = coord.onExternalDualProfileResolved(
+            packageName = dualPkg,
+            resolvedUserId = 10,
+            nowUptimeMs = 5_750L,
+            expectedWindowId = 758,
+            expectedEpoch = caseB.dualProfileEpoch,
+            windows = listOf(winSlack, win758.copy(isActive = false)),
+        )
+        assertEquals(AppProfileKey(dualPkg, 10), bgResolved?.correctedApp)
+        assertEquals(0, bgResolved?.previousUserId)
+        assertFalse(bgResolved?.targetWindowIsActive ?: true)
+        assertEquals(AppProfileKey(slackPkg, 0), coord.state.currentForegroundApp)
+        assertEquals(AppProfileKey(dualPkg, 10), coord.peekTrackedWindowApp(758))
+
+        // reconcileFromObservedWindows when returning to 758 keeps u10 without reverting to u0
+        val backTo758 = coord.reconcileFromObservedWindows(
+            windows = listOf(win758),
+            nowUptimeMs = 6_000L,
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            knownNonAppPackages = nonApps,
+            knownValidForegroundPackages = validPkgs,
+            knownValidForegroundApps = validApps,
+        )
+        assertEquals(dualPkg, backTo758?.nextForeground)
+        assertEquals(10, backTo758?.userId)
+
+        // Windowless Caso A + pendingStartingWindowBind.withUserId stays u10 after reconcile
+        coord.clear()
+        assertFalse(coord.isDualProfileEpochActive(caseB.dualProfileEpoch))
+        val windowlessA = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            -1,
+            dualPkg,
+            emptyList(),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 10_000L,
+            eventClassName = "com.pedidosya.MainActivity",
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = 70_000L,
+        )
+        assertTrue(windowlessA.dualProfileEpoch > caseB.dualProfileEpoch)
+        val resolvedWindowless = coord.onExternalDualProfileResolved(
+            packageName = dualPkg,
+            resolvedUserId = 10,
+            nowUptimeMs = 10_150L,
+            expectedWindowId = -1,
+            expectedEpoch = windowlessA.dualProfileEpoch,
+        )
+        assertEquals(AppProfileKey(dualPkg, 10), resolvedWindowless?.correctedApp)
+        coord.reconcileFromObservedWindows(
+            windows = listOf(ObservedWindow(900, WindowKind.APPLICATION, pixel9Portrait, isActive = true)),
+            nowUptimeMs = 10_200L,
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            knownNonAppPackages = nonApps,
+            knownValidForegroundPackages = validPkgs,
+            knownValidForegroundApps = validApps,
+        )
+        assertEquals(AppProfileKey(dualPkg, 10), coord.peekTrackedWindowApp(900))
+        assertEquals(AppProfileKey(dualPkg, 10), coord.state.currentForegroundApp)
+    }
+
+    @Test
+    fun dualProfileMultiWindowIsolationSplitScreenTaintedLaunchAndSibling4b() {
+        val ownPkg = "com.switchr.app"
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val dualPkg = "com.pedidosya"
+        val nonApps = setOf(WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE)
+        val homePkgs = setOf(homePkg)
+        val validPkgs = setOf(dualPkg, homePkg)
+        val validApps = setOf(
+            AppProfileKey(dualPkg, 0),
+            AppProfileKey(dualPkg, 10),
+            AppProfileKey(homePkg, 0),
+        )
+        val dualResolver: (String) -> Int? = { if (it == dualPkg) 10 else null }
+        val topHalf = ScreenRect(0, 0, 1080, 1200)
+        val botHalf = ScreenRect(0, 1224, 1080, 2424)
+        val win758 = ObservedWindow(758, WindowKind.APPLICATION, topHalf, isActive = true)
+        val win790 = ObservedWindow(790, WindowKind.APPLICATION, botHalf, isActive = false)
+
+        // 1. pkg@u10 (758) -> pkg@u0 (790) resolves 790 to 0 while popup -1 & stacked dialog >=50% inherit 10
+        val coord = ForegroundResolutionCoordinator()
+        coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            758,
+            dualPkg,
+            listOf(win758),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 1_000L,
+            eventClassName = "com.pedidosya.MainActivity",
+            eventUserId = 10,
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = 50_000L,
+        )
+        val popup = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            -1,
+            dualPkg,
+            listOf(win758),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 1_100L,
+            eventClassName = "android.app.Dialog",
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = 50_100L,
+        )
+        assertEquals(10, popup.userId)
+        assertFalse(popup.requiresDualProfileDisambiguation)
+
+        val stackedDialog = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            760,
+            dualPkg,
+            listOf(win758, ObservedWindow(760, WindowKind.APPLICATION, ScreenRect(100, 100, 980, 1100), isActive = true)),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 1_200L,
+            eventClassName = "android.app.Dialog",
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = 50_200L,
+        )
+        assertEquals(10, stackedDialog.userId)
+        assertFalse(stackedDialog.requiresDualProfileDisambiguation)
+
+        val fresh790 = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            790,
+            dualPkg,
+            listOf(win758.copy(isActive = false), win790.copy(isActive = true)),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 1_300L,
+            eventClassName = "com.pedidosya.MainActivity",
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = 50_300L,
+        )
+        assertEquals(0, fresh790.userId)
+        assertTrue(fresh790.requiresDualProfileDisambiguation)
+
+        // Fullscreen FrameLayout starting window covering previous pkg@u10 must NOT inherit u10
+        coord.clear()
+        val fsPrev757 = ObservedWindow(757, WindowKind.APPLICATION, pixel9Portrait, isActive = false)
+        val fsNew795 = ObservedWindow(795, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+        coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            757,
+            dualPkg,
+            listOf(fsPrev757.copy(isActive = true)),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 1_400L,
+            eventClassName = "com.pedidosya.MainActivity",
+            eventUserId = 10,
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = 51_000L,
+        )
+        val fsStarting795 = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            795,
+            dualPkg,
+            listOf(fsPrev757, fsNew795),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 1_500L,
+            eventClassName = "android.widget.FrameLayout",
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = 51_100L,
+        )
+        assertEquals(0, fsStarting795.userId)
+        assertTrue(fsStarting795.requiresDualProfileDisambiguation)
+        assertTrue(fsStarting795.isDualProfileStartingWindow)
+        assertTrue(fsStarting795.dualProfileChainId > 0L)
+
+        // 2. Split-Screen pkg@u0 (758) + pkg@u10 (790) with user touching 758 before 790 resolves (UsageStats & 4B)
+        coord.clear()
+        coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            758,
+            dualPkg,
+            listOf(win758),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 2_000L,
+            eventClassName = "com.pedidosya.MainActivity",
+            eventUserId = 0,
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = 60_000L,
+        )
+        val split790 = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            790,
+            dualPkg,
+            listOf(win758, win790),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 2_100L,
+            eventClassName = "com.pedidosya.MainActivity",
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = 60_100L,
+        )
+        val inactiveRes = coord.onExternalDualProfileResolved(
+            packageName = dualPkg,
+            resolvedUserId = 10,
+            nowUptimeMs = 2_250L,
+            expectedWindowId = 790,
+            expectedEpoch = split790.dualProfileEpoch,
+            windows = listOf(win758, win790),
+        )
+        assertEquals(AppProfileKey(dualPkg, 10), inactiveRes?.correctedApp)
+        assertFalse(inactiveRes?.targetWindowIsActive ?: true)
+        assertEquals(0, coord.state.currentForegroundUserId)
+        assertEquals(AppProfileKey(dualPkg, 0), coord.peekTrackedWindowApp(758))
+        assertEquals(AppProfileKey(dualPkg, 10), coord.peekTrackedWindowApp(790))
+
+        // Same Split-Screen check for 4B + sibling N(758) starting window + M(790) resolved first
+        coord.clear()
+        coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            758,
+            dualPkg,
+            listOf(win758),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 3_000L,
+            eventClassName = "android.widget.FrameLayout",
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = 70_000L,
+        )
+        val siblingM = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            790,
+            dualPkg,
+            listOf(win758.copy(isActive = false), win790.copy(isActive = true)),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 3_100L,
+            eventClassName = "com.pedidosya.MainActivity",
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = 70_100L,
+        )
+        val mRes = coord.onExternalDualProfileResolved(
+            packageName = dualPkg,
+            resolvedUserId = 10,
+            nowUptimeMs = 3_250L,
+            expectedWindowId = 790,
+            expectedEpoch = siblingM.dualProfileEpoch,
+            windows = listOf(win758.copy(isActive = false), win790.copy(isActive = true)),
+        )
+        assertEquals(AppProfileKey(dualPkg, 10), mRes?.correctedApp)
+        val privN = coord.onPrivilegedTopTaskObserved(
+            topPackageName = dualPkg,
+            topUserId = 10,
+            isVisible = true,
+            nowUptimeMs = 3_300L,
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            observedWindows = listOf(win758.copy(isActive = false), win790.copy(isActive = true)),
+        )
+        assertEquals(AppProfileKey(dualPkg, 10), privN.correctedWorkProfileApp)
+        assertEquals(0, privN.correctedPreviousUserId)
+        assertEquals(0L, privN.confirmedChainId)
+        assertFalse(privN.targetWindowIsActive)
+
+        // 3. Tainted by later same-pkg proven launch degrades starting window (null) and real activity (provisionalUserId)
+        coord.clear()
+        val taintedStart = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            758,
+            dualPkg,
+            listOf(win758),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 4_000L,
+            eventClassName = "android.widget.FrameLayout",
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = 80_000L,
+        )
+        coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            790,
+            dualPkg,
+            listOf(win758.copy(isActive = false), win790.copy(isActive = true)),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 4_100L,
+            eventClassName = "com.pedidosya.MainActivity",
+            eventUserId = 0,
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = 80_100L,
+        )
+        assertNull(
+            coord.onExternalDualProfileResolved(
+                packageName = dualPkg,
+                resolvedUserId = 0,
+                nowUptimeMs = 4_200L,
+                expectedWindowId = 758,
+                expectedEpoch = taintedStart.dualProfileEpoch,
+                windows = listOf(win758.copy(isActive = false), win790.copy(isActive = true)),
+            ),
+        )
+        val taintedReal = coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            758,
+            dualPkg,
+            listOf(win758, win790),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 4_300L,
+            eventClassName = "com.pedidosya.MainActivity",
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = 80_300L,
+        )
+        val taintedOut = coord.onExternalDualProfileResolved(
+            packageName = dualPkg,
+            resolvedUserId = 10,
+            nowUptimeMs = 4_450L,
+            expectedWindowId = 758,
+            expectedEpoch = taintedReal.dualProfileEpoch,
+            windows = listOf(win758, win790),
+        )
+        assertNull(taintedOut?.correctedApp)
+        assertEquals(0, taintedOut?.resolvedUserId)
+        assertEquals(taintedReal.dualProfileChainId, taintedOut?.confirmedChainId)
+    }
 }

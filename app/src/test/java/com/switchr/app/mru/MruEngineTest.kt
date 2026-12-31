@@ -2472,4 +2472,605 @@ class MruEngineTest {
         assertEquals(listOf(slackWork), hostHydrated.mruHistory.map { it.profileKey })
         hydrateHostEngine.close()
     }
+
+    private class FakeLifecycleUsageStatsGateway(
+        var permissionState: UsageStatsPermissionState = UsageStatsPermissionState.GRANTED,
+        var onQuery: (beginEpochMs: Long, endEpochMs: Long) -> List<UsageLifecycleEvent> = { _, _ -> emptyList() },
+    ) : UsageStatsGateway {
+        val queriedRanges = ArrayList<Pair<Long, Long>>()
+
+        override fun checkPermission(): UsageStatsPermissionState = permissionState
+
+        override fun queryResumeEvents(beginEpochMs: Long, endEpochMs: Long): List<UsageResumeEvent> = emptyList()
+
+        override fun queryLifecycleEvents(beginEpochMs: Long, endEpochMs: Long): List<UsageLifecycleEvent> {
+            queriedRanges += beginEpochMs to endEpochMs
+            return onQuery(beginEpochMs, endEpochMs)
+        }
+    }
+
+    @Test
+    fun windowStateEventSignalValidatesProvisionalChainIdAndCopies() {
+        val base = WindowStateEventSignal(
+            eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            eventWindowId = 758,
+            eventPackageName = "com.pedidosya",
+            capturedAtEpochMs = 60_000L,
+            eventUserId = 0,
+            provisionalChainId = 42L,
+        )
+        assertEquals(42L, base.provisionalChainId)
+        assertEquals(base, base.copy())
+        assertEquals(base.hashCode(), base.copy().hashCode())
+        assertTrue(base.toString().contains("provisionalChainId=42"))
+        assertEquals(0L, base.copy(provisionalChainId = 0L).provisionalChainId)
+        assertThrowsIllegalArgument("negative provisionalChainId") {
+            WindowStateEventSignal(
+                eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                eventWindowId = 758,
+                eventPackageName = "com.pedidosya",
+                capturedAtEpochMs = 60_000L,
+                provisionalChainId = -1L,
+            )
+        }
+    }
+
+    @Test
+    fun dualProfileUsageStatsAttributionAndFailClosedGuards() = runTest {
+        val ownPkg = "com.switchr.app"
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val dualPkg = "com.pedidosya"
+        val slackPkg = "com.slack"
+        val workOnlyPkg = "com.work.only"
+        val triPkg = "com.tri.profile"
+        val webApkPkg = "org.chromium.webapk.a1234567890"
+        val chromePkg = WebApkIdentityResolver.CHROME_PACKAGE
+
+        val catalog = CatalogSnapshot.fromKeyedApps(
+            mapOf(
+                AppProfileKey(dualPkg, 0) to LaunchableAppInfo(dualPkg, "$dualPkg.MainActivity", "PedidosYa", 0, false),
+                AppProfileKey(dualPkg, 10) to LaunchableAppInfo(dualPkg, "$dualPkg.MainActivity", "PedidosYa Work", 10, true),
+                AppProfileKey(slackPkg, 0) to LaunchableAppInfo(slackPkg, "$slackPkg.Main", "Slack", 0, false),
+                AppProfileKey(workOnlyPkg, 10) to LaunchableAppInfo(workOnlyPkg, "$workOnlyPkg.Main", "WorkA", 10, true),
+                AppProfileKey(triPkg, 0) to LaunchableAppInfo(triPkg, "$triPkg.Main", "Tri0", 0, false),
+                AppProfileKey(triPkg, 10) to LaunchableAppInfo(triPkg, "$triPkg.Main", "Tri10", 10, true),
+                AppProfileKey(triPkg, 11) to LaunchableAppInfo(triPkg, "$triPkg.Main", "Tri11", 11, true),
+                AppProfileKey(webApkPkg, 0) to LaunchableAppInfo(webApkPkg, "H2OOpaqueMainActivity", "PWA", 0, false),
+                AppProfileKey(chromePkg, 0) to LaunchableAppInfo(chromePkg, "org.chromium.chrome.browser.ChromeTabbedActivity", "Chrome", 0, false),
+                AppProfileKey(chromePkg, 10) to LaunchableAppInfo(chromePkg, "org.chromium.chrome.browser.ChromeTabbedActivity", "Chrome W", 10, true),
+                AppProfileKey(HostedAppIdentityResolver.GEMINI_STUB_PACKAGE, 0) to
+                    LaunchableAppInfo(HostedAppIdentityResolver.GEMINI_STUB_PACKAGE, "GeminiAct", "Gemini", 0, false),
+                AppProfileKey(HostedAppIdentityResolver.GEMINI_STUB_PACKAGE, 10) to
+                    LaunchableAppInfo(HostedAppIdentityResolver.GEMINI_STUB_PACKAGE, "GeminiAct", "Gemini W", 10, true),
+                AppProfileKey(HostedAppIdentityResolver.WALLET_STUB_PACKAGE, 0) to
+                    LaunchableAppInfo(HostedAppIdentityResolver.WALLET_STUB_PACKAGE, "WalletAct", "Wallet", 0, false),
+                AppProfileKey(HostedAppIdentityResolver.WALLET_STUB_PACKAGE, 10) to
+                    LaunchableAppInfo(HostedAppIdentityResolver.WALLET_STUB_PACKAGE, "WalletAct", "Wallet W", 10, true),
+            ),
+        )
+
+        var nowMs = 10_000L
+        val gateway = FakeLifecycleUsageStatsGateway()
+        val engine = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(catalog),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(setOf(homePkg)),
+            usageStatsGateway = gateway,
+            persistence = FakePersistenceStore(),
+            clock = MruClock { nowMs },
+            engineScope = backgroundScope,
+        )
+        engine.hydrate()
+
+        // 1. u0 warm resume -> 0
+        nowMs = 10_150L
+        gateway.queriedRanges.clear()
+        gateway.onQuery = { _, _ ->
+            listOf(
+                UsageLifecycleEvent(slackPkg, "$slackPkg.Main", UsageLifecycleEventKind.ACTIVITY_PAUSED, 9_900L),
+                UsageLifecycleEvent(dualPkg, "$dualPkg.MainActivity", UsageLifecycleEventKind.ACTIVITY_RESUMED, 10_020L),
+            )
+        }
+        assertEquals(
+            0,
+            engine.resolveDualProfileUserIdFromUsageStats(
+                packageName = dualPkg,
+                secondaryUserId = 10,
+                transitionStartedEpochMs = 10_000L,
+                prevForegroundApp = AppProfileKey(slackPkg, 0),
+            ),
+        )
+        assertEquals(1, gateway.queriedRanges.size)
+
+        // 2. LoginActivity STOPPED after MainActivity RESUMED in u0 keeps u0
+        gateway.onQuery = { _, _ ->
+            listOf(
+                UsageLifecycleEvent(dualPkg, "$dualPkg.MainActivity", UsageLifecycleEventKind.ACTIVITY_RESUMED, 10_020L),
+                UsageLifecycleEvent(dualPkg, "$dualPkg.LoginActivity", UsageLifecycleEventKind.ACTIVITY_STOPPED, 10_060L),
+            )
+        }
+        assertEquals(
+            0,
+            engine.resolveDualProfileUserIdFromUsageStats(
+                packageName = dualPkg,
+                secondaryUserId = 10,
+                transitionStartedEpochMs = 10_000L,
+                prevForegroundApp = AppProfileKey(slackPkg, 0),
+            ),
+        )
+
+        // 3. Work A (u10) -> Dual B (u10) after 3h without u0 events triggers 15 min -> 24 h fallback
+        val threeHoursAgo = 10_000L
+        nowMs = threeHoursAgo + 3L * 60L * 60L * 1_000L
+        val transitionStart = nowMs - 150L
+        gateway.queriedRanges.clear()
+        gateway.onQuery = { beginMs, _ ->
+            if (transitionStart - beginMs <= MruEngine.DUAL_PROFILE_FAST_LOOKBACK_MS) {
+                emptyList()
+            } else {
+                listOf(UsageLifecycleEvent(slackPkg, "$slackPkg.Main", UsageLifecycleEventKind.ACTIVITY_PAUSED, threeHoursAgo))
+            }
+        }
+        assertEquals(
+            10,
+            engine.resolveDualProfileUserIdFromUsageStats(
+                packageName = dualPkg,
+                secondaryUserId = 10,
+                transitionStartedEpochMs = transitionStart,
+                prevForegroundApp = AppProfileKey(workOnlyPkg, 10),
+            ),
+        )
+        assertEquals(2, gateway.queriedRanges.size)
+
+        // 4. pkg@u0 -> pkg@u10 (Split-Screen personalAlreadyMappedOnOtherWindow = true AND sequential PAUSED)
+        gateway.onQuery = { _, _ ->
+            listOf(UsageLifecycleEvent(dualPkg, "$dualPkg.MainActivity", UsageLifecycleEventKind.ACTIVITY_RESUMED, transitionStart - 30_000L))
+        }
+        assertEquals(
+            10,
+            engine.resolveDualProfileUserIdFromUsageStats(
+                packageName = dualPkg,
+                secondaryUserId = 10,
+                transitionStartedEpochMs = transitionStart,
+                isSplitScreenActive = true,
+                personalAlreadyMappedOnOtherWindow = true,
+                prevForegroundApp = AppProfileKey(dualPkg, 0),
+            ),
+        )
+        gateway.onQuery = { _, _ ->
+            listOf(
+                UsageLifecycleEvent(dualPkg, "$dualPkg.MainActivity", UsageLifecycleEventKind.ACTIVITY_RESUMED, transitionStart - 30_000L),
+                UsageLifecycleEvent(dualPkg, "$dualPkg.MainActivity", UsageLifecycleEventKind.ACTIVITY_PAUSED, transitionStart - 20L),
+            )
+        }
+        assertEquals(
+            10,
+            engine.resolveDualProfileUserIdFromUsageStats(
+                packageName = dualPkg,
+                secondaryUserId = 10,
+                transitionStartedEpochMs = transitionStart,
+                prevForegroundApp = AppProfileKey(dualPkg, 0),
+            ),
+        )
+
+        // 5. u0 crashed 30 min ago without PAUSED before Work A (u10) -> Dual B (u10) returns 10
+        val thirtyMinAgo = nowMs - 30L * 60L * 1_000L
+        gateway.onQuery = { beginMs, _ ->
+            if (transitionStart - beginMs <= MruEngine.DUAL_PROFILE_FAST_LOOKBACK_MS) {
+                emptyList()
+            } else {
+                listOf(UsageLifecycleEvent(dualPkg, "$dualPkg.MainActivity", UsageLifecycleEventKind.ACTIVITY_RESUMED, thirtyMinAgo))
+            }
+        }
+        assertEquals(
+            10,
+            engine.resolveDualProfileUserIdFromUsageStats(
+                packageName = dualPkg,
+                secondaryUserId = 10,
+                transitionStartedEpochMs = transitionStart,
+                prevForegroundApp = AppProfileKey(workOnlyPkg, 10),
+            ),
+        )
+
+        // 6. Fail-closed: DENIED, UNAVAILABLE, 0 events, future/backward skew, >60s jump, >1 secondary profile, WebAPK
+        gateway.permissionState = UsageStatsPermissionState.DENIED
+        assertNull(engine.resolveDualProfileUserIdFromUsageStats(dualPkg, 10, transitionStart))
+        gateway.permissionState = UsageStatsPermissionState.UNAVAILABLE
+        assertNull(engine.resolveDualProfileUserIdFromUsageStats(dualPkg, 10, transitionStart))
+        gateway.permissionState = UsageStatsPermissionState.GRANTED
+        gateway.onQuery = { _, _ -> emptyList() }
+        assertNull(engine.resolveDualProfileUserIdFromUsageStats(dualPkg, 10, transitionStart))
+        gateway.onQuery = { _, _ ->
+            listOf(UsageLifecycleEvent(slackPkg, "$slackPkg.Main", UsageLifecycleEventKind.ACTIVITY_RESUMED, nowMs + 6_000L))
+        }
+        assertNull(engine.resolveDualProfileUserIdFromUsageStats(dualPkg, 10, transitionStart))
+        gateway.onQuery = { _, _ ->
+            listOf(UsageLifecycleEvent(slackPkg, "$slackPkg.Main", UsageLifecycleEventKind.ACTIVITY_RESUMED, transitionStart - 500L))
+        }
+        assertNull(engine.resolveDualProfileUserIdFromUsageStats(dualPkg, 10, nowMs + 6_000L))
+        assertNull(engine.resolveDualProfileUserIdFromUsageStats(dualPkg, 10, nowMs - 61_000L))
+        assertNull(engine.resolveDualProfileUserIdFromUsageStats(triPkg, 10, transitionStart))
+        assertNull(engine.resolveDualProfileUserIdFromUsageStats(webApkPkg, 10, transitionStart))
+
+        // 7. Hosted apps (Gemini in GSA, Wallet in GMS), unclassified GSA fail-closed, Chrome WebAPK host excluded
+        gateway.onQuery = { _, _ ->
+            listOf(
+                UsageLifecycleEvent(
+                    HostedAppIdentityResolver.GSA_PACKAGE,
+                    "com.google.android.apps.search.assistant.surfaces.voice.robin.RobinActivity",
+                    UsageLifecycleEventKind.ACTIVITY_RESUMED,
+                    transitionStart + 20L,
+                ),
+            )
+        }
+        assertEquals(
+            0,
+            engine.resolveDualProfileUserIdFromUsageStats(
+                HostedAppIdentityResolver.GEMINI_STUB_PACKAGE,
+                10,
+                transitionStart,
+                prevForegroundApp = AppProfileKey(slackPkg, 0),
+            ),
+        )
+        gateway.onQuery = { _, _ ->
+            listOf(
+                UsageLifecycleEvent(
+                    HostedAppIdentityResolver.GSA_PACKAGE,
+                    "com.google.android.apps.search.someinternal.InternalActivity",
+                    UsageLifecycleEventKind.ACTIVITY_RESUMED,
+                    transitionStart + 10L,
+                ),
+            )
+        }
+        assertEquals(
+            0,
+            engine.resolveDualProfileUserIdFromUsageStats(
+                HostedAppIdentityResolver.GEMINI_STUB_PACKAGE,
+                10,
+                transitionStart,
+                prevForegroundApp = AppProfileKey(workOnlyPkg, 10),
+            ),
+        )
+        gateway.onQuery = { _, _ ->
+            listOf(
+                UsageLifecycleEvent(
+                    HostedAppIdentityResolver.GMS_PACKAGE,
+                    "com.google.android.gms.pay.main.PayActivity",
+                    UsageLifecycleEventKind.ACTIVITY_RESUMED,
+                    transitionStart + 20L,
+                ),
+            )
+        }
+        assertEquals(
+            0,
+            engine.resolveDualProfileUserIdFromUsageStats(
+                HostedAppIdentityResolver.WALLET_STUB_PACKAGE,
+                10,
+                transitionStart,
+                prevForegroundApp = AppProfileKey(slackPkg, 0),
+            ),
+        )
+        gateway.onQuery = { _, _ ->
+            listOf(
+                UsageLifecycleEvent(
+                    HostedAppIdentityResolver.GMS_PACKAGE,
+                    "com.google.android.gms.pay.main.PayActivity",
+                    UsageLifecycleEventKind.ACTIVITY_RESUMED,
+                    transitionStart - 10_000L,
+                ),
+                UsageLifecycleEvent(
+                    HostedAppIdentityResolver.GMS_PACKAGE,
+                    "com.google.android.gms.pay.main.PayActivity",
+                    UsageLifecycleEventKind.ACTIVITY_PAUSED,
+                    transitionStart - 50L,
+                ),
+            )
+        }
+        assertEquals(
+            10,
+            engine.resolveDualProfileUserIdFromUsageStats(
+                HostedAppIdentityResolver.WALLET_STUB_PACKAGE,
+                10,
+                transitionStart,
+                prevForegroundApp = AppProfileKey(workOnlyPkg, 10),
+            ),
+        )
+        // Chrome WebAPK host event counts as healthy without polluting Chrome u0
+        gateway.onQuery = { _, _ ->
+            listOf(
+                UsageLifecycleEvent(
+                    chromePkg,
+                    "org.chromium.chrome.browser.webapps.SameTaskWebApkActivity",
+                    UsageLifecycleEventKind.ACTIVITY_RESUMED,
+                    transitionStart + 20L,
+                ),
+            )
+        }
+        assertEquals(
+            10,
+            engine.resolveDualProfileUserIdFromUsageStats(
+                chromePkg,
+                10,
+                transitionStart,
+                prevForegroundApp = AppProfileKey(workOnlyPkg, 10),
+            ),
+        )
+        engine.close()
+    }
+
+    @Test
+    fun provisionalChainBackupsResistChain0RaceLateEventAndSiblingChains() = runTest {
+        val ownPkg = "com.switchr.app"
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val pkg = "com.pedidosya"
+        val slackPkg = "com.slack"
+        val catalog = CatalogSnapshot.fromKeyedApps(
+            mapOf(
+                AppProfileKey(pkg, 0) to LaunchableAppInfo(pkg, "$pkg.Main0", "PedidosYa", 0, false),
+                AppProfileKey(pkg, 10) to LaunchableAppInfo(pkg, "$pkg.Main10", "PedidosYa W", 10, true),
+                AppProfileKey(slackPkg, 0) to LaunchableAppInfo(slackPkg, "$slackPkg.Main", "Slack", 0, false),
+            ),
+        )
+
+        // (R2-1a) Split-Screen chain=0 of same package must NOT erase chain N's backup
+        val storeA = FakePersistenceStore(
+            MruPersistedState(mruEntries = listOf(MruEntry(pkg, "$pkg.Main0", 50_000L, 0))),
+        )
+        var nowA = 60_000L
+        val engA = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(catalog),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(setOf(homePkg)),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = storeA,
+            clock = MruClock { nowA },
+            engineScope = backgroundScope,
+        )
+        engA.hydrate()
+        engA.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 790, pkg, eventUserId = 0, provisionalChainId = 1L)
+        assertEquals(0, storeA.writeMruCount)
+        nowA = 60_500L
+        engA.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 758, pkg, eventUserId = 0, provisionalChainId = 0L)
+        engA.correctProvisionalProfileAttribution(pkg, fromUserId = 0, toUserId = 10, chainId = 1L, capturedAtEpochMs = 60_800L, updateCurrentForeground = false)
+        assertEquals(
+            setOf(AppProfileKey(pkg, 10), AppProfileKey(pkg, 0)),
+            engA.state.value.mruHistory.map { it.profileKey }.toSet(),
+        )
+        assertEquals(60_500L, engA.state.value.mruHistory.first { it.userId == 0 }.lastActiveEpochMs)
+        engA.close()
+
+        // (R2-1b / R3) Late Event(pkg, u0, chain=N, ts=62_000) after correction rewrites to u10 and chain=0
+        val storeB = FakePersistenceStore()
+        val engB = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(catalog),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(setOf(homePkg)),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = storeB,
+            clock = MruClock { 60_000L },
+            engineScope = backgroundScope,
+        )
+        engB.hydrate()
+        engB.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 758, pkg, capturedAtEpochMs = 60_000L, eventUserId = 0, provisionalChainId = 7L)
+        engB.correctProvisionalProfileAttribution(pkg, 0, 10, chainId = 7L, capturedAtEpochMs = 60_500L, updateCurrentForeground = true)
+        engB.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 758, pkg, eventClassName = "NewAct", capturedAtEpochMs = 62_000L, eventUserId = 0, provisionalChainId = 7L)
+        assertEquals(listOf(AppProfileKey(pkg, 10)), engB.state.value.mruHistory.map { it.profileKey })
+        assertEquals(62_000L, engB.state.value.mruHistory.first().lastActiveEpochMs)
+        assertEquals(10, engB.state.value.currentExternalForegroundUserId)
+        engB.close()
+
+        // (R2-2 / R3) Sibling chains N(60_000) -> M(61_000): (i) M resolves u10 before N, (ii) N before M, (iii) confirm guard, + Split-Screen confirm u0
+        for (order in listOf("M_first_prior", "N_first_prior", "M_first_no_prior", "confirm_mismatch_guard")) {
+            val initial = if (order == "M_first_no_prior") {
+                emptyList()
+            } else {
+                listOf(MruEntry(pkg, "$pkg.Main0", 50_000L, 0))
+            }
+            val eng = MruEngine(
+                ownPackageName = ownPkg,
+                catalog = FakeCatalog(catalog),
+                imeResolver = FakeImeResolver(),
+                homeResolver = FakeHomeResolver(setOf(homePkg)),
+                usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+                persistence = FakePersistenceStore(MruPersistedState(mruEntries = initial)),
+                clock = MruClock { 60_000L },
+                engineScope = backgroundScope,
+            )
+            eng.hydrate()
+            eng.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 758, pkg, capturedAtEpochMs = 60_000L, eventUserId = 0, provisionalChainId = 10L)
+            eng.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 790, pkg, capturedAtEpochMs = 61_000L, eventUserId = 0, provisionalChainId = 11L)
+            when (order) {
+                "M_first_prior", "M_first_no_prior" -> {
+                    eng.correctProvisionalProfileAttribution(pkg, 0, 10, chainId = 11L, capturedAtEpochMs = 61_200L, updateCurrentForeground = true)
+                    eng.correctProvisionalProfileAttribution(pkg, 0, 10, chainId = 10L, capturedAtEpochMs = 61_500L, updateCurrentForeground = false)
+                }
+                "N_first_prior" -> {
+                    eng.correctProvisionalProfileAttribution(pkg, 0, 10, chainId = 10L, capturedAtEpochMs = 61_200L, updateCurrentForeground = false)
+                    eng.correctProvisionalProfileAttribution(pkg, 0, 10, chainId = 11L, capturedAtEpochMs = 61_500L, updateCurrentForeground = true)
+                }
+                "confirm_mismatch_guard" -> {
+                    eng.correctProvisionalProfileAttribution(pkg, 0, 10, chainId = 11L, capturedAtEpochMs = 61_200L, updateCurrentForeground = true)
+                    eng.confirmProvisionalProfileAttribution(chainId = 10L, resolvedUserId = 10, capturedAtEpochMs = 61_500L)
+                }
+            }
+            val u0Entry = eng.state.value.mruHistory.firstOrNull { it.profileKey == AppProfileKey(pkg, 0) }
+            if (order == "M_first_no_prior") {
+                assertNull("no ghost u0 for $order", u0Entry)
+            } else {
+                assertEquals("prior u0 restored for $order", 50_000L, u0Entry?.lastActiveEpochMs)
+            }
+            assertTrue(eng.state.value.mruHistory.any { it.profileKey == AppProfileKey(pkg, 10) })
+            eng.close()
+        }
+
+        // Legitimate Split-Screen: N -> u10, then M confirms resolvedUserId = 0 -> M re-inserts (pkg, 0, 61_000)
+        val engSplit = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(catalog),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(setOf(homePkg)),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = FakePersistenceStore(),
+            clock = MruClock { 60_000L },
+            engineScope = backgroundScope,
+        )
+        engSplit.hydrate()
+        engSplit.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 758, pkg, capturedAtEpochMs = 60_000L, eventUserId = 0, provisionalChainId = 20L)
+        engSplit.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 790, pkg, capturedAtEpochMs = 61_000L, eventUserId = 0, provisionalChainId = 21L)
+        engSplit.correctProvisionalProfileAttribution(pkg, 0, 10, chainId = 20L, capturedAtEpochMs = 61_200L, updateCurrentForeground = false)
+        engSplit.confirmProvisionalProfileAttribution(chainId = 21L, resolvedUserId = 0, capturedAtEpochMs = 61_300L)
+        assertEquals(61_000L, engSplit.state.value.mruHistory.first { it.profileKey == AppProfileKey(pkg, 0) }.lastActiveEpochMs)
+        assertTrue(engSplit.state.value.mruHistory.any { it.profileKey == AppProfileKey(pkg, 10) })
+        engSplit.close()
+    }
+
+    @Test
+    fun provisionalDeferredPersistenceEarlyExitFullHistoryTruncationAndIoFailure() = runTest {
+        val ownPkg = "com.switchr.app"
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val pkg = "com.pedidosya"
+        val slackPkg = "com.slack"
+        val extraPkgs = (1..31).map { "com.extra.app$it" }
+        val catalogMap = LinkedHashMap<AppProfileKey, LaunchableAppInfo>().apply {
+            put(AppProfileKey(pkg, 0), LaunchableAppInfo(pkg, "$pkg.Main0", "PedidosYa", 0, false))
+            put(AppProfileKey(pkg, 10), LaunchableAppInfo(pkg, "$pkg.Main10", "PedidosYa W", 10, true))
+            put(AppProfileKey(slackPkg, 0), LaunchableAppInfo(slackPkg, "$slackPkg.Main", "Slack", 0, false))
+            for (p in extraPkgs) {
+                put(AppProfileKey(p, 0), LaunchableAppInfo(p, "$p.Main", p, 0, false))
+            }
+        }
+        val catalog = CatalogSnapshot.fromKeyedApps(catalogMap)
+
+        // 1. Deferred persistence & early exit to Slack and Home preserves Slack/Home foreground
+        val store = FakePersistenceStore()
+        val eng = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(catalog),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(setOf(homePkg)),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = store,
+            clock = MruClock { 70_000L },
+            engineScope = backgroundScope,
+        )
+        eng.hydrate()
+        val writesBeforeProv = store.writeMruCount
+        eng.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 758, pkg, capturedAtEpochMs = 70_000L, eventUserId = 0, provisionalChainId = 30L)
+        assertEquals(writesBeforeProv, store.writeMruCount)
+        eng.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 800, slackPkg, capturedAtEpochMs = 70_060L, eventUserId = 0, provisionalChainId = 0L)
+        eng.correctProvisionalProfileAttribution(pkg, 0, 10, chainId = 30L, capturedAtEpochMs = 70_150L, updateCurrentForeground = true)
+        assertEquals(slackPkg, eng.state.value.currentExternalForegroundPackage)
+        assertEquals(AppProfileKey(slackPkg, 0), eng.state.value.mruHistory.first().profileKey)
+        assertEquals(AppProfileKey(pkg, 10), eng.state.value.mruHistory[1].profileKey)
+        // Same-millisecond tie: background correction of provisional app must NOT jump ahead of newer Slack@0
+        eng.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 758, pkg, capturedAtEpochMs = 70_500L, eventUserId = 0, provisionalChainId = 32L)
+        eng.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 800, slackPkg, capturedAtEpochMs = 70_500L, eventUserId = 0, provisionalChainId = 0L)
+        eng.correctProvisionalProfileAttribution(pkg, 0, 10, chainId = 32L, capturedAtEpochMs = 70_650L, updateCurrentForeground = false)
+        assertEquals(slackPkg, eng.state.value.currentExternalForegroundPackage)
+        assertEquals(AppProfileKey(slackPkg, 0), eng.state.value.mruHistory.first().profileKey)
+        assertEquals(AppProfileKey(pkg, 10), eng.state.value.mruHistory[1].profileKey)
+        eng.recordHomeForeground(homePkg)
+        eng.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 758, pkg, capturedAtEpochMs = 71_000L, eventUserId = 0, provisionalChainId = 31L)
+        eng.recordHomeForeground(homePkg)
+        eng.correctProvisionalProfileAttribution(pkg, 0, 10, chainId = 31L, capturedAtEpochMs = 71_150L, updateCurrentForeground = true)
+        assertEquals(homePkg, eng.state.value.currentExternalForegroundPackage)
+        eng.close()
+
+        // 2. Full 32-item truncation: priorFromEntry at #2 preserved vs at #32 evicted to #33
+        val fullAtRank2 = buildList {
+            add(MruEntry(extraPkgs[0], "${extraPkgs[0]}.Main", 32_000L, 0))
+            add(MruEntry(pkg, "$pkg.Main0", 31_000L, 0))
+            for (i in 1..30) {
+                add(MruEntry(extraPkgs[i], "${extraPkgs[i]}.Main", (31 - i) * 1_000L, 0))
+            }
+        }
+        val engRank2 = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(catalog),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(setOf(homePkg)),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = FakePersistenceStore(MruPersistedState(mruEntries = fullAtRank2)),
+            clock = MruClock { 90_000L },
+            engineScope = backgroundScope,
+        )
+        engRank2.hydrate()
+        engRank2.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 758, pkg, capturedAtEpochMs = 90_000L, eventUserId = 0, provisionalChainId = 40L)
+        engRank2.correctProvisionalProfileAttribution(pkg, 0, 10, chainId = 40L, capturedAtEpochMs = 90_150L)
+        assertEquals(32, engRank2.state.value.mruHistory.size)
+        assertTrue(engRank2.state.value.mruHistory.any { it.profileKey == AppProfileKey(pkg, 0) })
+        assertFalse(engRank2.state.value.mruHistory.any { it.profileKey == AppProfileKey(extraPkgs[30], 0) })
+        engRank2.close()
+
+        val fullAtRank32 = buildList {
+            for (i in 0..30) {
+                add(MruEntry(extraPkgs[i], "${extraPkgs[i]}.Main", (32 - i) * 1_000L, 0))
+            }
+            add(MruEntry(pkg, "$pkg.Main0", 1_000L, 0))
+        }
+        val engRank32 = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(catalog),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(setOf(homePkg)),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = FakePersistenceStore(MruPersistedState(mruEntries = fullAtRank32)),
+            clock = MruClock { 90_000L },
+            engineScope = backgroundScope,
+        )
+        engRank32.hydrate()
+        engRank32.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 758, pkg, capturedAtEpochMs = 90_000L, eventUserId = 0, provisionalChainId = 41L)
+        engRank32.correctProvisionalProfileAttribution(pkg, 0, 10, chainId = 41L, capturedAtEpochMs = 90_150L)
+        assertEquals(32, engRank32.state.value.mruHistory.size)
+        assertFalse(engRank32.state.value.mruHistory.any { it.profileKey == AppProfileKey(pkg, 0) })
+        assertTrue(engRank32.state.value.mruHistory.any { it.profileKey == AppProfileKey(pkg, 10) })
+        engRank32.close()
+
+        // 3. IOException marks isPersistenceDegraded = true without crashing
+        val ioStore = FakePersistenceStore()
+        val engIo = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(catalog),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(setOf(homePkg)),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = ioStore,
+            clock = MruClock { 95_000L },
+            engineScope = backgroundScope,
+        )
+        engIo.hydrate()
+        engIo.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 758, pkg, capturedAtEpochMs = 95_000L, eventUserId = 0, provisionalChainId = 42L)
+        ioStore.writeMruError = IOException("disk full")
+        engIo.correctProvisionalProfileAttribution(pkg, 0, 10, chainId = 42L, capturedAtEpochMs = 95_150L)
+        assertTrue(engIo.state.value.isPersistenceDegraded)
+        engIo.close()
+
+        // 4. recordHomeForeground preserves backup while onAppForceClosed / onPackagesUnavailable remove backups
+        val engCleanup = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(catalog),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(setOf(homePkg)),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = FakePersistenceStore(),
+            clock = MruClock { 96_000L },
+            engineScope = backgroundScope,
+        )
+        engCleanup.hydrate()
+        engCleanup.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 758, pkg, capturedAtEpochMs = 96_000L, eventUserId = 0, provisionalChainId = 50L)
+        engCleanup.recordHomeForeground(homePkg)
+        engCleanup.correctProvisionalProfileAttribution(pkg, 0, 10, chainId = 50L, capturedAtEpochMs = 96_150L, updateCurrentForeground = true)
+        assertEquals(homePkg, engCleanup.state.value.currentExternalForegroundPackage)
+        assertEquals(listOf(AppProfileKey(pkg, 10)), engCleanup.state.value.mruHistory.map { it.profileKey })
+
+        engCleanup.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 758, pkg, capturedAtEpochMs = 97_000L, eventUserId = 0, provisionalChainId = 51L)
+        engCleanup.onAppForceClosed(pkg, 0)
+        assertFalse(engCleanup.state.value.mruHistory.any { it.profileKey == AppProfileKey(pkg, 0) })
+        engCleanup.onPackagesUnavailable(listOf(pkg), replacing = false, userId = 10)
+        assertTrue(engCleanup.state.value.mruHistory.isEmpty())
+        engCleanup.close()
+    }
 }

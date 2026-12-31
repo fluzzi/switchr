@@ -294,6 +294,12 @@ class SwitchrAccessibilityService : AccessibilityService() {
     private var cachedUniqueProfileUserIds: Map<String, Int> = emptyMap()
 
     @Volatile
+    private var cachedDualSecondaryProfileUserIds: Map<String, Int> = emptyMap()
+
+    @Volatile
+    private var cachedMultiProfilePackages: Set<String> = emptySet()
+
+    @Volatile
     private var cachedUniqueInstalledWebApk: AppProfileKey? = null
 
     @Volatile
@@ -744,24 +750,43 @@ class SwitchrAccessibilityService : AccessibilityService() {
                         homePackages = cachedHomePackages,
                         topActivityIsHostedStub = snap.topTaskIsHostedStub,
                         topActivityIsExplicitHostOwn = snap.topTaskIsExplicitHostOwn,
+                        observedWindows = latestObservedWindows,
                     )
-                    val resolvedApp =
-                        privOutcome.deferredResolvedApp ?: privOutcome.correctedWorkProfileApp
-                    if (resolvedApp != null) {
+                    val deferredApp = privOutcome.deferredResolvedApp
+                    val correctedApp = privOutcome.correctedWorkProfileApp
+                    if (deferredApp != null) {
                         val nonAppPkgs = knownNonAppPackages
                         engine.enqueueWindowStateChanged(
                             eventType = WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
                             eventWindowId = -1,
-                            eventPackageName = resolvedApp.packageName,
+                            eventPackageName = deferredApp.packageName,
                             observedWindows = latestObservedWindows,
                             dynamicImePackages = nonAppPkgs,
-                            eventUserId = resolvedApp.userId,
+                            eventUserId = deferredApp.userId,
                         )
                         mainHandler.post {
                             if (instanceSessionId == sessionId) {
                                 refreshOverlayEnvironment()
                             }
                         }
+                    } else if (correctedApp != null) {
+                        engine.enqueueProfileAttributionCorrection(
+                            packageName = correctedApp.packageName,
+                            fromUserId = privOutcome.correctedPreviousUserId,
+                            toUserId = correctedApp.userId,
+                            chainId = privOutcome.correctedChainId,
+                            updateCurrentForeground = privOutcome.targetWindowIsActive,
+                        )
+                        mainHandler.post {
+                            if (instanceSessionId == sessionId) {
+                                refreshOverlayEnvironment()
+                            }
+                        }
+                    } else if (privOutcome.confirmedChainId > 0L) {
+                        engine.enqueueConfirmProvisionalProfile(
+                            chainId = privOutcome.confirmedChainId,
+                            resolvedUserId = privOutcome.confirmedResolvedUserId,
+                        )
                     }
                     if (snap.visibleApps != lastObservedShizukuVisibleApps) {
                         lastObservedShizukuVisibleApps = snap.visibleApps
@@ -1035,6 +1060,10 @@ class SwitchrAccessibilityService : AccessibilityService() {
                 uniqueProfileUserIdResolver = { candidatePkg -> cachedUniqueProfileUserIds[candidatePkg] },
                 uniqueInstalledWebApkResolver = { cachedUniqueInstalledWebApk },
                 knownValidForegroundApps = cachedValidForegroundApps,
+                dualSecondaryProfileUserIdResolver = { candidatePkg -> cachedDualSecondaryProfileUserIds[candidatePkg] },
+                wallClockEpochMs = mruEngine?.nowEpochMs() ?: System.currentTimeMillis(),
+                allowPrivilegedMultiSecondaryChain =
+                    shizukuController?.capabilityState is PrivilegedCapabilityState.ShizukuReady,
             )
             val activeTracer = sessionDebugTracer
             if (activeTracer != null && activeTracer.isEnabled) {
@@ -1070,6 +1099,7 @@ class SwitchrAccessibilityService : AccessibilityService() {
                     observedWindows = observedWindows,
                     dynamicImePackages = nonAppPkgs,
                     eventUserId = outcome.userId,
+                    provisionalChainId = outcome.dualProfileChainId,
                 )
             }
             if (outcome.shouldClearExternalForegroundInMru &&
@@ -1117,6 +1147,53 @@ class SwitchrAccessibilityService : AccessibilityService() {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            } else if (outcome.requiresDualProfileDisambiguation) {
+                ctrl?.invalidateRunningTasksCache()
+                if (ctrl != null && ctrl.capabilityState is PrivilegedCapabilityState.ShizukuReady) {
+                    privilegedRefreshFlow?.tryEmit(Unit)
+                } else {
+                    val engineRef = mruEngine
+                    val activeScope = serviceScope
+                    val capturedSessionId = instanceSessionId
+                    val targetPkg = outcome.packageName
+                    val secondaryUid = outcome.dualProfileSecondaryUserId
+                    val expectedWinId = outcome.dualProfileTargetWindowId
+                    val expectedEpoch = outcome.dualProfileEpoch
+                    val isStartingWin = outcome.isDualProfileStartingWindow
+                    val transitionStartedMs = outcome.dualProfileTransitionStartedEpochMs
+                    if (engineRef != null &&
+                        activeScope != null &&
+                        capturedSessionId != 0L &&
+                        !targetPkg.isNullOrBlank() &&
+                        secondaryUid > 0
+                    ) {
+                        val prevFgApp = safeProfileKeyOrNull(outcome.prevForeground, outcome.prevUserId)
+                        activeScope.launch(Dispatchers.IO) {
+                            runDualProfileUsageStatsDisambiguation(
+                                foregroundCoordinator = foregroundCoordinator,
+                                mruEngine = engineRef,
+                                packageName = targetPkg,
+                                secondaryUserId = secondaryUid,
+                                expectedWindowId = expectedWinId,
+                                expectedEpoch = expectedEpoch,
+                                isStartingWindow = isStartingWin,
+                                transitionStartedEpochMs = transitionStartedMs,
+                                prevForegroundApp = prevFgApp,
+                                isSessionValid = { instanceSessionId == capturedSessionId },
+                                windowsProvider = { latestObservedWindows },
+                                screenBoundsProvider = { lastObservedScreenBounds },
+                                uptimeMsProvider = { SystemClock.uptimeMillis() },
+                                onResolvedUiRefresh = {
+                                    sessionMainHandler?.post {
+                                        if (instanceSessionId == capturedSessionId) {
+                                            refreshOverlayEnvironment()
+                                        }
+                                    }
+                                },
+                            )
                         }
                     }
                 }
@@ -1293,6 +1370,8 @@ class SwitchrAccessibilityService : AccessibilityService() {
             cachedValidForegroundPackages = null
             cachedValidForegroundApps = null
             cachedUniqueProfileUserIds = emptyMap()
+            cachedDualSecondaryProfileUserIds = emptyMap()
+            cachedMultiProfilePackages = emptySet()
             cachedUniqueInstalledWebApk = null
             return
         }
@@ -1341,15 +1420,38 @@ class SwitchrAccessibilityService : AccessibilityService() {
             java.util.Set.copyOf(combinedApps)
         }
         val uniqueProfiles = HashMap<String, Int>(userIdsByPackage.size)
+        val dualSecondaries = HashMap<String, Int>(userIdsByPackage.size)
+        val multiProfilePkgs = LinkedHashSet<String>()
         for ((pkg, uids) in userIdsByPackage) {
             if (uids.size == 1) {
                 uniqueProfiles[pkg] = uids.first()
+            } else if (uids.size >= 2) {
+                multiProfilePkgs.add(pkg)
+                if (uids.size == 2 &&
+                    AppProfileKey.PERSONAL_USER_ID in uids &&
+                    !WebApkIdentityResolver.isWebApkPackage(pkg)
+                ) {
+                    val secondaryUid = uids.firstOrNull { it != AppProfileKey.PERSONAL_USER_ID }
+                    if (secondaryUid != null && secondaryUid > 0) {
+                        dualSecondaries[pkg] = secondaryUid
+                    }
+                }
             }
         }
         cachedUniqueProfileUserIds = if (uniqueProfiles.isEmpty()) {
             emptyMap()
         } else {
             java.util.Map.copyOf(uniqueProfiles)
+        }
+        cachedDualSecondaryProfileUserIds = if (dualSecondaries.isEmpty()) {
+            emptyMap()
+        } else {
+            java.util.Map.copyOf(dualSecondaries)
+        }
+        cachedMultiProfilePackages = if (multiProfilePkgs.isEmpty()) {
+            emptySet()
+        } else {
+            java.util.Set.copyOf(multiProfilePkgs)
         }
         cachedUniqueInstalledWebApk = if (webApkCount == 1) singleWebApk else null
     }
@@ -1823,6 +1925,8 @@ class SwitchrAccessibilityService : AccessibilityService() {
         cachedValidForegroundPackages = null
         cachedValidForegroundApps = null
         cachedUniqueProfileUserIds = emptyMap()
+        cachedDualSecondaryProfileUserIds = emptyMap()
+        cachedMultiProfilePackages = emptySet()
         cachedUniqueInstalledWebApk = null
         sessionMainHandler = null
         val scopeToCancel = serviceScope
@@ -2262,4 +2366,141 @@ internal fun shouldIgnoreAccessibilityEventDuringQuickSearch(
     return pkg == ownPackageName.trim() ||
         pkg == WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE ||
         pkg in knownImePackages
+}
+
+internal val DUAL_PROFILE_REAL_ACTIVITY_SETTLE_DELAYS_MS: LongArray = longArrayOf(150L)
+internal val DUAL_PROFILE_STARTING_WINDOW_SETTLE_DELAYS_MS: LongArray = longArrayOf(180L, 320L, 500L)
+
+internal suspend fun runDualProfileUsageStatsDisambiguation(
+    foregroundCoordinator: ForegroundResolutionCoordinator,
+    mruEngine: MruEngine,
+    packageName: String,
+    secondaryUserId: Int,
+    expectedWindowId: Int,
+    expectedEpoch: Long,
+    isStartingWindow: Boolean,
+    transitionStartedEpochMs: Long,
+    prevForegroundApp: AppProfileKey?,
+    isSessionValid: () -> Boolean,
+    windowsProvider: () -> List<ObservedWindow>,
+    screenBoundsProvider: () -> ScreenRect,
+    uptimeMsProvider: () -> Long,
+    onResolvedUiRefresh: () -> Unit = {},
+    delayFn: suspend (Long) -> Unit = { ms -> kotlinx.coroutines.delay(ms) },
+) {
+    val delays = if (isStartingWindow) {
+        DUAL_PROFILE_STARTING_WINDOW_SETTLE_DELAYS_MS
+    } else {
+        DUAL_PROFILE_REAL_ACTIVITY_SETTLE_DELAYS_MS
+    }
+    for (i in delays.indices) {
+        if (!isSessionValid() || !foregroundCoordinator.isDualProfileEpochActive(expectedEpoch)) {
+            return
+        }
+        delayFn(delays[i])
+        if (!isSessionValid() || !foregroundCoordinator.isDualProfileEpochActive(expectedEpoch)) {
+            return
+        }
+        val windows = windowsProvider()
+        val bounds = screenBoundsProvider()
+        val splitActive = WindowSnapshotAnalyzer.isSplitScreenMultiWindowActive(bounds, windows)
+        val otherPersonalWin = foregroundCoordinator.hasOtherWindowMappedToApp(
+            excludeWindowId = expectedWindowId,
+            packageName = packageName,
+            userId = AppProfileKey.PERSONAL_USER_ID,
+            windows = windows,
+        )
+        val candidateUid = mruEngine.resolveDualProfileUserIdFromUsageStats(
+            packageName = packageName,
+            secondaryUserId = secondaryUserId,
+            transitionStartedEpochMs = transitionStartedEpochMs,
+            isSplitScreenActive = splitActive,
+            personalAlreadyMappedOnOtherWindow = otherPersonalWin,
+            prevForegroundApp = prevForegroundApp,
+        )
+        if (!isSessionValid() || !foregroundCoordinator.isDualProfileEpochActive(expectedEpoch)) {
+            return
+        }
+        when {
+            candidateUid == null -> {
+                val res = foregroundCoordinator.onExternalDualProfileResolved(
+                    packageName = packageName,
+                    resolvedUserId = AppProfileKey.PERSONAL_USER_ID,
+                    nowUptimeMs = uptimeMsProvider(),
+                    expectedWindowId = expectedWindowId,
+                    expectedEpoch = expectedEpoch,
+                    windows = windows,
+                )
+                if (res?.correctedApp != null) {
+                    mruEngine.enqueueProfileAttributionCorrection(
+                        packageName = res.correctedApp.packageName,
+                        fromUserId = res.previousUserId,
+                        toUserId = res.correctedApp.userId,
+                        chainId = res.chainId,
+                        updateCurrentForeground = res.targetWindowIsActive,
+                    )
+                    onResolvedUiRefresh()
+                } else if (res != null && res.confirmedChainId > 0L) {
+                    mruEngine.enqueueConfirmProvisionalProfile(
+                        chainId = res.confirmedChainId,
+                        resolvedUserId = res.resolvedUserId,
+                    )
+                }
+                return
+            }
+            candidateUid == AppProfileKey.PERSONAL_USER_ID -> {
+                val res = foregroundCoordinator.onExternalDualProfileResolved(
+                    packageName = packageName,
+                    resolvedUserId = AppProfileKey.PERSONAL_USER_ID,
+                    nowUptimeMs = uptimeMsProvider(),
+                    expectedWindowId = expectedWindowId,
+                    expectedEpoch = expectedEpoch,
+                    windows = windows,
+                )
+                if (res?.correctedApp != null) {
+                    mruEngine.enqueueProfileAttributionCorrection(
+                        packageName = res.correctedApp.packageName,
+                        fromUserId = res.previousUserId,
+                        toUserId = res.correctedApp.userId,
+                        chainId = res.chainId,
+                        updateCurrentForeground = res.targetWindowIsActive,
+                    )
+                    onResolvedUiRefresh()
+                } else if (res != null && res.confirmedChainId > 0L) {
+                    mruEngine.enqueueConfirmProvisionalProfile(
+                        chainId = res.confirmedChainId,
+                        resolvedUserId = res.resolvedUserId,
+                    )
+                }
+                return
+            }
+            candidateUid == secondaryUserId -> {
+                if (!isStartingWindow && i == delays.lastIndex) {
+                    val res = foregroundCoordinator.onExternalDualProfileResolved(
+                        packageName = packageName,
+                        resolvedUserId = secondaryUserId,
+                        nowUptimeMs = uptimeMsProvider(),
+                        expectedWindowId = expectedWindowId,
+                        expectedEpoch = expectedEpoch,
+                        windows = windows,
+                    )
+                    if (res?.correctedApp != null) {
+                        mruEngine.enqueueProfileAttributionCorrection(
+                            packageName = res.correctedApp.packageName,
+                            fromUserId = res.previousUserId,
+                            toUserId = res.correctedApp.userId,
+                            chainId = res.chainId,
+                            updateCurrentForeground = res.targetWindowIsActive,
+                        )
+                        onResolvedUiRefresh()
+                    } else if (res != null && res.confirmedChainId > 0L) {
+                        mruEngine.enqueueConfirmProvisionalProfile(
+                            chainId = res.confirmedChainId,
+                            resolvedUserId = res.resolvedUserId,
+                        )
+                    }
+                }
+            }
+        }
+    }
 }

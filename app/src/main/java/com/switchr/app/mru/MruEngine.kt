@@ -514,8 +514,31 @@ class MruEngine(
         data class Event(val signal: WindowStateEventSignal) : QueueItem
         data class HomeForeground(val homePackage: String?) : QueueItem
         data object UnknownExternalForeground : QueueItem
+        data class CorrectProvisionalProfile(
+            val packageName: String,
+            val fromUserId: Int,
+            val toUserId: Int,
+            val chainId: Long,
+            val capturedAtEpochMs: Long,
+            val updateCurrentForeground: Boolean,
+        ) : QueueItem
+        data class ConfirmProvisionalProfile(
+            val chainId: Long,
+            val resolvedUserId: Int,
+            val capturedAtEpochMs: Long,
+        ) : QueueItem
         data class Barrier(val ack: CompletableDeferred<Unit>) : QueueItem
     }
+
+    private data class ProvisionalChainBackup(
+        val chainId: Long,
+        val packageName: String,
+        val provisionalUserId: Int,
+        val provisionalActivityName: String?,
+        val provisionalInsertedEpochMs: Long,
+        val entriesBeforeChainByUserId: Map<Int, MruEntry>,
+        val preHydrationEntriesBeforeChain: List<MruEntry>,
+    )
 
     private data class CandidateRank(
         val entry: MruEntry,
@@ -554,6 +577,8 @@ class MruEngine(
     private var lastBootstrapMergedCount: Int = 0
     private var lastPersistenceError: String? = null
     private val pendingPreHydrationEntries = ArrayList<MruEntry>()
+    private val provisionalBackupsByChainId = LinkedHashMap<Long, ProvisionalChainBackup>()
+    private val recentlyResolvedChainUserIds = LinkedHashMap<Long, Int>()
 
     private val eventChannel = Channel<QueueItem>(
         capacity = EVENT_CHANNEL_CAPACITY,
@@ -566,10 +591,25 @@ class MruEngine(
                 is QueueItem.Event -> processWindowStateSignal(item.signal)
                 is QueueItem.HomeForeground -> recordHomeForeground(item.homePackage)
                 is QueueItem.UnknownExternalForeground -> recordUnknownExternalForeground()
+                is QueueItem.CorrectProvisionalProfile -> correctProvisionalProfileAttribution(
+                    packageName = item.packageName,
+                    fromUserId = item.fromUserId,
+                    toUserId = item.toUserId,
+                    chainId = item.chainId,
+                    capturedAtEpochMs = item.capturedAtEpochMs,
+                    updateCurrentForeground = item.updateCurrentForeground,
+                )
+                is QueueItem.ConfirmProvisionalProfile -> confirmProvisionalProfileAttribution(
+                    chainId = item.chainId,
+                    resolvedUserId = item.resolvedUserId,
+                    capturedAtEpochMs = item.capturedAtEpochMs,
+                )
                 is QueueItem.Barrier -> item.ack.complete(Unit)
             }
         }
     }
+
+    fun nowEpochMs(): Long = clock.nowEpochMs()
 
     fun exclusionForPackage(packageName: String?): EdgeExclusionMode =
         exclusionForApp(packageName, AppProfileKey.PERSONAL_USER_ID)
@@ -592,6 +632,7 @@ class MruEngine(
         observedWindows: List<com.switchr.app.trigger.ObservedWindow> = emptyList(),
         dynamicImePackages: Set<String> = emptySet(),
         eventUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+        provisionalChainId: Long = 0L,
     ): Boolean {
         val capturedAtEpochMs = clock.nowEpochMs()
         val signal = WindowStateEventSignal(
@@ -603,6 +644,7 @@ class MruEngine(
             dynamicImePackages = dynamicImePackages,
             capturedAtEpochMs = capturedAtEpochMs,
             eventUserId = eventUserId.coerceAtLeast(AppProfileKey.PERSONAL_USER_ID),
+            provisionalChainId = provisionalChainId.coerceAtLeast(0L),
         )
         return eventChannel.trySend(QueueItem.Event(signal)).isSuccess
     }
@@ -616,6 +658,7 @@ class MruEngine(
         dynamicImePackages: Set<String> = emptySet(),
         capturedAtEpochMs: Long = clock.nowEpochMs(),
         eventUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+        provisionalChainId: Long = 0L,
     ) {
         val signal = WindowStateEventSignal(
             eventType = eventType,
@@ -626,8 +669,452 @@ class MruEngine(
             dynamicImePackages = dynamicImePackages,
             capturedAtEpochMs = capturedAtEpochMs,
             eventUserId = eventUserId.coerceAtLeast(AppProfileKey.PERSONAL_USER_ID),
+            provisionalChainId = provisionalChainId.coerceAtLeast(0L),
         )
         processWindowStateSignal(signal)
+    }
+
+    fun enqueueProfileAttributionCorrection(
+        packageName: String,
+        fromUserId: Int,
+        toUserId: Int,
+        chainId: Long = 0L,
+        capturedAtEpochMs: Long = clock.nowEpochMs(),
+        updateCurrentForeground: Boolean = true,
+    ): Boolean = eventChannel.trySend(
+        QueueItem.CorrectProvisionalProfile(
+            packageName = packageName,
+            fromUserId = fromUserId,
+            toUserId = toUserId,
+            chainId = chainId.coerceAtLeast(0L),
+            capturedAtEpochMs = capturedAtEpochMs,
+            updateCurrentForeground = updateCurrentForeground,
+        ),
+    ).isSuccess
+
+    fun enqueueConfirmProvisionalProfile(
+        chainId: Long,
+        resolvedUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+        capturedAtEpochMs: Long = clock.nowEpochMs(),
+    ): Boolean {
+        if (chainId <= 0L || resolvedUserId < 0) return false
+        return eventChannel.trySend(
+            QueueItem.ConfirmProvisionalProfile(
+                chainId = chainId,
+                resolvedUserId = resolvedUserId,
+                capturedAtEpochMs = capturedAtEpochMs,
+            ),
+        ).isSuccess
+    }
+
+    suspend fun confirmProvisionalProfileAttribution(
+        chainId: Long,
+        resolvedUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+        capturedAtEpochMs: Long = clock.nowEpochMs(),
+    ) {
+        if (chainId <= 0L || resolvedUserId < 0) return
+        mutex.withLock {
+            val removed = provisionalBackupsByChainId.remove(chainId)
+            if (removed != null && resolvedUserId != removed.provisionalUserId) {
+                applyProfileCorrectionLocked(
+                    pkg = removed.packageName,
+                    fromUserId = removed.provisionalUserId,
+                    toUserId = resolvedUserId,
+                    matchingBackup = removed,
+                    chainId = chainId,
+                    capturedAtEpochMs = capturedAtEpochMs,
+                    updateCurrentForeground = true,
+                )
+                return@withLock
+            }
+            var entriesChanged = false
+            var confirmedEntryToPropagate: MruEntry? = null
+            var candidateState = committedState
+            if (removed != null) {
+                val confirmedEntry = MruEntry(
+                    packageName = removed.packageName,
+                    activityName = removed.provisionalActivityName,
+                    lastActiveEpochMs = removed.provisionalInsertedEpochMs,
+                    userId = resolvedUserId,
+                )
+                if (!isHydrated) {
+                    updateSiblingBackupsPreHydrationLocked(removed.packageName, confirmedEntry)
+                } else if (removed.packageName !in cachedImePackages &&
+                    removed.packageName !in cachedHomePackages &&
+                    (!cachedCatalog.isAuthoritative || cachedCatalog.find(confirmedEntry.profileKey) != null)
+                ) {
+                    confirmedEntryToPropagate = confirmedEntry
+                    val existing = committedState.mruEntries.firstOrNull {
+                        it.profileKey == confirmedEntry.profileKey
+                    }
+                    if (existing == null || existing.lastActiveEpochMs < confirmedEntry.lastActiveEpochMs) {
+                        val working = ArrayList<MruEntry>(committedState.mruEntries.size + 1)
+                        for (entry in committedState.mruEntries) {
+                            if (entry.profileKey != confirmedEntry.profileKey) {
+                                working += entry
+                            }
+                        }
+                        val insertIdx = working.indexOfFirst {
+                            it.lastActiveEpochMs < confirmedEntry.lastActiveEpochMs
+                        }.let { if (it < 0) working.size else it }
+                        working.add(insertIdx, confirmedEntry)
+                        val truncated = if (working.size > MAX_MRU_HISTORY_SIZE) {
+                            java.util.List.copyOf(working.subList(0, MAX_MRU_HISTORY_SIZE))
+                        } else {
+                            java.util.List.copyOf(working)
+                        }
+                        if (truncated != committedState.mruEntries) {
+                            candidateState = committedState.copy(mruEntries = truncated)
+                            entriesChanged = true
+                        }
+                    }
+                }
+            }
+            if (isHydrated && (entriesChanged || mruDirty || isPersistenceDegraded)) {
+                try {
+                    if (isPersistenceDegraded) {
+                        persistence.writeState(candidateState)
+                    } else {
+                        persistence.writeMruEntries(candidateState.mruEntries)
+                    }
+                    committedState = candidateState
+                    mruDirty = false
+                    isPersistenceDegraded = false
+                    lastPersistenceError = null
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    onErrorLogger(
+                        "Failed to persist MRU after confirming provisional chain $chainId",
+                        e,
+                    )
+                    lastPersistenceError = e.message ?: e.javaClass.simpleName
+                    committedState = candidateState
+                    mruDirty = true
+                    isPersistenceDegraded = true
+                }
+            }
+            if (removed != null || chainId !in recentlyResolvedChainUserIds) {
+                recordRecentlyResolvedChainLocked(chainId, resolvedUserId)
+            }
+            if (confirmedEntryToPropagate != null) {
+                updateSiblingBackupsEntryLocked(confirmedEntryToPropagate.packageName, confirmedEntryToPropagate)
+            }
+            if (entriesChanged) {
+                publishSnapshotLocked()
+            }
+        }
+    }
+
+    suspend fun correctProvisionalProfileAttribution(
+        packageName: String,
+        fromUserId: Int,
+        toUserId: Int,
+        chainId: Long = 0L,
+        capturedAtEpochMs: Long = clock.nowEpochMs(),
+        updateCurrentForeground: Boolean = true,
+    ) {
+        if (fromUserId < 0 || toUserId < 0 || fromUserId == toUserId) return
+        val pkg = packageName.trim()
+        if (pkg.isEmpty() ||
+            pkg.contains('@') ||
+            pkg.any { it.isWhitespace() } ||
+            pkg == ownPackageName ||
+            pkg == WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE
+        ) {
+            return
+        }
+        mutex.withLock {
+            val matchingBackup = if (chainId > 0L) {
+                provisionalBackupsByChainId.remove(chainId)?.takeIf { it.packageName == pkg }
+            } else {
+                null
+            }
+            applyProfileCorrectionLocked(
+                pkg = pkg,
+                fromUserId = fromUserId,
+                toUserId = toUserId,
+                matchingBackup = matchingBackup,
+                chainId = chainId,
+                capturedAtEpochMs = capturedAtEpochMs,
+                updateCurrentForeground = updateCurrentForeground,
+            )
+        }
+    }
+
+    private suspend fun applyProfileCorrectionLocked(
+        pkg: String,
+        fromUserId: Int,
+        toUserId: Int,
+        matchingBackup: ProvisionalChainBackup?,
+        chainId: Long,
+        capturedAtEpochMs: Long,
+        updateCurrentForeground: Boolean,
+    ) {
+        val fromKey = AppProfileKey(pkg, fromUserId)
+        val toKey = AppProfileKey(pkg, toUserId)
+        if (cachedImePackages.isEmpty()) {
+            cachedImePackages = safeQueryImePackages()
+        }
+        if (cachedHomePackages.isEmpty()) {
+            refreshHomePackagesLocked()
+        }
+        val safeTs = capturedAtEpochMs.coerceAtLeast(0L)
+
+        if (!isHydrated) {
+            if (cachedCatalog.isAuthoritative && cachedCatalog.find(toKey) == null) {
+                return
+            }
+            if (pkg in cachedImePackages || pkg in cachedHomePackages) {
+                return
+            }
+            val preToEntry = MruEntry(
+                packageName = pkg,
+                activityName = cachedCatalog.find(toKey)?.activityName,
+                lastActiveEpochMs = safeTs,
+                userId = toUserId,
+            )
+            pendingPreHydrationEntries.removeAll { it.profileKey == fromKey || it.profileKey == toKey }
+            if (matchingBackup != null) {
+                for (restored in matchingBackup.preHydrationEntriesBeforeChain) {
+                    if (restored.profileKey == fromKey) {
+                        pendingPreHydrationEntries += restored
+                    }
+                }
+            }
+            pendingPreHydrationEntries += preToEntry
+            if (pendingPreHydrationEntries.size > MAX_PENDING_PRE_HYDRATION) {
+                val excess = pendingPreHydrationEntries.size - MAX_PENDING_PRE_HYDRATION
+                repeat(excess) { pendingPreHydrationEntries.removeAt(0) }
+            }
+            updateSiblingBackupsPreHydrationLocked(pkg, preToEntry)
+            if (chainId > 0L) {
+                recordRecentlyResolvedChainLocked(chainId, toUserId)
+            }
+            if (updateCurrentForeground && pendingLastValidForegroundApp == fromKey) {
+                pendingLastValidForegroundApp = toKey
+            }
+            return
+        }
+
+        if (pkg in cachedImePackages || pkg in cachedHomePackages) {
+            return
+        }
+        val toCatalogApp = cachedCatalog.find(toKey)
+        val existingToEntry = committedState.mruEntries.firstOrNull { it.profileKey == toKey }
+        val isToLaunchable = if (cachedCatalog.isAuthoritative) {
+            toCatalogApp != null
+        } else {
+            toCatalogApp != null || existingToEntry != null
+        }
+        if (!isToLaunchable) {
+            return
+        }
+
+        val existingFromEntry = committedState.mruEntries.firstOrNull { it.profileKey == fromKey }
+        val working = ArrayList<MruEntry>(committedState.mruEntries.size + 1)
+        for (entry in committedState.mruEntries) {
+            if (entry.profileKey != fromKey && entry.profileKey != toKey) {
+                working += entry
+            }
+        }
+
+        if (matchingBackup != null) {
+            val priorFromEntry = matchingBackup.entriesBeforeChainByUserId[fromUserId]
+            if (priorFromEntry != null) {
+                val priorIdx = working.indexOfFirst { it.lastActiveEpochMs < priorFromEntry.lastActiveEpochMs }
+                    .let { if (it < 0) working.size else it }
+                working.add(priorIdx, priorFromEntry)
+            }
+        } else if (existingFromEntry != null) {
+            val isCurrentProvisionalTop =
+                existingFromEntry == committedState.mruEntries.firstOrNull() &&
+                    currentExternalForegroundPackage == pkg &&
+                    currentExternalForegroundUserId == fromUserId
+            if (!isCurrentProvisionalTop) {
+                val priorIdx = working.indexOfFirst { it.lastActiveEpochMs < existingFromEntry.lastActiveEpochMs }
+                    .let { if (it < 0) working.size else it }
+                working.add(priorIdx, existingFromEntry)
+            }
+        }
+
+        val shouldPromoteForeground =
+            updateCurrentForeground &&
+                currentExternalForegroundPackage == pkg &&
+                currentExternalForegroundUserId == fromUserId
+        val baseTargetTs = if (shouldPromoteForeground) {
+            maxOf(safeTs, working.maxOfOrNull { it.lastActiveEpochMs } ?: 0L)
+        } else {
+            matchingBackup?.provisionalInsertedEpochMs
+                ?: existingFromEntry?.lastActiveEpochMs
+                ?: safeTs
+        }
+        val targetTs = maxOf(baseTargetTs, existingToEntry?.lastActiveEpochMs ?: 0L)
+        val resolvedAct = toCatalogApp?.activityName
+            ?: existingToEntry?.activityName
+            ?: matchingBackup?.entriesBeforeChainByUserId?.get(toUserId)?.activityName
+        val toEntry = MruEntry(
+            packageName = pkg,
+            activityName = resolvedAct,
+            lastActiveEpochMs = targetTs,
+            userId = toUserId,
+        )
+        val toIdx = working.indexOfFirst {
+            if (shouldPromoteForeground) {
+                it.lastActiveEpochMs <= targetTs
+            } else {
+                it.lastActiveEpochMs < targetTs
+            }
+        }.let { if (it < 0) working.size else it }
+        working.add(toIdx, toEntry)
+
+        val truncated = if (working.size > MAX_MRU_HISTORY_SIZE) {
+            java.util.List.copyOf(working.subList(0, MAX_MRU_HISTORY_SIZE))
+        } else {
+            java.util.List.copyOf(working)
+        }
+
+        val prevForeground = currentExternalForegroundPackage
+        val prevUserId = currentExternalForegroundUserId
+        if (shouldPromoteForeground) {
+            currentExternalForegroundPackage = pkg
+            currentExternalForegroundUserId = toUserId
+        }
+
+        val entriesChanged = truncated != committedState.mruEntries
+        val foregroundChanged = prevForeground != currentExternalForegroundPackage ||
+            prevUserId != currentExternalForegroundUserId
+        if (entriesChanged || mruDirty || isPersistenceDegraded) {
+            val candidateState = committedState.copy(mruEntries = truncated)
+            try {
+                if (isPersistenceDegraded) {
+                    persistence.writeState(candidateState)
+                } else {
+                    persistence.writeMruEntries(truncated)
+                }
+                committedState = candidateState
+                mruDirty = false
+                isPersistenceDegraded = false
+                lastPersistenceError = null
+            } catch (e: CancellationException) {
+                currentExternalForegroundPackage = prevForeground
+                currentExternalForegroundUserId = prevUserId
+                throw e
+            } catch (e: Exception) {
+                onErrorLogger(
+                    "Failed to persist MRU after provisional profile correction for ${toKey.toDiagnosticToken()}",
+                    e,
+                )
+                lastPersistenceError = e.message ?: e.javaClass.simpleName
+                committedState = candidateState
+                mruDirty = true
+                isPersistenceDegraded = true
+            }
+        }
+
+        if (chainId > 0L) {
+            recordRecentlyResolvedChainLocked(chainId, toUserId)
+        }
+        updateSiblingBackupsEntryLocked(pkg, toEntry)
+
+        if (entriesChanged || foregroundChanged) {
+            publishSnapshotLocked()
+        }
+    }
+
+    private fun recordRecentlyResolvedChainLocked(chainId: Long, resolvedUserId: Int) {
+        if (chainId <= 0L || resolvedUserId < 0) return
+        recentlyResolvedChainUserIds.remove(chainId)
+        while (recentlyResolvedChainUserIds.size >= MAX_RECENTLY_RESOLVED_CHAINS) {
+            val oldestKey = recentlyResolvedChainUserIds.keys.firstOrNull() ?: break
+            recentlyResolvedChainUserIds.remove(oldestKey)
+        }
+        recentlyResolvedChainUserIds[chainId] = resolvedUserId
+    }
+
+    private fun updateSiblingBackupsEntryLocked(
+        packageName: String,
+        entry: MruEntry,
+    ) {
+        if (provisionalBackupsByChainId.isEmpty()) return
+        val keys = provisionalBackupsByChainId.keys.toList()
+        for (id in keys) {
+            val backup = provisionalBackupsByChainId[id] ?: continue
+            if (backup.packageName != packageName) continue
+            val existing = backup.entriesBeforeChainByUserId[entry.userId]
+            if (existing == null || entry.lastActiveEpochMs >= existing.lastActiveEpochMs) {
+                val updatedMap = LinkedHashMap(backup.entriesBeforeChainByUserId)
+                updatedMap[entry.userId] = entry
+                provisionalBackupsByChainId[id] = backup.copy(
+                    entriesBeforeChainByUserId = java.util.Map.copyOf(updatedMap),
+                )
+            }
+        }
+    }
+
+    private fun updateSiblingBackupsPreHydrationLocked(
+        packageName: String,
+        entry: MruEntry,
+    ) {
+        if (provisionalBackupsByChainId.isEmpty()) return
+        val keys = provisionalBackupsByChainId.keys.toList()
+        for (id in keys) {
+            val backup = provisionalBackupsByChainId[id] ?: continue
+            if (backup.packageName != packageName) continue
+            val existingList = backup.preHydrationEntriesBeforeChain
+            val nextList = ArrayList<MruEntry>(existingList.size + 1)
+            var replaced = false
+            for (existing in existingList) {
+                if (existing.profileKey == entry.profileKey) {
+                    nextList += if (entry.lastActiveEpochMs >= existing.lastActiveEpochMs) entry else existing
+                    replaced = true
+                } else {
+                    nextList += existing
+                }
+            }
+            if (!replaced) {
+                nextList += entry
+            }
+            provisionalBackupsByChainId[id] = backup.copy(
+                preHydrationEntriesBeforeChain = java.util.List.copyOf(nextList),
+            )
+        }
+    }
+
+    private fun recordProvisionalBackupLocked(
+        chainId: Long,
+        packageName: String,
+        provisionalUserId: Int,
+        provisionalActivityName: String?,
+        provisionalInsertedEpochMs: Long,
+    ) {
+        if (chainId <= 0L || chainId in provisionalBackupsByChainId) return
+        val sibling = provisionalBackupsByChainId.values.firstOrNull { it.packageName == packageName }
+        val baseEntriesByUid = sibling?.entriesBeforeChainByUserId ?: run {
+            val filtered = committedState.mruEntries.filter { it.packageName == packageName }
+            if (filtered.isEmpty()) {
+                emptyMap()
+            } else {
+                java.util.Map.copyOf(filtered.associateBy { it.userId })
+            }
+        }
+        val basePreHydration = sibling?.preHydrationEntriesBeforeChain ?: run {
+            val filtered = pendingPreHydrationEntries.filter { it.packageName == packageName }
+            if (filtered.isEmpty()) emptyList() else java.util.List.copyOf(filtered)
+        }
+        while (provisionalBackupsByChainId.size >= MAX_ACTIVE_PROVISIONAL_CHAINS) {
+            val oldestKey = provisionalBackupsByChainId.keys.firstOrNull() ?: break
+            provisionalBackupsByChainId.remove(oldestKey)
+        }
+        provisionalBackupsByChainId[chainId] = ProvisionalChainBackup(
+            chainId = chainId,
+            packageName = packageName,
+            provisionalUserId = provisionalUserId,
+            provisionalActivityName = provisionalActivityName,
+            provisionalInsertedEpochMs = provisionalInsertedEpochMs,
+            entriesBeforeChainByUserId = baseEntriesByUid,
+            preHydrationEntriesBeforeChain = basePreHydration,
+        )
     }
 
     fun enqueueHomeForeground(homePackage: String? = null): Boolean =
@@ -1278,6 +1765,7 @@ class MruEngine(
 
         mutex.withLock {
             val hydrated = ensureHydratedLocked()
+            provisionalBackupsByChainId.entries.removeAll { it.value.packageName == trimmed }
             pendingPreHydrationEntries.removeAll { it.profileKey == closedKey }
             if (currentExternalForegroundPackage == trimmed && currentExternalForegroundUserId == userId) {
                 currentExternalForegroundPackage = null
@@ -1374,6 +1862,7 @@ class MruEngine(
 
         mutex.withLock {
             val hydrated = ensureHydratedLocked()
+            provisionalBackupsByChainId.entries.removeAll { it.value.packageName in removed }
             if (userId == AppProfileKey.PERSONAL_USER_ID && cachedHomePackages.isNotEmpty()) {
                 val remainingHome = cachedHomePackages - removed
                 if (remainingHome.size != cachedHomePackages.size) {
@@ -1870,10 +2359,18 @@ class MruEngine(
             }
         }
 
-        val eventUserId = signal.eventUserId
-        val eventKey = AppProfileKey(pkg, eventUserId)
-
         mutex.withLock {
+            var effectiveUserId = signal.eventUserId
+            var effectiveChainId = signal.provisionalChainId
+            if (effectiveChainId > 0L) {
+                val alreadyResolvedUid = recentlyResolvedChainUserIds[effectiveChainId]
+                if (alreadyResolvedUid != null) {
+                    effectiveUserId = alreadyResolvedUid
+                    effectiveChainId = 0L
+                }
+            }
+            val eventKey = AppProfileKey(pkg, effectiveUserId)
+
             if (cachedImePackages.isEmpty()) {
                 cachedImePackages = safeQueryImePackages()
             }
@@ -1924,12 +2421,24 @@ class MruEngine(
                     return@withLock
                 }
                 val resolvedActivity = catalogApp?.activityName
-                pendingPreHydrationEntries += MruEntry(
+                val preEntry = MruEntry(
                     packageName = pkg,
                     activityName = resolvedActivity,
                     lastActiveEpochMs = entryTs,
-                    userId = eventUserId,
+                    userId = effectiveUserId,
                 )
+                if (effectiveChainId > 0L) {
+                    recordProvisionalBackupLocked(
+                        chainId = effectiveChainId,
+                        packageName = pkg,
+                        provisionalUserId = effectiveUserId,
+                        provisionalActivityName = resolvedActivity,
+                        provisionalInsertedEpochMs = entryTs,
+                    )
+                } else {
+                    updateSiblingBackupsPreHydrationLocked(pkg, preEntry)
+                }
+                pendingPreHydrationEntries += preEntry
                 if (pendingPreHydrationEntries.size > MAX_PENDING_PRE_HYDRATION) {
                     pendingPreHydrationEntries.removeAt(0)
                 }
@@ -1960,37 +2469,50 @@ class MruEngine(
                 entryTs,
                 remaining.maxOfOrNull { it.lastActiveEpochMs } ?: 0L,
             )
+            val newEntry = MruEntry(
+                packageName = pkg,
+                activityName = resolvedActivity,
+                lastActiveEpochMs = monotonicEntryTs,
+                userId = effectiveUserId,
+            )
+            if (effectiveChainId > 0L) {
+                recordProvisionalBackupLocked(
+                    chainId = effectiveChainId,
+                    packageName = pkg,
+                    provisionalUserId = effectiveUserId,
+                    provisionalActivityName = resolvedActivity,
+                    provisionalInsertedEpochMs = monotonicEntryTs,
+                )
+            } else {
+                updateSiblingBackupsEntryLocked(pkg, newEntry)
+            }
             val insertIdx = remaining.indexOfFirst { it.lastActiveEpochMs <= monotonicEntryTs }
                 .let { if (it < 0) remaining.size else it }
             val nextList = ArrayList<MruEntry>(minOf(MAX_MRU_HISTORY_SIZE, remaining.size + 1))
             for (i in remaining.indices) {
                 if (i == insertIdx) {
-                    nextList += MruEntry(
-                        packageName = pkg,
-                        activityName = resolvedActivity,
-                        lastActiveEpochMs = monotonicEntryTs,
-                        userId = eventUserId,
-                    )
+                    nextList += newEntry
                 }
                 if (nextList.size < MAX_MRU_HISTORY_SIZE) {
                     nextList += remaining[i]
                 }
             }
             if (insertIdx >= remaining.size && nextList.size < MAX_MRU_HISTORY_SIZE) {
-                nextList += MruEntry(
-                    packageName = pkg,
-                    activityName = resolvedActivity,
-                    lastActiveEpochMs = monotonicEntryTs,
-                    userId = eventUserId,
-                )
+                nextList += newEntry
             }
             val normalizedEntries = java.util.List.copyOf(nextList)
             val prevForeground = currentExternalForegroundPackage
             val prevUserId = currentExternalForegroundUserId
             currentExternalForegroundPackage = pkg
-            currentExternalForegroundUserId = eventUserId
+            currentExternalForegroundUserId = effectiveUserId
 
-            if (normalizedEntries != committedState.mruEntries || isPersistenceDegraded) {
+            val entriesChanged = normalizedEntries != committedState.mruEntries
+            if (effectiveChainId > 0L) {
+                if (entriesChanged) {
+                    committedState = committedState.copy(mruEntries = normalizedEntries)
+                    mruDirty = true
+                }
+            } else if (entriesChanged || isPersistenceDegraded) {
                 val candidateState = committedState.copy(mruEntries = normalizedEntries)
                 try {
                     if (isPersistenceDegraded) {
@@ -2017,6 +2539,66 @@ class MruEngine(
 
             publishSnapshotLocked()
         }
+    }
+
+    suspend fun resolveDualProfileUserIdFromUsageStats(
+        packageName: String,
+        secondaryUserId: Int,
+        transitionStartedEpochMs: Long,
+        isSplitScreenActive: Boolean = false,
+        personalAlreadyMappedOnOtherWindow: Boolean = false,
+        prevForegroundApp: AppProfileKey? = null,
+    ): Int? {
+        val trimmedPkg = packageName.trim()
+        if (secondaryUserId <= 0 ||
+            transitionStartedEpochMs <= 0L ||
+            trimmedPkg.isEmpty() ||
+            trimmedPkg.contains('@') ||
+            trimmedPkg.any { it.isWhitespace() } ||
+            trimmedPkg == ownPackageName ||
+            trimmedPkg == WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE ||
+            WebApkIdentityResolver.isWebApkPackage(trimmedPkg)
+        ) {
+            return null
+        }
+        val eligible = mutex.withLock {
+            if (trimmedPkg in cachedHomePackages) return@withLock false
+            if (cachedCatalog.isAuthoritative) {
+                val profiles = cachedCatalog.profilesForPackage(trimmedPkg)
+                if (profiles.size != 2) return@withLock false
+                val hasPersonal = profiles.any { it.userId == AppProfileKey.PERSONAL_USER_ID }
+                val hasSecondary = profiles.any { it.userId == secondaryUserId }
+                if (!hasPersonal || !hasSecondary) return@withLock false
+            }
+            true
+        }
+        if (!eligible) return null
+        if (safeCheckUsagePermission() != UsageStatsPermissionState.GRANTED) return null
+        val nowMs = clock.nowEpochMs()
+        if (nowMs <= 0L ||
+            nowMs + MAX_ALLOWED_USAGE_CLOCK_SKEW_MS < transitionStartedEpochMs ||
+            nowMs - transitionStartedEpochMs > MAX_SETTLE_WALL_CLOCK_JUMP_MS
+        ) {
+            return null
+        }
+        val endMs = nowMs + MAX_ALLOWED_USAGE_CLOCK_SKEW_MS
+        val anchorMs = minOf(transitionStartedEpochMs, nowMs)
+        val fastBeginMs = (anchorMs - DUAL_PROFILE_FAST_LOOKBACK_MS).coerceAtLeast(0L)
+        var events = safeQueryLifecycleEvents(fastBeginMs, endMs)
+        if (events.isEmpty() && lookbackWindowMs > DUAL_PROFILE_FAST_LOOKBACK_MS) {
+            val fallbackBeginMs = (anchorMs - lookbackWindowMs).coerceAtLeast(0L)
+            events = safeQueryLifecycleEvents(fallbackBeginMs, endMs)
+        }
+        return evaluateDualProfileUsageEvents(
+            events = events,
+            targetPackage = trimmedPkg,
+            secondaryUserId = secondaryUserId,
+            transitionStartedEpochMs = transitionStartedEpochMs,
+            nowEpochMs = nowMs,
+            isSplitScreenActive = isSplitScreenActive,
+            personalAlreadyMappedOnOtherWindow = personalAlreadyMappedOnOtherWindow,
+            prevForegroundApp = prevForegroundApp,
+        )
     }
 
     suspend fun resolveRecentWebApkFromUsageStats(maxLookbackMs: Long = 15_000L): AppProfileKey? {
@@ -2269,12 +2851,152 @@ class MruEngine(
         emptyList()
     }
 
+    private fun safeQueryLifecycleEvents(beginMs: Long, endMs: Long): List<UsageLifecycleEvent> = try {
+        usageStatsGateway.queryLifecycleEvents(beginMs, endMs)
+    } catch (e: Exception) {
+        onErrorLogger("Failed to query UsageStats lifecycle events", e)
+        emptyList()
+    }
+
     companion object {
         const val DEFAULT_OWN_PACKAGE_NAME: String = "com.switchr.app"
         const val DEFAULT_USAGE_STATS_LOOKBACK_MS: Long = 24L * 60L * 60L * 1000L
         internal const val WEBAPK_TRAMPOLINE_HANDOFF_MAX_GAP_MS: Long = 5_000L
+        internal const val DUAL_PROFILE_FAST_LOOKBACK_MS: Long = 15L * 60L * 1_000L
+        internal const val MAX_ALLOWED_USAGE_CLOCK_SKEW_MS: Long = 5_000L
+        internal const val MAX_SETTLE_WALL_CLOCK_JUMP_MS: Long = 60_000L
+        internal const val PRE_TRANSITION_RESUME_TOLERANCE_MS: Long = 2_000L
+        internal const val MAX_ACTIVE_PROVISIONAL_CHAINS: Int = 8
+        internal const val MAX_RECENTLY_RESOLVED_CHAINS: Int = 16
+        internal const val DEFAULT_UNKNOWN_ACTIVITY_TOKEN: String = "<unknown>"
         private const val EVENT_CHANNEL_CAPACITY: Int = 64
         private const val MAX_PENDING_PRE_HYDRATION: Int = 64
+
+        internal fun evaluateDualProfileUsageEvents(
+            events: List<UsageLifecycleEvent>,
+            targetPackage: String,
+            secondaryUserId: Int,
+            transitionStartedEpochMs: Long,
+            nowEpochMs: Long,
+            isSplitScreenActive: Boolean = false,
+            personalAlreadyMappedOnOtherWindow: Boolean = false,
+            prevForegroundApp: AppProfileKey? = null,
+        ): Int? {
+            if (secondaryUserId <= 0 ||
+                transitionStartedEpochMs <= 0L ||
+                nowEpochMs <= 0L ||
+                nowEpochMs + MAX_ALLOWED_USAGE_CLOCK_SKEW_MS < transitionStartedEpochMs ||
+                nowEpochMs - transitionStartedEpochMs > MAX_SETTLE_WALL_CLOCK_JUMP_MS
+            ) {
+                return null
+            }
+            if (events.isEmpty()) return null
+            val maxAllowedFutureTs = nowEpochMs + MAX_ALLOWED_USAGE_CLOCK_SKEW_MS
+            var needsSort = false
+            var prevTs = Long.MIN_VALUE
+            var hasHealthyEvent = false
+            for (i in events.indices) {
+                val ev = events[i]
+                if (ev.timestampEpochMs < 0L || ev.packageName.isBlank()) continue
+                if (ev.timestampEpochMs > maxAllowedFutureTs) return null
+                hasHealthyEvent = true
+                if (ev.timestampEpochMs < prevTs) {
+                    needsSort = true
+                }
+                prevTs = ev.timestampEpochMs
+            }
+            if (!hasHealthyEvent) return null
+            val ordered = if (needsSort) events.sortedBy { it.timestampEpochMs } else events
+
+            val targetHostPkg = HostedAppIdentityResolver.hostPackageForStub(targetPackage)
+            val activeResumedByPkg = HashMap<String, HashMap<String, Long>>()
+            var latestOtherPkgLifecycleTs = Long.MIN_VALUE
+            var latestUnclassifiedTargetHostResumedTs = Long.MIN_VALUE
+
+            for (i in ordered.indices) {
+                val ev = ordered[i]
+                if (ev.timestampEpochMs < 0L) continue
+                val evPkg = ev.packageName.trim()
+                if (evPkg.isEmpty()) continue
+                val clampedTs = ev.timestampEpochMs.coerceAtMost(nowEpochMs)
+                if (evPkg == WebApkIdentityResolver.CHROME_PACKAGE &&
+                    WebApkIdentityResolver.isWebApkHostActivityClass(ev.activityName)
+                ) {
+                    continue
+                }
+                val rawAct = ev.activityName?.trim()?.takeIf { it.isNotEmpty() }
+                val matchedStub = HostedAppIdentityResolver.resolveHostedStubFromComponent(evPkg, rawAct)
+                val effectivePkg = matchedStub ?: evPkg
+                val effectiveAct = HostedAppIdentityResolver.normalizeComponentClassName(evPkg, rawAct)
+                    ?: DEFAULT_UNKNOWN_ACTIVITY_TOKEN
+
+                if (targetHostPkg != null &&
+                    evPkg == targetHostPkg &&
+                    matchedStub == null &&
+                    !HostedAppIdentityResolver.isExplicitHostOwnActivityClass(evPkg, rawAct) &&
+                    ev.kind == UsageLifecycleEventKind.ACTIVITY_RESUMED &&
+                    clampedTs > latestUnclassifiedTargetHostResumedTs
+                ) {
+                    latestUnclassifiedTargetHostResumedTs = clampedTs
+                }
+
+                when (ev.kind) {
+                    UsageLifecycleEventKind.ACTIVITY_RESUMED -> {
+                        activeResumedByPkg.getOrPut(effectivePkg) { HashMap() }[effectiveAct] = clampedTs
+                    }
+                    UsageLifecycleEventKind.ACTIVITY_PAUSED,
+                    UsageLifecycleEventKind.ACTIVITY_STOPPED,
+                    -> {
+                        if (rawAct == null) {
+                            activeResumedByPkg.remove(effectivePkg)
+                        } else {
+                            val actMap = activeResumedByPkg[effectivePkg]
+                            if (actMap != null) {
+                                actMap.remove(effectiveAct)
+                                if (actMap.isEmpty()) {
+                                    activeResumedByPkg.remove(effectivePkg)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (effectivePkg != targetPackage && clampedTs > latestOtherPkgLifecycleTs) {
+                    latestOtherPkgLifecycleTs = clampedTs
+                }
+            }
+
+            val recentThreshold = transitionStartedEpochMs - PRE_TRANSITION_RESUME_TOLERANCE_MS
+            if (targetHostPkg != null && latestUnclassifiedTargetHostResumedTs >= recentThreshold) {
+                return AppProfileKey.PERSONAL_USER_ID
+            }
+
+            val targetResumedMap = activeResumedByPkg[targetPackage]
+            if (targetResumedMap != null && targetResumedMap.isNotEmpty()) {
+                var maxResumedAt = Long.MIN_VALUE
+                for (ts in targetResumedMap.values) {
+                    if (ts >= recentThreshold) {
+                        return AppProfileKey.PERSONAL_USER_ID
+                    }
+                    if (ts > maxResumedAt) {
+                        maxResumedAt = ts
+                    }
+                }
+                if (!personalAlreadyMappedOnOtherWindow && maxResumedAt != Long.MIN_VALUE) {
+                    if (isSplitScreenActive) {
+                        return AppProfileKey.PERSONAL_USER_ID
+                    }
+                    if (maxResumedAt >= latestOtherPkgLifecycleTs &&
+                        (prevForegroundApp == null ||
+                            (prevForegroundApp.packageName == targetPackage &&
+                                prevForegroundApp.userId == AppProfileKey.PERSONAL_USER_ID))
+                    ) {
+                        return AppProfileKey.PERSONAL_USER_ID
+                    }
+                }
+            }
+            return secondaryUserId
+        }
 
         internal fun isFilteredWebApkHostUsageEvent(event: UsageResumeEvent): Boolean =
             event.packageName.trim() == WebApkIdentityResolver.CHROME_PACKAGE &&

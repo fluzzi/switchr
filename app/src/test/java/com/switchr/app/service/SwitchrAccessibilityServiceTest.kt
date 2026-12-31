@@ -3390,4 +3390,487 @@ class SwitchrAccessibilityServiceTest {
         coordB.teardown()
         engineB.close()
     }
+
+    @Test
+    fun dualProfileUsageStatsDisambiguationVirtualTimeColdStartsAndCancellation() = runTest {
+        val ownPkg = "com.switchr.app"
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val dualPkg = "com.pedidosya"
+        val slackPkg = "com.slack"
+        val screen = ScreenRect(0, 0, 1080, 2424)
+        val nonApps = setOf(WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE)
+        val homePkgs = setOf(homePkg)
+        val catalogMap = mapOf(
+            AppProfileKey(dualPkg, 0) to LaunchableAppInfo(dualPkg, "$dualPkg.Main0", "PedidosYa", 0, false),
+            AppProfileKey(dualPkg, 10) to LaunchableAppInfo(dualPkg, "$dualPkg.Main10", "PedidosYa W", 10, true),
+            AppProfileKey(slackPkg, 0) to LaunchableAppInfo(slackPkg, "$slackPkg.Main", "Slack", 0, false),
+        )
+        val validPkgs = setOf(dualPkg, slackPkg, homePkg)
+        val validApps = catalogMap.keys + AppProfileKey(homePkg, 0)
+        val dualResolver: (String) -> Int? = { if (it == dualPkg) 10 else null }
+        val win758 = ObservedWindow(758, WindowKind.APPLICATION, screen, isActive = true)
+
+        suspend fun runScenario(
+            startingWindow: Boolean,
+            u0ResumeDelayMs: Long?,
+            switchToSlackAtMs: Long? = null,
+            cancelSessionAtMs: Long? = null,
+        ): Triple<ForegroundResolutionCoordinator, MruEngine, Int> {
+            var nowWallMs = 100_000L
+            var nowUptimeMs = 1_000L
+            val transitionStartWall = nowWallMs
+            var windows = listOf(win758)
+            var persisted = MruPersistedState()
+            val gateway = object : UsageStatsGateway {
+                override fun checkPermission(): UsageStatsPermissionState = UsageStatsPermissionState.GRANTED
+                override fun queryResumeEvents(beginEpochMs: Long, endEpochMs: Long): List<UsageResumeEvent> = emptyList()
+                override fun queryLifecycleEvents(
+                    beginEpochMs: Long,
+                    endEpochMs: Long,
+                ): List<com.switchr.app.mru.UsageLifecycleEvent> {
+                    val elapsed = nowWallMs - transitionStartWall
+                    return if (u0ResumeDelayMs != null && elapsed >= u0ResumeDelayMs) {
+                        listOf(
+                            com.switchr.app.mru.UsageLifecycleEvent(
+                                dualPkg,
+                                "$dualPkg.Main0",
+                                com.switchr.app.mru.UsageLifecycleEventKind.ACTIVITY_RESUMED,
+                                transitionStartWall + u0ResumeDelayMs,
+                            ),
+                        )
+                    } else {
+                        listOf(
+                            com.switchr.app.mru.UsageLifecycleEvent(
+                                slackPkg,
+                                "$slackPkg.Main",
+                                com.switchr.app.mru.UsageLifecycleEventKind.ACTIVITY_PAUSED,
+                                transitionStartWall - 50L,
+                            ),
+                        )
+                    }
+                }
+            }
+            val engine = MruEngine(
+                ownPackageName = ownPkg,
+                catalog = object : LaunchableAppCatalog {
+                    override fun queryLaunchableApps(): CatalogSnapshot = CatalogSnapshot.fromKeyedApps(catalogMap)
+                },
+                imeResolver = object : ImePackageResolver {
+                    override fun queryImePackages(): Set<String> = emptySet()
+                },
+                homeResolver = { homePkgs },
+                usageStatsGateway = gateway,
+                persistence = object : MruPersistenceStore {
+                    override suspend fun readState(): MruPersistedState = persisted
+                    override suspend fun writeState(state: MruPersistedState) { persisted = state }
+                    override suspend fun writeMruEntries(entries: List<MruEntry>) {
+                        persisted = persisted.copy(mruEntries = entries)
+                    }
+                },
+                clock = com.switchr.app.mru.MruClock { nowWallMs },
+                engineScope = backgroundScope,
+            )
+            engine.hydrate()
+            val fg = ForegroundResolutionCoordinator()
+            val outcome = fg.onWindowStateChanged(
+                WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                758,
+                dualPkg,
+                windows,
+                nonApps,
+                ownPkg,
+                validPkgs,
+                homePkgs,
+                nowUptimeMs = nowUptimeMs,
+                eventClassName = if (startingWindow) "android.widget.FrameLayout" else "$dualPkg.Main0",
+                knownValidForegroundApps = validApps,
+                dualSecondaryProfileUserIdResolver = dualResolver,
+                wallClockEpochMs = transitionStartWall,
+            )
+            engine.enqueueWindowStateChanged(
+                WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                758,
+                dualPkg,
+                eventClassName = if (startingWindow) "android.widget.FrameLayout" else "$dualPkg.Main0",
+                observedWindows = windows,
+                eventUserId = outcome.userId,
+                provisionalChainId = outcome.dualProfileChainId,
+            )
+            engine.awaitEventQueueIdle()
+
+            var uiRefreshes = 0
+            var sessionValid = true
+            var elapsedVirtual = 0L
+            runDualProfileUsageStatsDisambiguation(
+                foregroundCoordinator = fg,
+                mruEngine = engine,
+                packageName = dualPkg,
+                secondaryUserId = 10,
+                expectedWindowId = 758,
+                expectedEpoch = outcome.dualProfileEpoch,
+                isStartingWindow = outcome.isDualProfileStartingWindow,
+                transitionStartedEpochMs = outcome.dualProfileTransitionStartedEpochMs,
+                prevForegroundApp = AppProfileKey(slackPkg, 0),
+                isSessionValid = { sessionValid },
+                windowsProvider = { windows },
+                screenBoundsProvider = { screen },
+                uptimeMsProvider = { nowUptimeMs },
+                onResolvedUiRefresh = { uiRefreshes++ },
+                delayFn = { stepMs ->
+                    var advanced = 0L
+                    if (switchToSlackAtMs != null && elapsedVirtual < switchToSlackAtMs && elapsedVirtual + stepMs >= switchToSlackAtMs) {
+                        val deltaToSwitch = switchToSlackAtMs - elapsedVirtual
+                        elapsedVirtual += deltaToSwitch
+                        nowWallMs += deltaToSwitch
+                        nowUptimeMs += deltaToSwitch
+                        advanced += deltaToSwitch
+                        val slackWin = ObservedWindow(800, WindowKind.APPLICATION, screen, isActive = true)
+                        windows = listOf(slackWin, win758.copy(isActive = false))
+                        fg.onWindowStateChanged(
+                            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                            800,
+                            slackPkg,
+                            windows,
+                            nonApps,
+                            ownPkg,
+                            validPkgs,
+                            homePkgs,
+                            nowUptimeMs = nowUptimeMs,
+                            eventClassName = "$slackPkg.Main",
+                            knownValidForegroundApps = validApps,
+                            dualSecondaryProfileUserIdResolver = dualResolver,
+                            wallClockEpochMs = nowWallMs,
+                        )
+                        engine.enqueueWindowStateChanged(
+                            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                            800,
+                            slackPkg,
+                            observedWindows = windows,
+                            eventUserId = 0,
+                        )
+                    }
+                    if (cancelSessionAtMs != null && elapsedVirtual + (stepMs - advanced) >= cancelSessionAtMs) {
+                        sessionValid = false
+                    }
+                    val remaining = stepMs - advanced
+                    elapsedVirtual += remaining
+                    nowWallMs += remaining
+                    nowUptimeMs += remaining
+                },
+            )
+            engine.awaitEventQueueIdle()
+            return Triple(fg, engine, uiRefreshes)
+        }
+
+        // 1. Cold-start u0 at 650 ms (starting window): 0 flips to u10
+        val (fg650, eng650, ref650) = runScenario(startingWindow = true, u0ResumeDelayMs = 650L)
+        assertEquals(0, ref650)
+        assertEquals(0, fg650.state.currentForegroundUserId)
+        assertEquals(AppProfileKey(dualPkg, 0), eng650.state.value.mruHistory.first().profileKey)
+        eng650.close()
+
+        // 2. Warm u0 at 180 ms (starting window): confirms u0 early
+        val (fgWarm, engWarm, refWarm) = runScenario(startingWindow = true, u0ResumeDelayMs = 180L)
+        assertEquals(0, refWarm)
+        assertEquals(0, fgWarm.state.currentForegroundUserId)
+        engWarm.close()
+
+        // 3. Cold-start u0 at 4_500 ms: starting window NEVER commits u10, chain survives until Caso B + 150 ms confirms u0
+        run {
+            var nowWall4500 = 200_000L
+            var nowUptime4500 = 10_000L
+            val transitionStart4500 = nowWall4500
+            var persisted4500 = MruPersistedState()
+            val gateway4500 = object : UsageStatsGateway {
+                override fun checkPermission(): UsageStatsPermissionState = UsageStatsPermissionState.GRANTED
+                override fun queryResumeEvents(beginEpochMs: Long, endEpochMs: Long): List<UsageResumeEvent> = emptyList()
+                override fun queryLifecycleEvents(
+                    beginEpochMs: Long,
+                    endEpochMs: Long,
+                ): List<com.switchr.app.mru.UsageLifecycleEvent> {
+                    val elapsed = nowWall4500 - transitionStart4500
+                    return if (elapsed >= 4_500L) {
+                        listOf(
+                            com.switchr.app.mru.UsageLifecycleEvent(
+                                dualPkg,
+                                "$dualPkg.Main0",
+                                com.switchr.app.mru.UsageLifecycleEventKind.ACTIVITY_RESUMED,
+                                transitionStart4500 + 4_500L,
+                            ),
+                        )
+                    } else {
+                        listOf(
+                            com.switchr.app.mru.UsageLifecycleEvent(
+                                slackPkg,
+                                "$slackPkg.Main",
+                                com.switchr.app.mru.UsageLifecycleEventKind.ACTIVITY_PAUSED,
+                                transitionStart4500 - 50L,
+                            ),
+                        )
+                    }
+                }
+            }
+            val engine4500 = MruEngine(
+                ownPackageName = ownPkg,
+                catalog = object : LaunchableAppCatalog {
+                    override fun queryLaunchableApps(): CatalogSnapshot = CatalogSnapshot.fromKeyedApps(catalogMap)
+                },
+                imeResolver = object : ImePackageResolver {
+                    override fun queryImePackages(): Set<String> = emptySet()
+                },
+                homeResolver = { homePkgs },
+                usageStatsGateway = gateway4500,
+                persistence = object : MruPersistenceStore {
+                    override suspend fun readState(): MruPersistedState = persisted4500
+                    override suspend fun writeState(state: MruPersistedState) { persisted4500 = state }
+                    override suspend fun writeMruEntries(entries: List<MruEntry>) {
+                        persisted4500 = persisted4500.copy(mruEntries = entries)
+                    }
+                },
+                clock = com.switchr.app.mru.MruClock { nowWall4500 },
+                engineScope = backgroundScope,
+            )
+            engine4500.hydrate()
+            val fg4500 = ForegroundResolutionCoordinator()
+            val caseA4500 = fg4500.onWindowStateChanged(
+                WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                758,
+                dualPkg,
+                listOf(win758),
+                nonApps,
+                ownPkg,
+                validPkgs,
+                homePkgs,
+                nowUptimeMs = nowUptime4500,
+                eventClassName = "android.widget.FrameLayout",
+                knownValidForegroundApps = validApps,
+                dualSecondaryProfileUserIdResolver = dualResolver,
+                wallClockEpochMs = transitionStart4500,
+            )
+            engine4500.enqueueWindowStateChanged(
+                WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                758,
+                dualPkg,
+                eventClassName = "android.widget.FrameLayout",
+                observedWindows = listOf(win758),
+                eventUserId = caseA4500.userId,
+                provisionalChainId = caseA4500.dualProfileChainId,
+            )
+            engine4500.awaitEventQueueIdle()
+            var flips4500 = 0
+            runDualProfileUsageStatsDisambiguation(
+                foregroundCoordinator = fg4500,
+                mruEngine = engine4500,
+                packageName = dualPkg,
+                secondaryUserId = 10,
+                expectedWindowId = 758,
+                expectedEpoch = caseA4500.dualProfileEpoch,
+                isStartingWindow = true,
+                transitionStartedEpochMs = transitionStart4500,
+                prevForegroundApp = AppProfileKey(slackPkg, 0),
+                isSessionValid = { true },
+                windowsProvider = { listOf(win758) },
+                screenBoundsProvider = { screen },
+                uptimeMsProvider = { nowUptime4500 },
+                onResolvedUiRefresh = { flips4500++ },
+                delayFn = { stepMs ->
+                    nowWall4500 += stepMs
+                    nowUptime4500 += stepMs
+                },
+            )
+            assertEquals(0, flips4500)
+            assertTrue(fg4500.isDualProfileEpochActive(caseA4500.dualProfileEpoch))
+            assertEquals(AppProfileKey(dualPkg, 0), fg4500.state.currentForegroundApp)
+
+            nowWall4500 = transitionStart4500 + 4_500L
+            nowUptime4500 = 10_000L + 4_500L
+            val caseB4500 = fg4500.onWindowStateChanged(
+                WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                758,
+                dualPkg,
+                listOf(win758),
+                nonApps,
+                ownPkg,
+                validPkgs,
+                homePkgs,
+                nowUptimeMs = nowUptime4500,
+                eventClassName = "$dualPkg.Main0",
+                knownValidForegroundApps = validApps,
+                dualSecondaryProfileUserIdResolver = dualResolver,
+                wallClockEpochMs = nowWall4500,
+            )
+            assertTrue(caseB4500.requiresDualProfileDisambiguation)
+            assertFalse(caseB4500.isDualProfileStartingWindow)
+            assertEquals(caseA4500.dualProfileChainId, caseB4500.dualProfileChainId)
+            runDualProfileUsageStatsDisambiguation(
+                foregroundCoordinator = fg4500,
+                mruEngine = engine4500,
+                packageName = dualPkg,
+                secondaryUserId = 10,
+                expectedWindowId = 758,
+                expectedEpoch = caseB4500.dualProfileEpoch,
+                isStartingWindow = false,
+                transitionStartedEpochMs = caseB4500.dualProfileTransitionStartedEpochMs,
+                prevForegroundApp = AppProfileKey(slackPkg, 0),
+                isSessionValid = { true },
+                windowsProvider = { listOf(win758) },
+                screenBoundsProvider = { screen },
+                uptimeMsProvider = { nowUptime4500 },
+                onResolvedUiRefresh = { flips4500++ },
+                delayFn = { stepMs ->
+                    nowWall4500 += stepMs
+                    nowUptime4500 += stepMs
+                },
+            )
+            engine4500.awaitEventQueueIdle()
+            assertEquals(0, flips4500)
+            assertEquals(AppProfileKey(dualPkg, 0), fg4500.state.currentForegroundApp)
+            assertEquals(AppProfileKey(dualPkg, 0), engine4500.state.value.mruHistory.first().profileKey)
+            engine4500.close()
+        }
+
+        // 4. Real Activity (Caso B) for u10 commits u10 after 150 ms
+        val (fgWork, engWork, refWork) = runScenario(startingWindow = false, u0ResumeDelayMs = null)
+        assertEquals(1, refWork)
+        assertEquals(AppProfileKey(dualPkg, 10), fgWork.state.currentForegroundApp)
+        assertEquals(AppProfileKey(dualPkg, 10), engWork.state.value.mruHistory.first().profileKey)
+        engWork.close()
+
+        // 5. Background u10 resolution after Quick Switch to Slack@0 at 60 ms keeps Slack@0 foreground
+        val (fgBg, engBg, refBg) = runScenario(startingWindow = false, u0ResumeDelayMs = null, switchToSlackAtMs = 60L)
+        assertEquals(1, refBg)
+        assertEquals(AppProfileKey(slackPkg, 0), fgBg.state.currentForegroundApp)
+        assertEquals(AppProfileKey(dualPkg, 10), fgBg.peekTrackedWindowApp(758))
+        assertEquals(AppProfileKey(slackPkg, 0), engBg.state.value.mruHistory.first().profileKey)
+        assertEquals(AppProfileKey(dualPkg, 10), engBg.state.value.mruHistory[1].profileKey)
+        engBg.close()
+
+        // 6. Session cancellation aborts cleanly without touching foreground or MRU
+        val (fgCancel, engCancel, refCancel) = runScenario(startingWindow = false, u0ResumeDelayMs = null, cancelSessionAtMs = 50L)
+        assertEquals(0, refCancel)
+        assertEquals(0, fgCancel.state.currentForegroundUserId)
+        assertEquals(AppProfileKey(dualPkg, 0), engCancel.state.value.mruHistory.first().profileKey)
+        engCancel.close()
+    }
+
+    @Test
+    fun dualProfileEndToEndSlideOrderAndSplitScreenOffersThirdApp() = runTest {
+        val ownPkg = "com.switchr.app"
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val chromePkg = WebApkIdentityResolver.CHROME_PACKAGE
+        val dualPkg = "com.pedidosya"
+        val slackPkg = "com.slack"
+        val topHalf = ScreenRect(0, 0, 1080, 1200)
+        val botHalf = ScreenRect(0, 1224, 1080, 2424)
+        val screen = ScreenRect(0, 0, 1080, 2424)
+        val homePkgs = setOf(homePkg)
+        val nonApps = setOf(WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE)
+        val catalogMap = mapOf(
+            AppProfileKey(chromePkg, 0) to LaunchableAppInfo(chromePkg, "Main", "Chrome", 0, false),
+            AppProfileKey(dualPkg, 0) to LaunchableAppInfo(dualPkg, "$dualPkg.Main0", "PedidosYa", 0, false),
+            AppProfileKey(dualPkg, 10) to LaunchableAppInfo(dualPkg, "$dualPkg.Main10", "PedidosYa W", 10, true),
+            AppProfileKey(slackPkg, 0) to LaunchableAppInfo(slackPkg, "$slackPkg.Main", "Slack", 0, false),
+        )
+        val validPkgs = setOf(chromePkg, dualPkg, slackPkg, homePkg)
+        val validApps = catalogMap.keys + AppProfileKey(homePkg, 0)
+        val dualResolver: (String) -> Int? = { if (it == dualPkg) 10 else null }
+
+        var nowWall = 50_000L
+        var persisted = MruPersistedState()
+        val engine = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = object : LaunchableAppCatalog {
+                override fun queryLaunchableApps(): CatalogSnapshot = CatalogSnapshot.fromKeyedApps(catalogMap)
+            },
+            imeResolver = object : ImePackageResolver {
+                override fun queryImePackages(): Set<String> = emptySet()
+            },
+            homeResolver = { homePkgs },
+            usageStatsGateway = object : UsageStatsGateway {
+                override fun checkPermission(): UsageStatsPermissionState = UsageStatsPermissionState.DENIED
+                override fun queryResumeEvents(beginEpochMs: Long, endEpochMs: Long): List<UsageResumeEvent> = emptyList()
+            },
+            persistence = object : MruPersistenceStore {
+                override suspend fun readState(): MruPersistedState = persisted
+                override suspend fun writeState(state: MruPersistedState) { persisted = state }
+                override suspend fun writeMruEntries(entries: List<MruEntry>) {
+                    persisted = persisted.copy(mruEntries = entries)
+                }
+            },
+            clock = com.switchr.app.mru.MruClock { nowWall },
+            engineScope = backgroundScope,
+        )
+        engine.hydrate()
+        val fg = ForegroundResolutionCoordinator()
+
+        // Flow 1: Chrome@u0 -> PedidosYa@u10 -> Chrome@u0 -> Slide offers PedidosYa@u10 first
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 1, chromePkg, capturedAtEpochMs = nowWall)
+        nowWall += 1_000L
+        val outW = fg.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            758,
+            dualPkg,
+            listOf(ObservedWindow(758, WindowKind.APPLICATION, screen, isActive = true)),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 2_000L,
+            eventClassName = "$dualPkg.Main0",
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = nowWall,
+        )
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 758, dualPkg, capturedAtEpochMs = nowWall, eventUserId = outW.userId, provisionalChainId = outW.dualProfileChainId)
+        val privW = fg.onPrivilegedTopTaskObserved(
+            topPackageName = dualPkg,
+            topUserId = 10,
+            isVisible = true,
+            nowUptimeMs = 2_100L,
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            observedWindows = listOf(ObservedWindow(758, WindowKind.APPLICATION, screen, isActive = true)),
+        )
+        assertEquals(AppProfileKey(dualPkg, 10), privW.correctedWorkProfileApp)
+        engine.correctProvisionalProfileAttribution(dualPkg, privW.correctedPreviousUserId, 10, chainId = privW.correctedChainId, capturedAtEpochMs = nowWall + 50L, updateCurrentForeground = privW.targetWindowIsActive)
+        nowWall += 1_000L
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 1, chromePkg, capturedAtEpochMs = nowWall)
+        assertEquals(AppProfileKey(dualPkg, 10), engine.state.value.quickSwitchTarget?.primaryProfileKey)
+
+        // Flow 2: PedidosYa@u0 -> PedidosYa@u10 -> Slide offers PedidosYa@u0 first
+        nowWall += 1_000L
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 758, dualPkg, capturedAtEpochMs = nowWall, eventUserId = 0)
+        nowWall += 1_000L
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 790, dualPkg, capturedAtEpochMs = nowWall, eventUserId = 0, provisionalChainId = 99L)
+        engine.correctProvisionalProfileAttribution(dualPkg, 0, 10, chainId = 99L, capturedAtEpochMs = nowWall + 50L, updateCurrentForeground = true)
+        assertEquals(AppProfileKey(dualPkg, 0), engine.state.value.quickSwitchTarget?.primaryProfileKey)
+
+        // Flow 3: Split-Screen PedidosYa@u0 + PedidosYa@u10 offers Slack@u0 first
+        nowWall += 1_000L
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 800, slackPkg, capturedAtEpochMs = nowWall, eventUserId = 0)
+        nowWall += 1_000L
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 758, dualPkg, capturedAtEpochMs = nowWall, eventUserId = 0)
+        nowWall += 1_000L
+        engine.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 790, dualPkg, capturedAtEpochMs = nowWall, eventUserId = 10)
+        val splitTracker = SplitScreenVisibleAppsTracker()
+        val splitApps = resolveServiceVisibleSplitApps(
+            tracker = splitTracker,
+            foregroundCoordinator = fg,
+            screenBounds = screen,
+            windows = listOf(
+                ObservedWindow(758, WindowKind.APPLICATION, topHalf, isActive = true),
+                ObservedWindow(790, WindowKind.APPLICATION, botHalf, isActive = false),
+            ),
+            effectiveForegroundApp = AppProfileKey(dualPkg, 10),
+            shizukuVisibleApps = setOf(AppProfileKey(dualPkg, 0), AppProfileKey(dualPkg, 10)),
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            knownNonAppPackages = nonApps,
+            knownValidForegroundPackages = validPkgs,
+            nowUptimeMs = 5_000L,
+        )
+        engine.updateVisibleSplitApps(splitApps)
+        assertEquals(AppProfileKey(slackPkg, 0), engine.state.value.quickSwitchTarget?.primaryProfileKey)
+        engine.close()
+    }
 }

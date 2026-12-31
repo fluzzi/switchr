@@ -34,6 +34,16 @@ interface UsageStatsGateway {
     fun checkPermission(): UsageStatsPermissionState
 
     fun queryResumeEvents(beginEpochMs: Long, endEpochMs: Long): List<UsageResumeEvent>
+
+    fun queryLifecycleEvents(beginEpochMs: Long, endEpochMs: Long): List<UsageLifecycleEvent> =
+        queryResumeEvents(beginEpochMs, endEpochMs).map { event ->
+            UsageLifecycleEvent(
+                packageName = event.packageName,
+                activityName = event.activityName,
+                kind = UsageLifecycleEventKind.ACTIVITY_RESUMED,
+                timestampEpochMs = event.timestampEpochMs,
+            )
+        }
 }
 
 interface MruPersistenceStore {
