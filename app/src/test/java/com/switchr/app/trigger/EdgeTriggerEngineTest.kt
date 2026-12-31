@@ -3955,7 +3955,8 @@ class EdgeTriggerEngineTest {
             windows = listOf(win758.copy(isActive = false), win790.copy(isActive = true)),
         )
         assertEquals(AppProfileKey(dualPkg, 10), mRes?.correctedApp)
-        val privN = coord.onPrivilegedTopTaskObserved(
+        // 790 is ALREADY confirmed at (dualPkg, 10), so 4B reporting (dualPkg, 10) must NOT poison or consume sibling N(758)
+        val privNBlocked = coord.onPrivilegedTopTaskObserved(
             topPackageName = dualPkg,
             topUserId = 10,
             isVisible = true,
@@ -3964,10 +3965,59 @@ class EdgeTriggerEngineTest {
             homePackages = homePkgs,
             observedWindows = listOf(win758.copy(isActive = false), win790.copy(isActive = true)),
         )
+        assertNull(privNBlocked.correctedWorkProfileApp)
+        assertEquals(0L, privNBlocked.confirmedChainId)
+        assertEquals(AppProfileKey(dualPkg, 0), coord.peekTrackedWindowApp(758))
+
+        // When 790 is NOT confirmed at (dualPkg, 10) (e.g. confirmed at u0), 4B(dualPkg, 10) corrects inactive 758 with targetWindowIsActive = false
+        coord.clear()
+        coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            758,
+            dualPkg,
+            listOf(win758),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 3_400L,
+            eventClassName = "android.widget.FrameLayout",
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = 71_000L,
+        )
+        coord.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            790,
+            dualPkg,
+            listOf(win758.copy(isActive = false), win790.copy(isActive = true)),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 3_500L,
+            eventClassName = "com.pedidosya.MainActivity",
+            eventUserId = 0,
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = 71_100L,
+        )
+        val privN = coord.onPrivilegedTopTaskObserved(
+            topPackageName = dualPkg,
+            topUserId = 10,
+            isVisible = true,
+            nowUptimeMs = 3_600L,
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            observedWindows = listOf(win758.copy(isActive = false), win790.copy(isActive = true)),
+        )
         assertEquals(AppProfileKey(dualPkg, 10), privN.correctedWorkProfileApp)
         assertEquals(0, privN.correctedPreviousUserId)
         assertEquals(0L, privN.confirmedChainId)
         assertFalse(privN.targetWindowIsActive)
+        assertEquals(AppProfileKey(dualPkg, 10), coord.peekTrackedWindowApp(758))
+        assertEquals(AppProfileKey(dualPkg, 0), coord.peekTrackedWindowApp(790))
+        assertEquals(0, coord.state.currentForegroundUserId)
 
         // 3. Tainted by later same-pkg proven launch degrades starting window (null) and real activity (provisionalUserId)
         coord.clear()
@@ -4038,5 +4088,208 @@ class EdgeTriggerEngineTest {
         assertNull(taintedOut?.correctedApp)
         assertEquals(0, taintedOut?.resolvedUserId)
         assertEquals(taintedReal.dualProfileChainId, taintedOut?.confirmedChainId)
+    }
+
+    @Test
+    fun dualProfileCrossInstanceMonotonicIdsSymmetric4bAntiPoisoningAndLruEviction() {
+        val ownPkg = "com.switchr.app"
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val dualPkg = "com.pedidosya"
+        val nonApps = setOf(WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE)
+        val homePkgs = setOf(homePkg)
+        val validPkgs = setOf(dualPkg, homePkg)
+        val validApps = setOf(
+            AppProfileKey(dualPkg, 0),
+            AppProfileKey(dualPkg, 10),
+            AppProfileKey(homePkg, 0),
+        )
+        val dualResolver: (String) -> Int? = { if (it == dualPkg) 10 else null }
+        val topHalf = ScreenRect(0, 0, 1080, 1200)
+        val botHalf = ScreenRect(0, 1224, 1080, 2424)
+        val win758 = ObservedWindow(758, WindowKind.APPLICATION, topHalf, isActive = true)
+        val win790 = ObservedWindow(790, WindowKind.APPLICATION, botHalf, isActive = false)
+
+        // (a) Cross-instance monotonic process-wide chainId & epoch across reconnects
+        val coord1 = ForegroundResolutionCoordinator()
+        val first = coord1.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            758,
+            dualPkg,
+            listOf(win758),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 1_000L,
+            eventClassName = "com.pedidosya.MainActivity",
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = 50_000L,
+        )
+        val coord2 = ForegroundResolutionCoordinator()
+        val second = coord2.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            758,
+            dualPkg,
+            listOf(win758),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 2_000L,
+            eventClassName = "com.pedidosya.MainActivity",
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = 51_000L,
+        )
+        assertTrue(second.dualProfileChainId > first.dualProfileChainId)
+        assertTrue(second.dualProfileEpoch > first.dualProfileEpoch)
+
+        // (d)(i) Split-Screen 4B: 758 confirmed pkg@u0, 790 pending chain -> 4B(pkg, 0) must NOT consume 790 (for activeWinId = 758 or 790)
+        val coordSplit = ForegroundResolutionCoordinator()
+        coordSplit.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            758,
+            dualPkg,
+            listOf(win758),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 3_000L,
+            eventClassName = "com.pedidosya.MainActivity",
+            eventUserId = 0,
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = 60_000L,
+        )
+        val pending790 = coordSplit.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            790,
+            dualPkg,
+            listOf(win758.copy(isActive = false), win790.copy(isActive = true)),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 3_100L,
+            eventClassName = "com.pedidosya.MainActivity",
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = 60_100L,
+        )
+        val noOpOn758 = coordSplit.onPrivilegedTopTaskObserved(
+            topPackageName = dualPkg,
+            topUserId = 0,
+            isVisible = true,
+            nowUptimeMs = 3_150L,
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            observedWindows = listOf(win758.copy(isActive = true), win790.copy(isActive = false)),
+        )
+        assertNull(noOpOn758.correctedWorkProfileApp)
+        assertEquals(0L, noOpOn758.confirmedChainId)
+        assertTrue(coordSplit.isDualProfileEpochActive(pending790.dualProfileEpoch))
+
+        val noOpOn790 = coordSplit.onPrivilegedTopTaskObserved(
+            topPackageName = dualPkg,
+            topUserId = 0,
+            isVisible = true,
+            nowUptimeMs = 3_200L,
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            observedWindows = listOf(win758.copy(isActive = false), win790.copy(isActive = true)),
+        )
+        assertNull(noOpOn790.correctedWorkProfileApp)
+        assertEquals(0L, noOpOn790.confirmedChainId)
+        assertTrue(coordSplit.isDualProfileEpochActive(pending790.dualProfileEpoch))
+
+        // (d)(ii) Both panes already resolved (758@u0, 790@u10, matchedChain == null): tapping 758 + 4B(pkg, 10) must NOT overwrite 758
+        val coordBoth = ForegroundResolutionCoordinator()
+        coordBoth.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            758,
+            dualPkg,
+            listOf(win758),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 4_000L,
+            eventClassName = "com.pedidosya.MainActivity",
+            eventUserId = 0,
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = 70_000L,
+        )
+        coordBoth.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            790,
+            dualPkg,
+            listOf(win758.copy(isActive = false), win790.copy(isActive = true)),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 4_100L,
+            eventClassName = "com.pedidosya.MainActivity",
+            eventUserId = 10,
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = 70_100L,
+        )
+        val focus758 = coordBoth.reconcileFromObservedWindows(
+            windows = listOf(win758.copy(isActive = true), win790.copy(isActive = false)),
+            nowUptimeMs = 4_200L,
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            knownNonAppPackages = nonApps,
+            knownValidForegroundPackages = validPkgs,
+            knownValidForegroundApps = validApps,
+        )
+        assertEquals(0, focus758?.userId)
+        val noOpBoth = coordBoth.onPrivilegedTopTaskObserved(
+            topPackageName = dualPkg,
+            topUserId = 10,
+            isVisible = true,
+            nowUptimeMs = 4_250L,
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            observedWindows = listOf(win758.copy(isActive = true), win790.copy(isActive = false)),
+        )
+        assertNull(noOpBoth.correctedWorkProfileApp)
+        assertEquals(0L, noOpBoth.confirmedChainId)
+        assertEquals(AppProfileKey(dualPkg, 0), coordBoth.peekTrackedWindowApp(758))
+        assertEquals(AppProfileKey(dualPkg, 10), coordBoth.peekTrackedWindowApp(790))
+        assertEquals(0, coordBoth.state.currentForegroundUserId)
+
+        // (f) Explicit LRU eviction at MAX_PENDING_DUAL_PROFILE_CHAINS (4)
+        val coordEvict = ForegroundResolutionCoordinator()
+        val extraDualPkgs = (1..5).map { "com.dual.evict$it" }
+        val extraValidApps = extraDualPkgs.flatMap { listOf(AppProfileKey(it, 0), AppProfileKey(it, 10)) }.toSet()
+        val extraValidPkgs = extraDualPkgs.toSet() + homePkg
+        val extraResolver: (String) -> Int? = { if (it in extraDualPkgs) 10 else null }
+        val epochs = extraDualPkgs.mapIndexed { idx, pkg ->
+            val win = ObservedWindow(800 + idx, WindowKind.APPLICATION, pixel9Portrait, isActive = true)
+            coordEvict.onWindowStateChanged(
+                WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                800 + idx,
+                pkg,
+                listOf(win),
+                nonApps,
+                ownPkg,
+                extraValidPkgs,
+                homePkgs,
+                nowUptimeMs = 5_000L + idx * 10L,
+                eventClassName = "$pkg.Main",
+                knownValidForegroundApps = extraValidApps,
+                dualSecondaryProfileUserIdResolver = extraResolver,
+                wallClockEpochMs = 80_000L + idx * 10L,
+            ).dualProfileEpoch
+        }
+        assertFalse(coordEvict.isDualProfileEpochActive(epochs[0]))
+        for (i in 1..4) {
+            assertTrue(coordEvict.isDualProfileEpochActive(epochs[i]))
+        }
     }
 }

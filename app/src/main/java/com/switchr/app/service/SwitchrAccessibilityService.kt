@@ -79,6 +79,7 @@ import com.switchr.app.trigger.EdgeTriggerPersistenceSnapshot
 import com.switchr.app.trigger.EdgeTriggerRuntimeHub
 import com.switchr.app.trigger.ForegroundCoordinatorState
 import com.switchr.app.trigger.ForegroundResolutionCoordinator
+import com.switchr.app.trigger.ForegroundWinEventOutcome
 import com.switchr.app.trigger.ObservedWindow
 import com.switchr.app.trigger.PendingLaunchState
 import com.switchr.app.trigger.ScreenRect
@@ -1197,11 +1198,15 @@ class SwitchrAccessibilityService : AccessibilityService() {
                         }
                     }
                 }
-            } else if (ctrl != null &&
-                ctrl.capabilityState is PrivilegedCapabilityState.ShizukuReady &&
-                ctrl.isRunningTasksCacheExpired()
-            ) {
-                privilegedRefreshFlow?.tryEmit(Unit)
+            } else {
+                dispatchNonDeferred4bRefresh(
+                    outcome = outcome,
+                    multiProfilePackages = cachedMultiProfilePackages,
+                    isShizukuReady = ctrl?.capabilityState is PrivilegedCapabilityState.ShizukuReady,
+                    isCacheExpired = { ctrl?.isRunningTasksCacheExpired() == true },
+                    invalidateCache = { ctrl?.invalidateRunningTasksCache() },
+                    emitRefresh = { privilegedRefreshFlow?.tryEmit(Unit) },
+                )
             }
         } else {
             if (!quickSearchActive) {
@@ -2366,6 +2371,41 @@ internal fun shouldIgnoreAccessibilityEventDuringQuickSearch(
     return pkg == ownPackageName.trim() ||
         pkg == WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE ||
         pkg in knownImePackages
+}
+
+internal fun shouldInvalidateMultiProfile4bCache(
+    outcome: ForegroundWinEventOutcome,
+    multiProfilePackages: Set<String>,
+): Boolean {
+    if (outcome.requiresAsyncWebApkRefresh || outcome.requiresDualProfileDisambiguation) {
+        return false
+    }
+    val pkg = outcome.packageName ?: return false
+    return pkg in multiProfilePackages &&
+        (pkg != outcome.prevForeground || outcome.userId != outcome.prevUserId)
+}
+
+internal fun dispatchNonDeferred4bRefresh(
+    outcome: ForegroundWinEventOutcome,
+    multiProfilePackages: Set<String>,
+    isShizukuReady: Boolean,
+    isCacheExpired: () -> Boolean,
+    invalidateCache: () -> Unit,
+    emitRefresh: () -> Unit,
+): Boolean {
+    if (shouldInvalidateMultiProfile4bCache(outcome, multiProfilePackages)) {
+        invalidateCache()
+        if (isShizukuReady) {
+            emitRefresh()
+            return true
+        }
+        return false
+    }
+    if (isShizukuReady && isCacheExpired()) {
+        emitRefresh()
+        return true
+    }
+    return false
 }
 
 internal val DUAL_PROFILE_REAL_ACTIVITY_SETTLE_DELAYS_MS: LongArray = longArrayOf(150L)

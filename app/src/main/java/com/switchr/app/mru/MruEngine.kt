@@ -538,6 +538,12 @@ class MruEngine(
         val provisionalInsertedEpochMs: Long,
         val entriesBeforeChainByUserId: Map<Int, MruEntry>,
         val preHydrationEntriesBeforeChain: List<MruEntry>,
+        val createdAtClockMs: Long,
+    )
+
+    private data class ResolvedChainOutcome(
+        val packageName: String,
+        val resolvedUserId: Int,
     )
 
     private data class CandidateRank(
@@ -578,7 +584,7 @@ class MruEngine(
     private var lastPersistenceError: String? = null
     private val pendingPreHydrationEntries = ArrayList<MruEntry>()
     private val provisionalBackupsByChainId = LinkedHashMap<Long, ProvisionalChainBackup>()
-    private val recentlyResolvedChainUserIds = LinkedHashMap<Long, Int>()
+    private val recentlyResolvedChainUserIds = LinkedHashMap<Long, ResolvedChainOutcome>()
 
     private val eventChannel = Channel<QueueItem>(
         capacity = EVENT_CHANNEL_CAPACITY,
@@ -714,63 +720,72 @@ class MruEngine(
     ) {
         if (chainId <= 0L || resolvedUserId < 0) return
         mutex.withLock {
-            val removed = provisionalBackupsByChainId.remove(chainId)
-            if (removed != null && resolvedUserId != removed.provisionalUserId) {
+            val pendingBackup = provisionalBackupsByChainId[chainId]
+            if (pendingBackup != null && resolvedUserId != pendingBackup.provisionalUserId) {
                 applyProfileCorrectionLocked(
-                    pkg = removed.packageName,
-                    fromUserId = removed.provisionalUserId,
+                    pkg = pendingBackup.packageName,
+                    fromUserId = pendingBackup.provisionalUserId,
                     toUserId = resolvedUserId,
-                    matchingBackup = removed,
+                    matchingBackup = pendingBackup,
                     chainId = chainId,
                     capturedAtEpochMs = capturedAtEpochMs,
                     updateCurrentForeground = true,
                 )
                 return@withLock
             }
+            val confirmedEntry = pendingBackup?.let {
+                MruEntry(
+                    packageName = it.packageName,
+                    activityName = it.provisionalActivityName,
+                    lastActiveEpochMs = it.provisionalInsertedEpochMs,
+                    userId = resolvedUserId,
+                )
+            }
+            val pkgForCommit = pendingBackup?.packageName.orEmpty()
+            if (!isHydrated) {
+                commitChainResolutionLocked(
+                    chainId = chainId,
+                    packageName = pkgForCommit,
+                    resolvedUserId = resolvedUserId,
+                    siblingBaseUpdateEntry = confirmedEntry,
+                )
+                return@withLock
+            }
             var entriesChanged = false
             var confirmedEntryToPropagate: MruEntry? = null
             var candidateState = committedState
-            if (removed != null) {
-                val confirmedEntry = MruEntry(
-                    packageName = removed.packageName,
-                    activityName = removed.provisionalActivityName,
-                    lastActiveEpochMs = removed.provisionalInsertedEpochMs,
-                    userId = resolvedUserId,
-                )
-                if (!isHydrated) {
-                    updateSiblingBackupsPreHydrationLocked(removed.packageName, confirmedEntry)
-                } else if (removed.packageName !in cachedImePackages &&
-                    removed.packageName !in cachedHomePackages &&
-                    (!cachedCatalog.isAuthoritative || cachedCatalog.find(confirmedEntry.profileKey) != null)
-                ) {
-                    confirmedEntryToPropagate = confirmedEntry
-                    val existing = committedState.mruEntries.firstOrNull {
-                        it.profileKey == confirmedEntry.profileKey
+            if (confirmedEntry != null &&
+                confirmedEntry.packageName !in cachedImePackages &&
+                confirmedEntry.packageName !in cachedHomePackages &&
+                (!cachedCatalog.isAuthoritative || cachedCatalog.find(confirmedEntry.profileKey) != null)
+            ) {
+                confirmedEntryToPropagate = confirmedEntry
+                val existing = committedState.mruEntries.firstOrNull {
+                    it.profileKey == confirmedEntry.profileKey
+                }
+                if (existing == null || existing.lastActiveEpochMs < confirmedEntry.lastActiveEpochMs) {
+                    val working = ArrayList<MruEntry>(committedState.mruEntries.size + 1)
+                    for (entry in committedState.mruEntries) {
+                        if (entry.profileKey != confirmedEntry.profileKey) {
+                            working += entry
+                        }
                     }
-                    if (existing == null || existing.lastActiveEpochMs < confirmedEntry.lastActiveEpochMs) {
-                        val working = ArrayList<MruEntry>(committedState.mruEntries.size + 1)
-                        for (entry in committedState.mruEntries) {
-                            if (entry.profileKey != confirmedEntry.profileKey) {
-                                working += entry
-                            }
-                        }
-                        val insertIdx = working.indexOfFirst {
-                            it.lastActiveEpochMs < confirmedEntry.lastActiveEpochMs
-                        }.let { if (it < 0) working.size else it }
-                        working.add(insertIdx, confirmedEntry)
-                        val truncated = if (working.size > MAX_MRU_HISTORY_SIZE) {
-                            java.util.List.copyOf(working.subList(0, MAX_MRU_HISTORY_SIZE))
-                        } else {
-                            java.util.List.copyOf(working)
-                        }
-                        if (truncated != committedState.mruEntries) {
-                            candidateState = committedState.copy(mruEntries = truncated)
-                            entriesChanged = true
-                        }
+                    val insertIdx = working.indexOfFirst {
+                        it.lastActiveEpochMs < confirmedEntry.lastActiveEpochMs
+                    }.let { if (it < 0) working.size else it }
+                    working.add(insertIdx, confirmedEntry)
+                    val truncated = if (working.size > MAX_MRU_HISTORY_SIZE) {
+                        java.util.List.copyOf(working.subList(0, MAX_MRU_HISTORY_SIZE))
+                    } else {
+                        java.util.List.copyOf(working)
+                    }
+                    if (truncated != committedState.mruEntries) {
+                        candidateState = committedState.copy(mruEntries = truncated)
+                        entriesChanged = true
                     }
                 }
             }
-            if (isHydrated && (entriesChanged || mruDirty || isPersistenceDegraded)) {
+            if (entriesChanged || mruDirty || isPersistenceDegraded) {
                 try {
                     if (isPersistenceDegraded) {
                         persistence.writeState(candidateState)
@@ -794,12 +809,12 @@ class MruEngine(
                     isPersistenceDegraded = true
                 }
             }
-            if (removed != null || chainId !in recentlyResolvedChainUserIds) {
-                recordRecentlyResolvedChainLocked(chainId, resolvedUserId)
-            }
-            if (confirmedEntryToPropagate != null) {
-                updateSiblingBackupsEntryLocked(confirmedEntryToPropagate.packageName, confirmedEntryToPropagate)
-            }
+            commitChainResolutionLocked(
+                chainId = chainId,
+                packageName = pkgForCommit,
+                resolvedUserId = resolvedUserId,
+                siblingBaseUpdateEntry = confirmedEntryToPropagate,
+            )
             if (entriesChanged) {
                 publishSnapshotLocked()
             }
@@ -826,7 +841,7 @@ class MruEngine(
         }
         mutex.withLock {
             val matchingBackup = if (chainId > 0L) {
-                provisionalBackupsByChainId.remove(chainId)?.takeIf { it.packageName == pkg }
+                provisionalBackupsByChainId[chainId]?.takeIf { it.packageName == pkg }
             } else {
                 null
             }
@@ -887,10 +902,12 @@ class MruEngine(
                 val excess = pendingPreHydrationEntries.size - MAX_PENDING_PRE_HYDRATION
                 repeat(excess) { pendingPreHydrationEntries.removeAt(0) }
             }
-            updateSiblingBackupsPreHydrationLocked(pkg, preToEntry)
-            if (chainId > 0L) {
-                recordRecentlyResolvedChainLocked(chainId, toUserId)
-            }
+            commitChainResolutionLocked(
+                chainId = chainId,
+                packageName = pkg,
+                resolvedUserId = toUserId,
+                siblingBaseUpdateEntry = preToEntry,
+            )
             if (updateCurrentForeground && pendingLastValidForegroundApp == fromKey) {
                 pendingLastValidForegroundApp = toKey
             }
@@ -974,16 +991,7 @@ class MruEngine(
             java.util.List.copyOf(working)
         }
 
-        val prevForeground = currentExternalForegroundPackage
-        val prevUserId = currentExternalForegroundUserId
-        if (shouldPromoteForeground) {
-            currentExternalForegroundPackage = pkg
-            currentExternalForegroundUserId = toUserId
-        }
-
         val entriesChanged = truncated != committedState.mruEntries
-        val foregroundChanged = prevForeground != currentExternalForegroundPackage ||
-            prevUserId != currentExternalForegroundUserId
         if (entriesChanged || mruDirty || isPersistenceDegraded) {
             val candidateState = committedState.copy(mruEntries = truncated)
             try {
@@ -997,8 +1005,6 @@ class MruEngine(
                 isPersistenceDegraded = false
                 lastPersistenceError = null
             } catch (e: CancellationException) {
-                currentExternalForegroundPackage = prevForeground
-                currentExternalForegroundUserId = prevUserId
                 throw e
             } catch (e: Exception) {
                 onErrorLogger(
@@ -1012,24 +1018,63 @@ class MruEngine(
             }
         }
 
-        if (chainId > 0L) {
-            recordRecentlyResolvedChainLocked(chainId, toUserId)
+        val foregroundChanged = shouldPromoteForeground
+        if (shouldPromoteForeground) {
+            currentExternalForegroundPackage = pkg
+            currentExternalForegroundUserId = toUserId
         }
-        updateSiblingBackupsEntryLocked(pkg, toEntry)
+        commitChainResolutionLocked(
+            chainId = chainId,
+            packageName = pkg,
+            resolvedUserId = toUserId,
+            siblingBaseUpdateEntry = toEntry,
+        )
 
         if (entriesChanged || foregroundChanged) {
             publishSnapshotLocked()
         }
     }
 
-    private fun recordRecentlyResolvedChainLocked(chainId: Long, resolvedUserId: Int) {
-        if (chainId <= 0L || resolvedUserId < 0) return
+    private fun commitChainResolutionLocked(
+        chainId: Long,
+        packageName: String,
+        resolvedUserId: Int,
+        siblingBaseUpdateEntry: MruEntry?,
+    ) {
+        if (chainId > 0L) {
+            provisionalBackupsByChainId.remove(chainId)
+            recordRecentlyResolvedChainLocked(chainId, packageName, resolvedUserId)
+        }
+        if (siblingBaseUpdateEntry != null) {
+            if (isHydrated) {
+                updateSiblingBackupsEntryLocked(
+                    siblingBaseUpdateEntry.packageName,
+                    siblingBaseUpdateEntry,
+                )
+            } else {
+                updateSiblingBackupsPreHydrationLocked(
+                    siblingBaseUpdateEntry.packageName,
+                    siblingBaseUpdateEntry,
+                )
+            }
+        }
+    }
+
+    private fun recordRecentlyResolvedChainLocked(
+        chainId: Long,
+        packageName: String,
+        resolvedUserId: Int,
+    ) {
+        if (chainId <= 0L || packageName.isBlank() || resolvedUserId < 0) return
         recentlyResolvedChainUserIds.remove(chainId)
         while (recentlyResolvedChainUserIds.size >= MAX_RECENTLY_RESOLVED_CHAINS) {
             val oldestKey = recentlyResolvedChainUserIds.keys.firstOrNull() ?: break
             recentlyResolvedChainUserIds.remove(oldestKey)
         }
-        recentlyResolvedChainUserIds[chainId] = resolvedUserId
+        recentlyResolvedChainUserIds[chainId] = ResolvedChainOutcome(
+            packageName = packageName,
+            resolvedUserId = resolvedUserId,
+        )
     }
 
     private fun updateSiblingBackupsEntryLocked(
@@ -1089,6 +1134,19 @@ class MruEngine(
         provisionalInsertedEpochMs: Long,
     ) {
         if (chainId <= 0L || chainId in provisionalBackupsByChainId) return
+        val nowTs = clock.nowEpochMs()
+        if (provisionalBackupsByChainId.isNotEmpty()) {
+            val iterator = provisionalBackupsByChainId.entries.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next()
+                val backup = entry.value
+                if (nowTs < backup.createdAtClockMs) {
+                    entry.setValue(backup.copy(createdAtClockMs = nowTs))
+                } else if (nowTs - backup.createdAtClockMs > MAX_SETTLE_WALL_CLOCK_JUMP_MS) {
+                    iterator.remove()
+                }
+            }
+        }
         val sibling = provisionalBackupsByChainId.values.firstOrNull { it.packageName == packageName }
         val baseEntriesByUid = sibling?.entriesBeforeChainByUserId ?: run {
             val filtered = committedState.mruEntries.filter { it.packageName == packageName }
@@ -1114,6 +1172,7 @@ class MruEngine(
             provisionalInsertedEpochMs = provisionalInsertedEpochMs,
             entriesBeforeChainByUserId = baseEntriesByUid,
             preHydrationEntriesBeforeChain = basePreHydration,
+            createdAtClockMs = nowTs,
         )
     }
 
@@ -1810,7 +1869,7 @@ class MruEngine(
                 return@withLock
             }
 
-            if (filteredEntries != committedState.mruEntries || isPersistenceDegraded) {
+            if (filteredEntries != committedState.mruEntries || isPersistenceDegraded || mruDirty) {
                 try {
                     if (isPersistenceDegraded) {
                         persistence.writeState(candidateState)
@@ -1987,7 +2046,7 @@ class MruEngine(
                 return@withLock
             }
 
-            if (prunedState != committedState || isPersistenceDegraded) {
+            if (prunedState != committedState || isPersistenceDegraded || mruDirty) {
                 try {
                     persistence.writeState(prunedState)
                     committedState = prunedState
@@ -2311,7 +2370,7 @@ class MruEngine(
         }
 
         val candidateState = transform(committedState)
-        if (candidateState == committedState && !isPersistenceDegraded) {
+        if (candidateState == committedState && !isPersistenceDegraded && !mruDirty) {
             publishSnapshotLocked()
             return@withLock MruMutationResult.Committed
         }
@@ -2363,9 +2422,9 @@ class MruEngine(
             var effectiveUserId = signal.eventUserId
             var effectiveChainId = signal.provisionalChainId
             if (effectiveChainId > 0L) {
-                val alreadyResolvedUid = recentlyResolvedChainUserIds[effectiveChainId]
-                if (alreadyResolvedUid != null) {
-                    effectiveUserId = alreadyResolvedUid
+                val alreadyResolved = recentlyResolvedChainUserIds[effectiveChainId]
+                if (alreadyResolved != null && alreadyResolved.packageName == pkg) {
+                    effectiveUserId = alreadyResolved.resolvedUserId
                     effectiveChainId = 0L
                 }
             }
@@ -2512,7 +2571,7 @@ class MruEngine(
                     committedState = committedState.copy(mruEntries = normalizedEntries)
                     mruDirty = true
                 }
-            } else if (entriesChanged || isPersistenceDegraded) {
+            } else if (entriesChanged || isPersistenceDegraded || mruDirty) {
                 val candidateState = committedState.copy(mruEntries = normalizedEntries)
                 try {
                     if (isPersistenceDegraded) {

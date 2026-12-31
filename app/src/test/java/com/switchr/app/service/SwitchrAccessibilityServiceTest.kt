@@ -3873,4 +3873,333 @@ class SwitchrAccessibilityServiceTest {
         assertEquals(AppProfileKey(slackPkg, 0), engine.state.value.quickSwitchTarget?.primaryProfileKey)
         engine.close()
     }
+
+    @Test
+    fun reconnectSharesMonotonicChainIdsSplitScreen4bAntiPoisoningAndMultiProfileCacheInvalidation() = runTest {
+        val ownPkg = "com.switchr.app"
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val dualPkg = "com.pedidosya"
+        val slackPkg = "com.slack"
+        val topHalf = ScreenRect(0, 0, 1080, 1200)
+        val botHalf = ScreenRect(0, 1224, 1080, 2424)
+        val screen = ScreenRect(0, 0, 1080, 2424)
+        val homePkgs = setOf(homePkg)
+        val nonApps = setOf(WindowSnapshotAnalyzer.SYSTEM_UI_PACKAGE)
+        val catalogMap = mapOf(
+            AppProfileKey(dualPkg, 0) to LaunchableAppInfo(dualPkg, "$dualPkg.Main0", "PedidosYa", 0, false),
+            AppProfileKey(dualPkg, 10) to LaunchableAppInfo(dualPkg, "$dualPkg.Main10", "PedidosYa W", 10, true),
+            AppProfileKey(slackPkg, 0) to LaunchableAppInfo(slackPkg, "$slackPkg.Main", "Slack", 0, false),
+        )
+        val validPkgs = setOf(dualPkg, slackPkg, homePkg)
+        val validApps = catalogMap.keys + AppProfileKey(homePkg, 0)
+        val dualResolver: (String) -> Int? = { if (it == dualPkg) 10 else null }
+
+        var nowWall = 50_000L
+        var persisted = MruPersistedState(
+            mruEntries = listOf(MruEntry(dualPkg, "$dualPkg.Main0", 40_000L, 0)),
+        )
+        val sharedEngine = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = object : LaunchableAppCatalog {
+                override fun queryLaunchableApps(): CatalogSnapshot = CatalogSnapshot.fromKeyedApps(catalogMap)
+            },
+            imeResolver = object : ImePackageResolver {
+                override fun queryImePackages(): Set<String> = emptySet()
+            },
+            homeResolver = { homePkgs },
+            usageStatsGateway = object : UsageStatsGateway {
+                override fun checkPermission(): UsageStatsPermissionState = UsageStatsPermissionState.DENIED
+                override fun queryResumeEvents(beginEpochMs: Long, endEpochMs: Long): List<UsageResumeEvent> = emptyList()
+            },
+            persistence = object : MruPersistenceStore {
+                override suspend fun readState(): MruPersistedState = persisted
+                override suspend fun writeState(state: MruPersistedState) { persisted = state }
+                override suspend fun writeMruEntries(entries: List<MruEntry>) {
+                    persisted = persisted.copy(mruEntries = entries)
+                }
+            },
+            clock = com.switchr.app.mru.MruClock { nowWall },
+            engineScope = backgroundScope,
+        )
+        sharedEngine.hydrate()
+
+        // (a) Reconnect: new ForegroundResolutionCoordinator against same shared MruEngine uses strictly higher chainId
+        val fgSession1 = ForegroundResolutionCoordinator()
+        val s1 = fgSession1.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            758,
+            dualPkg,
+            listOf(ObservedWindow(758, WindowKind.APPLICATION, screen, isActive = true)),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 1_000L,
+            eventClassName = "$dualPkg.Main0",
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = nowWall,
+        )
+        sharedEngine.recordWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            758,
+            dualPkg,
+            capturedAtEpochMs = nowWall,
+            eventUserId = s1.userId,
+            provisionalChainId = s1.dualProfileChainId,
+        )
+        sharedEngine.correctProvisionalProfileAttribution(dualPkg, 0, 10, chainId = s1.dualProfileChainId, capturedAtEpochMs = nowWall + 50L)
+
+        nowWall += 2_000L
+        val fgSession2 = ForegroundResolutionCoordinator()
+        val s2 = fgSession2.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            758,
+            dualPkg,
+            listOf(ObservedWindow(758, WindowKind.APPLICATION, screen, isActive = true)),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 3_000L,
+            eventClassName = "$dualPkg.Main0",
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = nowWall,
+        )
+        assertTrue(s2.dualProfileChainId > s1.dualProfileChainId)
+        assertTrue(s2.dualProfileEpoch > s1.dualProfileEpoch)
+        // Session 2 chain enters as u0 provisional without colliding with resolved session 1 chain
+        sharedEngine.recordWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            758,
+            dualPkg,
+            capturedAtEpochMs = nowWall,
+            eventUserId = s2.userId,
+            provisionalChainId = s2.dualProfileChainId,
+        )
+        assertEquals(0, sharedEngine.state.value.currentExternalForegroundUserId)
+        assertEquals(AppProfileKey(dualPkg, 0), sharedEngine.state.value.mruHistory.first().profileKey)
+
+        // (d)(i) Split-Screen 4B anti-poisoning: 758 confirmed pkg@u0 + 790 pending chain -> 4B(pkg, 0) must NOT consume 790
+        val fgSplitPending = ForegroundResolutionCoordinator()
+        val win758 = ObservedWindow(758, WindowKind.APPLICATION, topHalf, isActive = true)
+        val win790 = ObservedWindow(790, WindowKind.APPLICATION, botHalf, isActive = false)
+        fgSplitPending.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            758,
+            dualPkg,
+            listOf(win758),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 3_500L,
+            eventClassName = "$dualPkg.Main0",
+            eventUserId = 0,
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = nowWall + 50L,
+        )
+        val pending790 = fgSplitPending.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            790,
+            dualPkg,
+            listOf(win758.copy(isActive = false), win790.copy(isActive = true)),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 3_600L,
+            eventClassName = "$dualPkg.Main0",
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = nowWall + 60L,
+        )
+        val noConsume758 = fgSplitPending.onPrivilegedTopTaskObserved(
+            topPackageName = dualPkg,
+            topUserId = 0,
+            isVisible = true,
+            nowUptimeMs = 3_650L,
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            observedWindows = listOf(win758.copy(isActive = true), win790.copy(isActive = false)),
+        )
+        val noConsume790 = fgSplitPending.onPrivilegedTopTaskObserved(
+            topPackageName = dualPkg,
+            topUserId = 0,
+            isVisible = true,
+            nowUptimeMs = 3_700L,
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            observedWindows = listOf(win758.copy(isActive = false), win790.copy(isActive = true)),
+        )
+        assertNull(noConsume758.correctedWorkProfileApp)
+        assertEquals(0L, noConsume758.confirmedChainId)
+        assertNull(noConsume790.correctedWorkProfileApp)
+        assertEquals(0L, noConsume790.confirmedChainId)
+        assertTrue(fgSplitPending.isDualProfileEpochActive(pending790.dualProfileEpoch))
+
+        // (d)(ii) Split-Screen 4B anti-poisoning E2E: both panes resolved (758@u0, 790@u10), tap 758 + 4B(pkg, 10) keeps both in MRU with 0 correction
+        val fgSplit = ForegroundResolutionCoordinator()
+        fgSplit.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            758,
+            dualPkg,
+            listOf(win758),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 4_000L,
+            eventClassName = "$dualPkg.Main0",
+            eventUserId = 0,
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = nowWall + 100L,
+        )
+        fgSplit.onWindowStateChanged(
+            WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+            790,
+            dualPkg,
+            listOf(win758.copy(isActive = false), win790.copy(isActive = true)),
+            nonApps,
+            ownPkg,
+            validPkgs,
+            homePkgs,
+            nowUptimeMs = 4_100L,
+            eventClassName = "$dualPkg.Main10",
+            eventUserId = 10,
+            knownValidForegroundApps = validApps,
+            dualSecondaryProfileUserIdResolver = dualResolver,
+            wallClockEpochMs = nowWall + 200L,
+        )
+        fgSplit.reconcileFromObservedWindows(
+            windows = listOf(win758.copy(isActive = true), win790.copy(isActive = false)),
+            nowUptimeMs = 4_200L,
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            knownNonAppPackages = nonApps,
+            knownValidForegroundPackages = validPkgs,
+            knownValidForegroundApps = validApps,
+        )
+        val noPoison = fgSplit.onPrivilegedTopTaskObserved(
+            topPackageName = dualPkg,
+            topUserId = 10,
+            isVisible = true,
+            nowUptimeMs = 4_250L,
+            ownPackageName = ownPkg,
+            homePackages = homePkgs,
+            observedWindows = listOf(win758.copy(isActive = true), win790.copy(isActive = false)),
+        )
+        assertNull(noPoison.correctedWorkProfileApp)
+        assertEquals(0L, noPoison.confirmedChainId)
+        assertEquals(AppProfileKey(dualPkg, 0), fgSplit.peekTrackedWindowApp(758))
+        assertEquals(AppProfileKey(dualPkg, 10), fgSplit.peekTrackedWindowApp(790))
+        assertEquals(0, fgSplit.state.currentForegroundUserId)
+        assertTrue(sharedEngine.state.value.mruHistory.any { it.profileKey == AppProfileKey(dualPkg, 0) })
+        assertTrue(sharedEngine.state.value.mruHistory.any { it.profileKey == AppProfileKey(dualPkg, 10) })
+
+        // (e) Already-mapped multi-profile window foreground change invalidates 4B cache and emits refresh before 2s TTL expires
+        val multiPkgs = setOf(dualPkg)
+        var invalidateCalls = 0
+        var emitCalls = 0
+        val mappedDualReturn = com.switchr.app.trigger.ForegroundWinEventOutcome(
+            packageName = dualPkg,
+            prevForeground = slackPkg,
+            reason = WindowSnapshotAnalyzer.REASON_ACCEPTED_APP,
+            matchedWindowKind = WindowKind.APPLICATION,
+            shouldPropagateToMru = true,
+            shouldNotifyHomeState = true,
+            enteredOwnOrHome = false,
+            userId = 0,
+            prevUserId = 0,
+        )
+        assertTrue(
+            dispatchNonDeferred4bRefresh(
+                outcome = mappedDualReturn,
+                multiProfilePackages = multiPkgs,
+                isShizukuReady = true,
+                isCacheExpired = { false },
+                invalidateCache = { invalidateCalls++ },
+                emitRefresh = { emitCalls++ },
+            ),
+        )
+        assertEquals(1, invalidateCalls)
+        assertEquals(1, emitCalls)
+
+        // Profile-only change on same multi-profile package also invalidates and emits
+        assertTrue(
+            dispatchNonDeferred4bRefresh(
+                outcome = mappedDualReturn.copy(prevForeground = dualPkg, userId = 10, prevUserId = 0),
+                multiProfilePackages = multiPkgs,
+                isShizukuReady = true,
+                isCacheExpired = { false },
+                invalidateCache = { invalidateCalls++ },
+                emitRefresh = { emitCalls++ },
+            ),
+        )
+        assertEquals(2, invalidateCalls)
+        assertEquals(2, emitCalls)
+
+        // Negative cases: non-multi-profile package, unchanged foreground, deferred flags, Shizuku not ready
+        assertFalse(
+            dispatchNonDeferred4bRefresh(
+                outcome = mappedDualReturn.copy(packageName = slackPkg, prevForeground = dualPkg),
+                multiProfilePackages = multiPkgs,
+                isShizukuReady = true,
+                isCacheExpired = { false },
+                invalidateCache = { invalidateCalls++ },
+                emitRefresh = { emitCalls++ },
+            ),
+        )
+        assertFalse(
+            dispatchNonDeferred4bRefresh(
+                outcome = mappedDualReturn.copy(prevForeground = dualPkg),
+                multiProfilePackages = multiPkgs,
+                isShizukuReady = true,
+                isCacheExpired = { false },
+                invalidateCache = { invalidateCalls++ },
+                emitRefresh = { emitCalls++ },
+            ),
+        )
+        assertFalse(
+            dispatchNonDeferred4bRefresh(
+                outcome = mappedDualReturn.copy(requiresDualProfileDisambiguation = true),
+                multiProfilePackages = multiPkgs,
+                isShizukuReady = true,
+                isCacheExpired = { false },
+                invalidateCache = { invalidateCalls++ },
+                emitRefresh = { emitCalls++ },
+            ),
+        )
+        assertFalse(
+            dispatchNonDeferred4bRefresh(
+                outcome = mappedDualReturn.copy(requiresAsyncWebApkRefresh = true),
+                multiProfilePackages = multiPkgs,
+                isShizukuReady = true,
+                isCacheExpired = { false },
+                invalidateCache = { invalidateCalls++ },
+                emitRefresh = { emitCalls++ },
+            ),
+        )
+        assertEquals(2, invalidateCalls)
+        assertEquals(2, emitCalls)
+
+        // Shizuku not ready: still invalidates cache for foreground change, does NOT emit refresh
+        assertFalse(
+            dispatchNonDeferred4bRefresh(
+                outcome = mappedDualReturn,
+                multiProfilePackages = multiPkgs,
+                isShizukuReady = false,
+                isCacheExpired = { false },
+                invalidateCache = { invalidateCalls++ },
+                emitRefresh = { emitCalls++ },
+            ),
+        )
+        assertEquals(3, invalidateCalls)
+        assertEquals(2, emitCalls)
+
+        sharedEngine.close()
+    }
 }

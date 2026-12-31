@@ -3073,4 +3073,300 @@ class MruEngineTest {
         assertTrue(engCleanup.state.value.mruHistory.isEmpty())
         engCleanup.close()
     }
+
+    @Test
+    fun recentlyResolvedChainsIsolateByPackageAndEvictLruAtCap() = runTest {
+        val ownPkg = "com.switchr.app"
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val pkgA = "com.pedidosya"
+        val pkgB = "com.mercadopago"
+        val catalog = CatalogSnapshot.fromKeyedApps(
+            mapOf(
+                AppProfileKey(pkgA, 0) to LaunchableAppInfo(pkgA, "$pkgA.Main0", "PedidosYa", 0, false),
+                AppProfileKey(pkgA, 10) to LaunchableAppInfo(pkgA, "$pkgA.Main10", "PedidosYa W", 10, true),
+                AppProfileKey(pkgB, 0) to LaunchableAppInfo(pkgB, "$pkgB.Main0", "MP", 0, false),
+                AppProfileKey(pkgB, 10) to LaunchableAppInfo(pkgB, "$pkgB.Main10", "MP W", 10, true),
+            ),
+        )
+        val eng = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(catalog),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(setOf(homePkg)),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = FakePersistenceStore(),
+            clock = MruClock { 100_000L },
+            engineScope = backgroundScope,
+        )
+        eng.hydrate()
+
+        // Package isolation: resolving chain 101 for pkgA -> u10 must NOT rewrite a pkgB event carrying chain 101
+        eng.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 1, pkgA, capturedAtEpochMs = 100_000L, eventUserId = 0, provisionalChainId = 101L)
+        eng.correctProvisionalProfileAttribution(pkgA, 0, 10, chainId = 101L, capturedAtEpochMs = 100_100L)
+        eng.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 2, pkgB, capturedAtEpochMs = 100_200L, eventUserId = 0, provisionalChainId = 101L)
+        assertTrue(eng.state.value.mruHistory.any { it.profileKey == AppProfileKey(pkgB, 0) })
+        assertFalse(eng.state.value.mruHistory.any { it.profileKey == AppProfileKey(pkgB, 10) })
+
+        // LRU cap 16: resolve chains 102..117 (101 + 16 more = 17 total), so 101 is evicted while 102 stays
+        for (cid in 102L..117L) {
+            val ts = 101_000L + cid
+            eng.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 1, pkgA, capturedAtEpochMs = ts, eventUserId = 0, provisionalChainId = cid)
+            eng.correctProvisionalProfileAttribution(pkgA, 0, 10, chainId = cid, capturedAtEpochMs = ts + 10L)
+        }
+        // Late event on retained chain 102 rewrites to u10 (must NOT create pkgA@u0)
+        eng.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 1, pkgA, capturedAtEpochMs = 120_000L, eventUserId = 0, provisionalChainId = 102L)
+        assertFalse(eng.state.value.mruHistory.any { it.profileKey == AppProfileKey(pkgA, 0) })
+        assertEquals(120_000L, eng.state.value.mruHistory.first { it.profileKey == AppProfileKey(pkgA, 10) }.lastActiveEpochMs)
+        // Late event on evicted chain 101 is NOT rewritten (enters as pkgA@u0)
+        eng.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 1, pkgA, capturedAtEpochMs = 121_000L, eventUserId = 0, provisionalChainId = 101L)
+        assertEquals(121_000L, eng.state.value.mruHistory.first { it.profileKey == AppProfileKey(pkgA, 0) }.lastActiveEpochMs)
+        eng.close()
+    }
+
+    @Test
+    fun provisionalBackupsPruneOrphansByClockRestampOnBackwardJumpAndEvictLruAtCap() = runTest {
+        val ownPkg = "com.switchr.app"
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val pkg = "com.pedidosya"
+        val otherPkg = "com.slack"
+        val capPkgs = (1..9).map { "com.dual.app$it" }
+        val catalogMap = LinkedHashMap<AppProfileKey, LaunchableAppInfo>().apply {
+            put(AppProfileKey(pkg, 0), LaunchableAppInfo(pkg, "$pkg.Main0", "PedidosYa", 0, false))
+            put(AppProfileKey(pkg, 10), LaunchableAppInfo(pkg, "$pkg.Main10", "PedidosYa W", 10, true))
+            put(AppProfileKey(otherPkg, 0), LaunchableAppInfo(otherPkg, "$otherPkg.Main", "Slack", 0, false))
+            for (p in capPkgs) {
+                put(AppProfileKey(p, 0), LaunchableAppInfo(p, "$p.Main0", p, 0, false))
+                put(AppProfileKey(p, 10), LaunchableAppInfo(p, "$p.Main10", "$p W", 10, true))
+            }
+        }
+        val catalog = CatalogSnapshot.fromKeyedApps(catalogMap)
+
+        // (i) Orphan backup expired (> 60_000 ms) must be pruned so real pkg@u0 is NOT wiped by a later chain
+        var nowOrphan = 100_000L
+        val engOrphan = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(catalog),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(setOf(homePkg)),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = FakePersistenceStore(),
+            clock = MruClock { nowOrphan },
+            engineScope = backgroundScope,
+        )
+        engOrphan.hydrate()
+        engOrphan.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 758, pkg, capturedAtEpochMs = nowOrphan, eventUserId = 0, provisionalChainId = 200L)
+        nowOrphan = 161_000L
+        engOrphan.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 758, pkg, capturedAtEpochMs = nowOrphan, eventUserId = 0, provisionalChainId = 0L)
+        engOrphan.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 790, pkg, capturedAtEpochMs = nowOrphan + 500L, eventUserId = 0, provisionalChainId = 201L)
+        engOrphan.correctProvisionalProfileAttribution(pkg, 0, 10, chainId = 201L, capturedAtEpochMs = nowOrphan + 600L, updateCurrentForeground = true)
+        assertEquals(161_000L, engOrphan.state.value.mruHistory.first { it.profileKey == AppProfileKey(pkg, 0) }.lastActiveEpochMs)
+        engOrphan.close()
+
+        // (ii) Skew: MRU entries persisted at now + 10 min (660_000L), sibling chains N & M 1s apart + backward clock jump
+        var nowSkew = 60_000L
+        val engSkew = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(catalog),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(setOf(homePkg)),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = FakePersistenceStore(
+                MruPersistedState(
+                    mruEntries = listOf(
+                        MruEntry(otherPkg, "$otherPkg.Main", 660_000L, 0),
+                        MruEntry(pkg, "$pkg.Main0", 50_000L, 0),
+                    ),
+                ),
+            ),
+            clock = MruClock { nowSkew },
+            engineScope = backgroundScope,
+        )
+        engSkew.hydrate()
+        engSkew.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 758, pkg, capturedAtEpochMs = nowSkew, eventUserId = 0, provisionalChainId = 300L)
+        // Forward 1s: N createdAtClockMs is 60_000 (NOT 660_000), age = 1_000 <= 60_000 so N survives
+        nowSkew = 61_000L
+        engSkew.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 790, pkg, capturedAtEpochMs = nowSkew, eventUserId = 0, provisionalChainId = 301L)
+        // Backward jump to 59_000: N & M are re-stamped in place, NOT pruned
+        nowSkew = 59_000L
+        engSkew.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 791, pkg, capturedAtEpochMs = nowSkew, eventUserId = 0, provisionalChainId = 302L)
+        engSkew.correctProvisionalProfileAttribution(pkg, 0, 10, chainId = 301L, capturedAtEpochMs = 61_200L, updateCurrentForeground = true)
+        engSkew.correctProvisionalProfileAttribution(pkg, 0, 10, chainId = 302L, capturedAtEpochMs = 61_300L, updateCurrentForeground = false)
+        engSkew.correctProvisionalProfileAttribution(pkg, 0, 10, chainId = 300L, capturedAtEpochMs = 61_400L, updateCurrentForeground = false)
+        assertEquals(50_000L, engSkew.state.value.mruHistory.first { it.profileKey == AppProfileKey(pkg, 0) }.lastActiveEpochMs)
+        assertTrue(engSkew.state.value.mruHistory.any { it.profileKey == AppProfileKey(pkg, 10) })
+        engSkew.close()
+
+        // (iii) LRU eviction at MAX_ACTIVE_PROVISIONAL_CHAINS (8): 9th chain evicts 1st chain's backup
+        val initialCapEntries = capPkgs.mapIndexed { idx, p ->
+            MruEntry(p, "$p.Main0", 1_000L + idx, 0)
+        }
+        val engCap = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(catalog),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(setOf(homePkg)),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = FakePersistenceStore(MruPersistedState(mruEntries = initialCapEntries)),
+            clock = MruClock { 20_000L },
+            engineScope = backgroundScope,
+        )
+        engCap.hydrate()
+        capPkgs.forEachIndexed { idx, p ->
+            engCap.recordWindowStateChanged(
+                WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT,
+                900 + idx,
+                p,
+                capturedAtEpochMs = 10_000L + idx * 1_000L,
+                eventUserId = 0,
+                provisionalChainId = 400L + idx,
+            )
+        }
+        // Chain 400 (capPkgs[0]) was evicted when chain 408 arrived -> keeps provisional ts 10_000L instead of restoring 1_000L
+        engCap.correctProvisionalProfileAttribution(capPkgs[0], 0, 10, chainId = 400L, capturedAtEpochMs = 20_100L, updateCurrentForeground = false)
+        assertEquals(10_000L, engCap.state.value.mruHistory.first { it.profileKey == AppProfileKey(capPkgs[0], 0) }.lastActiveEpochMs)
+        // Chain 401 (capPkgs[1]) was retained -> restores pre-provisional ts 1_001L
+        engCap.correctProvisionalProfileAttribution(capPkgs[1], 0, 10, chainId = 401L, capturedAtEpochMs = 20_200L, updateCurrentForeground = false)
+        assertEquals(1_001L, engCap.state.value.mruHistory.first { it.profileKey == AppProfileKey(capPkgs[1], 0) }.lastActiveEpochMs)
+        engCap.close()
+    }
+
+    @Test
+    fun cancellationRollbackMruDirtyFlushAndNoWriteConfirmCommitAtomically() = runTest {
+        val ownPkg = "com.switchr.app"
+        val homePkg = "com.google.android.apps.nexuslauncher"
+        val pkg = "com.pedidosya"
+        val slackPkg = "com.slack"
+        val catalog = CatalogSnapshot.fromKeyedApps(
+            mapOf(
+                AppProfileKey(pkg, 0) to LaunchableAppInfo(pkg, "$pkg.Main0", "PedidosYa", 0, false),
+                AppProfileKey(pkg, 10) to LaunchableAppInfo(pkg, "$pkg.Main10", "PedidosYa W", 10, true),
+                AppProfileKey(slackPkg, 0) to LaunchableAppInfo(slackPkg, "$slackPkg.Main", "Slack", 0, false),
+            ),
+        )
+
+        // (i) CancellationException in correctProvisionalProfileAttribution and confirmProvisionalProfileAttribution rolls back everything
+        val cancelStore = FakePersistenceStore(
+            MruPersistedState(mruEntries = listOf(MruEntry(pkg, "$pkg.Main0", 50_000L, 0))),
+        )
+        val engCancel = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(catalog),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(setOf(homePkg)),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = cancelStore,
+            clock = MruClock { 60_000L },
+            engineScope = backgroundScope,
+        )
+        engCancel.hydrate()
+        engCancel.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 758, pkg, capturedAtEpochMs = 60_000L, eventUserId = 0, provisionalChainId = 500L)
+        engCancel.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 790, pkg, capturedAtEpochMs = 61_000L, eventUserId = 0, provisionalChainId = 501L)
+        cancelStore.writeMruError = CancellationException("cancelled correct")
+        var caughtCorrectCancel = false
+        try {
+            engCancel.correctProvisionalProfileAttribution(pkg, 0, 10, chainId = 501L, capturedAtEpochMs = 61_200L, updateCurrentForeground = true)
+        } catch (_: CancellationException) {
+            caughtCorrectCancel = true
+        }
+        assertTrue(caughtCorrectCancel)
+        assertEquals(0, engCancel.state.value.currentExternalForegroundUserId)
+        assertFalse(engCancel.state.value.mruHistory.any { it.profileKey == AppProfileKey(pkg, 10) })
+
+        // Confirm cancellation must also preserve backup 500 & mruDirty
+        cancelStore.writeMruError = CancellationException("cancelled confirm")
+        var caughtConfirmCancel = false
+        try {
+            engCancel.confirmProvisionalProfileAttribution(chainId = 500L, resolvedUserId = 0, capturedAtEpochMs = 61_300L)
+        } catch (_: CancellationException) {
+            caughtConfirmCancel = true
+        }
+        assertTrue(caughtConfirmCancel)
+
+        // Cancelled correction must NOT have written chain 501 to recentlyResolvedChainUserIds
+        engCancel.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 790, pkg, capturedAtEpochMs = 61_350L, eventUserId = 0, provisionalChainId = 501L)
+        assertFalse(engCancel.state.value.mruHistory.any { it.profileKey == AppProfileKey(pkg, 10) })
+
+        // Retry after clearing CancellationException succeeds cleanly and restores prior 50_000L
+        cancelStore.writeMruError = null
+        engCancel.correctProvisionalProfileAttribution(pkg, 0, 10, chainId = 501L, capturedAtEpochMs = 61_400L, updateCurrentForeground = true)
+        engCancel.correctProvisionalProfileAttribution(pkg, 0, 10, chainId = 500L, capturedAtEpochMs = 61_500L, updateCurrentForeground = false)
+        assertEquals(50_000L, engCancel.state.value.mruHistory.first { it.profileKey == AppProfileKey(pkg, 0) }.lastActiveEpochMs)
+        assertTrue(engCancel.state.value.mruHistory.any { it.profileKey == AppProfileKey(pkg, 10) })
+        assertEquals(10, engCancel.state.value.currentExternalForegroundUserId)
+        engCancel.close()
+
+        // (ii) mruDirty flushes on same-ms chain=0 event (entriesChanged == false), onAppForceClosed, onPackagesUnavailable & commitConfigMutationLocked
+        val dirtyStore = FakePersistenceStore(
+            MruPersistedState(
+                mruEntries = listOf(
+                    MruEntry(slackPkg, "$slackPkg.Main", 50_000L, 0),
+                    MruEntry(pkg, "$pkg.Main0", 40_000L, 0),
+                ),
+            ),
+        )
+        val engDirty = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(catalog),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(setOf(homePkg)),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = dirtyStore,
+            clock = MruClock { 60_000L },
+            engineScope = backgroundScope,
+        )
+        engDirty.hydrate()
+        assertEquals(0, dirtyStore.writeMruCount)
+        engDirty.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 758, pkg, capturedAtEpochMs = 60_000L, eventUserId = 0, provisionalChainId = 600L)
+        assertEquals(0, dirtyStore.writeMruCount)
+        // Same millisecond, chain=0 -> entriesChanged == false, yet mruDirty forces write
+        engDirty.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 758, pkg, capturedAtEpochMs = 60_000L, eventUserId = 0, provisionalChainId = 0L)
+        assertEquals(1, dirtyStore.writeMruCount)
+        assertEquals(60_000L, dirtyStore.state.mruEntries.first { it.profileKey == AppProfileKey(pkg, 0) }.lastActiveEpochMs)
+
+        // Flush mruDirty via onAppForceClosed (non-matching pkg)
+        engDirty.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 758, pkg, capturedAtEpochMs = 61_000L, eventUserId = 0, provisionalChainId = 601L)
+        assertEquals(1, dirtyStore.writeMruCount)
+        engDirty.onAppForceClosed("com.untracked.pkg", 0)
+        assertEquals(2, dirtyStore.writeMruCount)
+
+        // Flush mruDirty via onPackagesUnavailable (non-matching pkg)
+        val stateWritesBeforeUnavail = dirtyStore.writeStateCount
+        engDirty.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 758, pkg, capturedAtEpochMs = 62_000L, eventUserId = 0, provisionalChainId = 602L)
+        engDirty.onPackagesUnavailable(listOf("com.untracked.pkg"), replacing = false, userId = 0)
+        assertEquals(stateWritesBeforeUnavail + 1, dirtyStore.writeStateCount)
+
+        // Flush mruDirty via commitConfigMutationLocked (no-op binding change)
+        val stateWritesBeforeCfg = dirtyStore.writeStateCount
+        engDirty.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 758, pkg, capturedAtEpochMs = 63_000L, eventUserId = 0, provisionalChainId = 603L)
+        engDirty.setPinnedSetBinding(dirtyStore.state.pinnedSetBinding)
+        assertEquals(stateWritesBeforeCfg + 1, dirtyStore.writeStateCount)
+        engDirty.close()
+
+        // (iii) No-write confirm commits resolution and removes N so later chain M preserves (pkg, 0, 60_000)
+        val confirmStore = FakePersistenceStore(
+            MruPersistedState(mruEntries = listOf(MruEntry(pkg, "$pkg.Main0", 50_000L, 0))),
+        )
+        val engConfirm = MruEngine(
+            ownPackageName = ownPkg,
+            catalog = FakeCatalog(catalog),
+            imeResolver = FakeImeResolver(),
+            homeResolver = FakeHomeResolver(setOf(homePkg)),
+            usageStatsGateway = FakeUsageStatsGateway(UsageStatsPermissionState.DENIED),
+            persistence = confirmStore,
+            clock = MruClock { 60_000L },
+            engineScope = backgroundScope,
+        )
+        engConfirm.hydrate()
+        engConfirm.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 758, pkg, capturedAtEpochMs = 60_000L, eventUserId = 0, provisionalChainId = 700L)
+        engConfirm.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 800, slackPkg, capturedAtEpochMs = 60_500L, eventUserId = 0, provisionalChainId = 0L)
+        val writesBeforeNoOpConfirm = confirmStore.writeMruCount
+        engConfirm.confirmProvisionalProfileAttribution(chainId = 700L, resolvedUserId = 0, capturedAtEpochMs = 60_600L)
+        assertEquals(writesBeforeNoOpConfirm, confirmStore.writeMruCount)
+        // Next chain M sees no sibling N and captures 60_000L as the real pre-M u0 entry
+        engConfirm.recordWindowStateChanged(WindowSnapshotAnalyzer.TYPE_WINDOW_STATE_CHANGED_EVENT, 790, pkg, capturedAtEpochMs = 61_000L, eventUserId = 0, provisionalChainId = 701L)
+        engConfirm.correctProvisionalProfileAttribution(pkg, 0, 10, chainId = 701L, capturedAtEpochMs = 61_200L, updateCurrentForeground = true)
+        assertEquals(60_000L, engConfirm.state.value.mruHistory.first { it.profileKey == AppProfileKey(pkg, 0) }.lastActiveEpochMs)
+        assertTrue(engConfirm.state.value.mruHistory.any { it.profileKey == AppProfileKey(pkg, 10) })
+        engConfirm.close()
+    }
 }
