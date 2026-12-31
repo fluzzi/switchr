@@ -1,5 +1,6 @@
 package com.switchr.app.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -19,8 +20,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -30,6 +33,7 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -50,15 +54,19 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.switchr.app.R
 import com.switchr.app.privileged.PrivilegedCapabilityState
+import com.switchr.app.privileged.ShizukuController
 import com.switchr.app.privileged.ShizukuDiagnosticsSnapshot
 import com.switchr.app.privileged.SystemBackMutationResult
 import com.switchr.app.privileged.SystemBackSuppressionTarget
+import com.switchr.app.privileged.WriteSecureSettingsGrantResult
 import com.switchr.app.trigger.BackCoexistenceMode
 import com.switchr.app.trigger.EdgeRole
 import com.switchr.app.trigger.EdgeStripEvaluation
@@ -92,6 +100,10 @@ fun TriggerEditorScreen(
     onSetSystemBackSuppression: suspend (SystemBackSuppressionTarget) -> SystemBackMutationResult = {
         SystemBackMutationResult.UnsupportedInStandardMode
     },
+    onGrantWriteSecureSettings: suspend () -> WriteSecureSettingsGrantResult = {
+        WriteSecureSettingsGrantResult.ShizukuNotReady
+    },
+    onCopyWriteSecureSettingsAdbCommand: () -> Boolean = { false },
 ) {
     var selectedOrientation by remember { mutableStateOf(ScreenOrientation.PORTRAIT) }
     var simulateIme by remember { mutableStateOf(false) }
@@ -118,6 +130,8 @@ fun TriggerEditorScreen(
     val latestCommitConfig by rememberUpdatedState(onCommitTriggerConfig)
     val latestRefreshSystemBack by rememberUpdatedState(onRefreshSystemBackState)
     val latestSetSystemBackSuppression by rememberUpdatedState(onSetSystemBackSuppression)
+    val latestGrantWriteSecureSettings by rememberUpdatedState(onGrantWriteSecureSettings)
+    val latestCopyWssAdbCommand by rememberUpdatedState(onCopyWriteSecureSettingsAdbCommand)
 
     LaunchedEffect(triggerConfig) {
         effectiveConfig = draftController.onAuthoritativeUpdated(triggerConfig)
@@ -612,9 +626,18 @@ fun TriggerEditorScreen(
                                 OrientationTriggerProfile.MAX_STANDARD_HEIGHT_DP.toFloat(),
                         )
                     } else {
-                        if (shizukuDiagnostics.capabilityState is PrivilegedCapabilityState.ShizukuReady) {
+                        WriteSecureSettingsStatusCard(
+                            shizukuDiagnostics = shizukuDiagnostics,
+                            onGrantWriteSecureSettings = latestGrantWriteSecureSettings,
+                            onCopyWriteSecureSettingsAdbCommand = latestCopyWssAdbCommand,
+                            onVerifyPermission = latestRefreshSystemBack,
+                        )
+                        if (shizukuDiagnostics.isSystemBackControlAvailable) {
                             val systemBackState = shizukuDiagnostics.systemBackState
-                            LaunchedEffect(shizukuDiagnostics.capabilityState) {
+                            LaunchedEffect(
+                                shizukuDiagnostics.isSystemBackControlAvailable,
+                                shizukuDiagnostics.capabilityState,
+                            ) {
                                 lastSystemBackMutationError = null
                                 if (!shizukuDiagnostics.systemBackState.isKnown && !isUpdatingSystemBack) {
                                     isUpdatingSystemBack = true
@@ -1137,6 +1160,220 @@ private fun SwitchRow(
             checked = checked,
             onCheckedChange = onCheckedChange,
         )
+    }
+}
+
+@Composable
+internal fun WriteSecureSettingsStatusCard(
+    shizukuDiagnostics: ShizukuDiagnosticsSnapshot,
+    onGrantWriteSecureSettings: suspend () -> WriteSecureSettingsGrantResult,
+    onCopyWriteSecureSettingsAdbCommand: () -> Boolean,
+    onVerifyPermission: (suspend () -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    Card(
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        ),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        WriteSecureSettingsSection(
+            shizukuDiagnostics = shizukuDiagnostics,
+            onGrantWriteSecureSettings = onGrantWriteSecureSettings,
+            onCopyWriteSecureSettingsAdbCommand = onCopyWriteSecureSettingsAdbCommand,
+            onVerifyPermission = onVerifyPermission,
+            modifier = Modifier.padding(12.dp),
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun WriteSecureSettingsSection(
+    shizukuDiagnostics: ShizukuDiagnosticsSnapshot,
+    onGrantWriteSecureSettings: suspend () -> WriteSecureSettingsGrantResult,
+    onCopyWriteSecureSettingsAdbCommand: () -> Boolean,
+    onVerifyPermission: (suspend () -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val coroutineScope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val adbCommand = remember(context.packageName) {
+        runCatching { ShizukuController.buildAdbGrantWriteSecureSettingsCommand(context.packageName) }
+            .getOrElse { ShizukuController.buildAdbGrantWriteSecureSettingsCommand() }
+    }
+    var isGranting by remember { mutableStateOf(false) }
+    var isVerifying by remember { mutableStateOf(false) }
+    var feedbackText by remember { mutableStateOf<String?>(null) }
+    var feedbackIsError by remember { mutableStateOf(false) }
+
+    val grantedMsg = stringResource(R.string.wss_feedback_granted)
+    val alreadyGrantedMsg = stringResource(R.string.wss_feedback_already_granted)
+    val notReadyMsg = stringResource(R.string.wss_feedback_shizuku_not_ready)
+    val copiedMsg = stringResource(R.string.wss_btn_copied_adb)
+    val clipboardErrMsg = stringResource(R.string.wss_feedback_clipboard_error)
+    val failedTemplate = stringResource(R.string.wss_feedback_failed)
+    val latestGrant by rememberUpdatedState(onGrantWriteSecureSettings)
+    val latestCopy by rememberUpdatedState(onCopyWriteSecureSettingsAdbCommand)
+    val latestVerify by rememberUpdatedState(onVerifyPermission)
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = stringResource(R.string.wss_section_title),
+            style = MaterialTheme.typography.titleSmall,
+        )
+        Text(
+            text = stringResource(
+                if (shizukuDiagnostics.isWriteSecureSettingsGranted) {
+                    R.string.wss_status_granted
+                } else {
+                    R.string.wss_status_pending
+                },
+            ),
+            style = MaterialTheme.typography.labelMedium,
+            color = if (shizukuDiagnostics.isWriteSecureSettingsGranted) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+        )
+        Text(
+            text = stringResource(R.string.wss_desc),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        if (!shizukuDiagnostics.isWriteSecureSettingsGranted) {
+            if (shizukuDiagnostics.capabilityState is PrivilegedCapabilityState.ShizukuReady) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilledTonalButton(
+                        onClick = {
+                            if (isGranting || !coroutineScope.isActive) return@FilledTonalButton
+                            coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                isGranting = true
+                                try {
+                                    when (val res = latestGrant()) {
+                                        WriteSecureSettingsGrantResult.Granted -> {
+                                            feedbackText = grantedMsg
+                                            feedbackIsError = false
+                                        }
+                                        WriteSecureSettingsGrantResult.AlreadyGranted -> {
+                                            feedbackText = alreadyGrantedMsg
+                                            feedbackIsError = false
+                                        }
+                                        WriteSecureSettingsGrantResult.ShizukuNotReady -> {
+                                            feedbackText = notReadyMsg
+                                            feedbackIsError = true
+                                        }
+                                        is WriteSecureSettingsGrantResult.FailedSafe -> {
+                                            feedbackText = String.format(java.util.Locale.ROOT, failedTemplate, res.reason)
+                                            feedbackIsError = true
+                                        }
+                                    }
+                                } finally {
+                                    isGranting = false
+                                }
+                            }
+                        },
+                        enabled = !isGranting && !isVerifying,
+                    ) {
+                        Text(
+                            text = stringResource(
+                                if (isGranting) R.string.wss_btn_granting else R.string.wss_btn_grant_shizuku,
+                            ),
+                        )
+                    }
+                    if (latestVerify != null) {
+                        OutlinedButton(
+                            onClick = {
+                                val verifyFn = latestVerify ?: return@OutlinedButton
+                                if (isVerifying || isGranting || !coroutineScope.isActive) return@OutlinedButton
+                                coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                    isVerifying = true
+                                    try {
+                                        verifyFn()
+                                    } finally {
+                                        isVerifying = false
+                                    }
+                                }
+                            },
+                            enabled = !isGranting && !isVerifying,
+                        ) {
+                            Text(stringResource(R.string.trigger_shizuku_4d_btn_verify))
+                        }
+                    }
+                }
+            } else {
+                Text(
+                    text = stringResource(R.string.wss_adb_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                ) {
+                    Text(
+                        text = adbCommand,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        modifier = Modifier.padding(10.dp),
+                    )
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            val copied = latestCopy()
+                            feedbackText = if (copied) copiedMsg else clipboardErrMsg
+                            feedbackIsError = !copied
+                        },
+                    ) {
+                        Text(stringResource(R.string.wss_btn_copy_adb))
+                    }
+                    if (latestVerify != null) {
+                        OutlinedButton(
+                            onClick = {
+                                val verifyFn = latestVerify ?: return@OutlinedButton
+                                if (isVerifying || !coroutineScope.isActive) return@OutlinedButton
+                                coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                    isVerifying = true
+                                    try {
+                                        verifyFn()
+                                    } finally {
+                                        isVerifying = false
+                                    }
+                                }
+                            },
+                            enabled = !isVerifying,
+                        ) {
+                            Text(stringResource(R.string.trigger_shizuku_4d_btn_verify))
+                        }
+                    }
+                }
+            }
+        }
+
+        if (feedbackText != null) {
+            Text(
+                text = feedbackText!!,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (feedbackIsError) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.primary
+                },
+            )
+        }
     }
 }
 

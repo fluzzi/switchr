@@ -279,6 +279,11 @@ class ShizukuController(
     private val isPostHomeBypassNeeded: (() -> Boolean)? = null,
     private val sleeper: PrivilegedSleeper = PrivilegedSleeper { ms -> if (ms > 0L) Thread.sleep(ms) },
     private val isHostedStubInstalled: (packageName: String, userId: Int) -> Boolean = { _, _ -> false },
+    private val secureSettingsPort: SecureSettingsPort? = null,
+    private val circuitRecoveryCooldownMs: Long = DEFAULT_CIRCUIT_RECOVERY_COOLDOWN_MS,
+    private val opFailureThreshold: Int = DEFAULT_OP_FAILURE_THRESHOLD,
+    private val opFailureWindowMs: Long = DEFAULT_OP_FAILURE_WINDOW_MS,
+    private val opBackoffCooldownMs: Long = DEFAULT_OP_BACKOFF_COOLDOWN_MS,
 ) : PrivilegedController {
 
     private val stateLock = Any()
@@ -286,7 +291,44 @@ class ShizukuController(
     private val homeTrackerLock = Any()
     private var stateEpoch: Long = 0L
     private var runningTasksCacheEpoch: Long = 0L
+    private var systemBackStateSeq: Long = 0L
     private var inFlightSuppressionWrites: Int = 0
+    private var circuitAutoRecoveryEligible: Boolean = true
+    private var hasCircuitProbeTimestamp: Boolean = false
+    private var lastCircuitProbeUptimeMs: Long = 0L
+    private var circuitRecoveryProbeInFlight: Boolean = false
+    private var circuitRecoveryProbeToken: Long = 0L
+
+    private class OpFailureBudget {
+        var consecutiveFailures: Int = 0
+        var windowStartUptimeMs: Long = 0L
+        var hasWindowStart: Boolean = false
+        var isBackoffOpen: Boolean = false
+        var backoffUntilUptimeMs: Long = 0L
+        var halfOpenProbeInFlight: Boolean = false
+        var halfOpenProbeToken: Long = 0L
+        var halfOpenProbeStartedUptimeMs: Long = 0L
+        var lastReason: String? = null
+
+        fun reset() {
+            consecutiveFailures = 0
+            windowStartUptimeMs = 0L
+            hasWindowStart = false
+            isBackoffOpen = false
+            backoffUntilUptimeMs = 0L
+            halfOpenProbeInFlight = false
+            halfOpenProbeStartedUptimeMs = 0L
+            lastReason = null
+            // Keep halfOpenProbeToken monotonic across resets so stale probes can never collide.
+        }
+    }
+
+    private val opBudgets: Array<OpFailureBudget> = Array(PrivilegedOpClass.entries.size) {
+        OpFailureBudget()
+    }
+
+    @Volatile
+    private var lastObservedWriteSecureSettingsGranted: Boolean = false
 
     @Volatile
     private var hasHomeTrackerConfigured: Boolean = false
@@ -352,6 +394,18 @@ class ShizukuController(
     private var lastObservedPermStatus: ShizukuPermissionStatus = ShizukuPermissionStatus.NOT_INSTALLED
 
     init {
+        require(circuitRecoveryCooldownMs >= 0L) {
+            "circuitRecoveryCooldownMs ($circuitRecoveryCooldownMs) must be >= 0"
+        }
+        require(opFailureThreshold >= 1) {
+            "opFailureThreshold ($opFailureThreshold) must be >= 1"
+        }
+        require(opFailureWindowMs > 0L) {
+            "opFailureWindowMs ($opFailureWindowMs) must be > 0"
+        }
+        require(opBackoffCooldownMs >= 0L) {
+            "opBackoffCooldownMs ($opBackoffCooldownMs) must be >= 0"
+        }
         synchronized(stateLock) {
             publishSnapshotLocked()
         }
@@ -362,6 +416,13 @@ class ShizukuController(
 
     override val isForceCloseSupported: Boolean
         get() = publishedCapabilityState is PrivilegedCapabilityState.ShizukuReady
+
+    override val isWriteSecureSettingsGranted: Boolean
+        get() = lastObservedWriteSecureSettingsGranted
+
+    override val isSystemBackControlAvailable: Boolean
+        get() = lastObservedWriteSecureSettingsGranted ||
+            publishedCapabilityState is PrivilegedCapabilityState.ShizukuReady
 
     val diagnosticsSnapshot: ShizukuDiagnosticsSnapshot
         get() = publishedDiagnostics
@@ -391,12 +452,13 @@ class ShizukuController(
     }
 
     fun setOptInEnabled(enabled: Boolean): PrivilegedCapabilityState {
-        var shouldProbe = false
-        var currentState: PrivilegedCapabilityState = PrivilegedCapabilityState.StandardOnly
-        var shellForRestore: ShizukuShellPort? = null
-        synchronized(stateLock) {
-            if (!enabled) {
-                if (publishedCapabilityState is PrivilegedCapabilityState.ShizukuReady &&
+        if (!enabled) {
+            val wsGranted = probeWriteSecureSettingsGranted()
+            var shellForRestore: ShizukuShellPort? = null
+            synchronized(stateLock) {
+                lastObservedWriteSecureSettingsGranted = wsGranted
+                if (!wsGranted &&
+                    publishedCapabilityState is PrivilegedCapabilityState.ShizukuReady &&
                     (managedSystemBackSuppressionActive ||
                         lastObservedSystemBackState.hasAnyEdgeDisabled ||
                         inFlightSuppressionWrites > 0)
@@ -407,28 +469,24 @@ class ShizukuController(
                 isOptInEnabled = false
                 isCircuitOpen = false
                 circuitTripReason = null
+                circuitAutoRecoveryEligible = true
+                hasCircuitProbeTimestamp = false
+                circuitRecoveryProbeInFlight = false
+                circuitRecoveryProbeToken++
+                resetAllOpBudgetsLocked()
                 activeBackend = ShizukuBackendKind.NONE
                 clearRunningTasksCacheLocked()
-                managedSystemBackSuppressionActive = false
-                lastObservedSystemBackState = SystemBackGestureState()
+                if (!wsGranted) {
+                    managedSystemBackSuppressionActive = false
+                    lastObservedSystemBackState = SystemBackGestureState()
+                    systemBackStateSeq++
+                }
                 lastObservedInstalled = false
                 lastObservedBinderAlive = false
                 lastObservedPermStatus = ShizukuPermissionStatus.NOT_INSTALLED
                 publishedCapabilityState = PrivilegedCapabilityState.StandardOnly
                 publishSnapshotLocked()
-            } else {
-                isOptInEnabled = true
-                if (isCircuitOpen) {
-                    currentState = PrivilegedCapabilityState.Degraded(circuitTripReason ?: "circuit_breaker_open")
-                    publishedCapabilityState = currentState
-                    publishSnapshotLocked()
-                    return currentState
-                }
-                shouldProbe = true
-                currentState = publishedCapabilityState
             }
-        }
-        if (!enabled) {
             val restoreShell = shellForRestore
             if (restoreShell != null) {
                 synchronized(systemBackMutationLock) {
@@ -452,30 +510,59 @@ class ShizukuController(
             }
             return PrivilegedCapabilityState.StandardOnly
         }
-        return if (shouldProbe) refreshStatus() else currentState
+        synchronized(stateLock) {
+            isOptInEnabled = true
+        }
+        return refreshStatus()
     }
 
     fun refreshStatus(): PrivilegedCapabilityState {
+        val preSyncSeq = synchronized(stateLock) { systemBackStateSeq }
+        val wssSync = syncSecureSettingsOutsideLock()
+
         val startEpoch: Long
+        val wasCircuitOpen: Boolean
+        var myProbeToken = 0L
         synchronized(stateLock) {
+            applySecureSettingsSyncLocked(wssSync, preSyncSeq)
             if (!isOptInEnabled) {
                 activeBackend = ShizukuBackendKind.NONE
                 clearRunningTasksCacheLocked()
-                lastObservedSystemBackState = SystemBackGestureState()
+                if (!wssSync.granted && wssSync.readErrorState == null) {
+                    lastObservedSystemBackState = SystemBackGestureState()
+                    systemBackStateSeq++
+                }
                 publishedCapabilityState = PrivilegedCapabilityState.StandardOnly
                 publishSnapshotLocked()
                 return PrivilegedCapabilityState.StandardOnly
             }
             if (isCircuitOpen) {
-                val degraded = PrivilegedCapabilityState.Degraded(circuitTripReason ?: "circuit_breaker_open")
-                activeBackend = ShizukuBackendKind.NONE
-                clearRunningTasksCacheLocked()
-                lastObservedSystemBackState = SystemBackGestureState()
-                publishedCapabilityState = degraded
+                val now = clock.nowUptimeMs().coerceAtLeast(0L)
+                val elapsed = now - lastCircuitProbeUptimeMs
+                val inCooldown = hasCircuitProbeTimestamp && elapsed in 0L until circuitRecoveryCooldownMs
+                if (!circuitAutoRecoveryEligible || circuitRecoveryProbeInFlight || inCooldown) {
+                    val degraded = PrivilegedCapabilityState.Degraded(circuitTripReason ?: "circuit_breaker_open")
+                    activeBackend = ShizukuBackendKind.NONE
+                    clearRunningTasksCacheLocked()
+                    if (!wssSync.granted && wssSync.readErrorState == null) {
+                        lastObservedSystemBackState = SystemBackGestureState()
+                        systemBackStateSeq++
+                    }
+                    publishedCapabilityState = degraded
+                    publishSnapshotLocked()
+                    return degraded
+                }
+                lastCircuitProbeUptimeMs = now
+                hasCircuitProbeTimestamp = true
+                circuitRecoveryProbeInFlight = true
+                myProbeToken = ++circuitRecoveryProbeToken
+                wasCircuitOpen = true
+                startEpoch = stateEpoch
                 publishSnapshotLocked()
-                return degraded
+            } else {
+                wasCircuitOpen = false
+                startEpoch = stateEpoch
             }
-            startEpoch = stateEpoch
         }
 
         val probed = try {
@@ -518,27 +605,77 @@ class ShizukuController(
         } catch (t: Throwable) {
             val chain = causalChain(t)
             rethrowVmErrors(chain)
-            return tripCircuitBreaker(reasonFromChain(chain), t)
+            val reason = reasonFromChain(chain)
+            val linkageFailure = hasLinkageFailure(chain)
+            if (!wasCircuitOpen) {
+                return tripCircuitBreaker(
+                    reason = reason,
+                    cause = t,
+                    autoRecoveryEligible = !linkageFailure,
+                )
+            }
+            onErrorLogger("Shizuku circuit breaker auto-recovery probe failed: $reason", t)
+            synchronized(stateLock) {
+                if (!isOptInEnabled || stateEpoch != startEpoch) {
+                    return publishedCapabilityState
+                }
+                lastCircuitProbeUptimeMs = clock.nowUptimeMs().coerceAtLeast(0L)
+                hasCircuitProbeTimestamp = true
+                circuitTripReason = reason
+                if (linkageFailure) {
+                    circuitAutoRecoveryEligible = false
+                }
+                val degraded = PrivilegedCapabilityState.Degraded(reason)
+                publishedCapabilityState = degraded
+                publishSnapshotLocked()
+                return degraded
+            }
+        } finally {
+            if (wasCircuitOpen) {
+                synchronized(stateLock) {
+                    if (circuitRecoveryProbeToken == myProbeToken) {
+                        circuitRecoveryProbeInFlight = false
+                    }
+                }
+            }
         }
 
         synchronized(stateLock) {
-            if (!isOptInEnabled) {
+            if (!isOptInEnabled || stateEpoch != startEpoch) {
                 return publishedCapabilityState
             }
-            if (isCircuitOpen || stateEpoch != startEpoch) {
+            if (!wasCircuitOpen && isCircuitOpen) {
                 return publishedCapabilityState
             }
             lastObservedInstalled = probed.installed
             lastObservedBinderAlive = probed.binderAlive
             lastObservedPermStatus = probed.permStatus
             if (probed.capability is PrivilegedCapabilityState.ShizukuReady) {
+                if (wasCircuitOpen) {
+                    isCircuitOpen = false
+                    circuitTripReason = null
+                    circuitAutoRecoveryEligible = true
+                    hasCircuitProbeTimestamp = false
+                    resetAllOpBudgetsLocked()
+                }
                 if (activeBackend == ShizukuBackendKind.NONE) {
                     activeBackend = ShizukuBackendKind.BINDER
                 }
-            } else {
-                activeBackend = ShizukuBackendKind.NONE
-                clearRunningTasksCacheLocked()
+                publishedCapabilityState = probed.capability
+                publishSnapshotLocked()
+                return probed.capability
+            }
+            if (wasCircuitOpen) {
+                lastCircuitProbeUptimeMs = clock.nowUptimeMs().coerceAtLeast(0L)
+                hasCircuitProbeTimestamp = true
+                publishSnapshotLocked()
+                return publishedCapabilityState
+            }
+            activeBackend = ShizukuBackendKind.NONE
+            clearRunningTasksCacheLocked()
+            if (!lastObservedWriteSecureSettingsGranted) {
                 lastObservedSystemBackState = SystemBackGestureState()
+                systemBackStateSeq++
             }
             publishedCapabilityState = probed.capability
             publishSnapshotLocked()
@@ -551,6 +688,11 @@ class ShizukuController(
             if (!isOptInEnabled) return publishedCapabilityState
             isCircuitOpen = false
             circuitTripReason = null
+            circuitAutoRecoveryEligible = true
+            hasCircuitProbeTimestamp = false
+            circuitRecoveryProbeInFlight = false
+            circuitRecoveryProbeToken++
+            resetAllOpBudgetsLocked()
             stateEpoch++
         }
         return refreshStatus()
@@ -565,10 +707,19 @@ class ShizukuController(
             }
             activeBackend = ShizukuBackendKind.NONE
             clearRunningTasksCacheLocked()
-            lastObservedSystemBackState = SystemBackGestureState()
+            resetAllOpBudgetsLocked()
+            circuitRecoveryProbeInFlight = false
+            circuitRecoveryProbeToken++
+            if (!lastObservedWriteSecureSettingsGranted) {
+                lastObservedSystemBackState = SystemBackGestureState()
+                systemBackStateSeq++
+            }
             if (isOptInEnabled) {
                 isCircuitOpen = true
                 circuitTripReason = "binder_dead"
+                circuitAutoRecoveryEligible = true
+                lastCircuitProbeUptimeMs = clock.nowUptimeMs().coerceAtLeast(0L)
+                hasCircuitProbeTimestamp = true
                 circuitTripCount++
                 publishedCapabilityState = PrivilegedCapabilityState.Degraded("binder_dead")
             } else {
@@ -585,7 +736,10 @@ class ShizukuController(
             if (!granted) {
                 activeBackend = ShizukuBackendKind.NONE
                 clearRunningTasksCacheLocked()
-                lastObservedSystemBackState = SystemBackGestureState()
+                if (!lastObservedWriteSecureSettingsGranted) {
+                    lastObservedSystemBackState = SystemBackGestureState()
+                    systemBackStateSeq++
+                }
                 lastObservedPermStatus = if (lastObservedInstalled && lastObservedBinderAlive) {
                     ShizukuPermissionStatus.PERMISSION_REQUIRED
                 } else {
@@ -599,13 +753,18 @@ class ShizukuController(
             }
             isCircuitOpen = false
             circuitTripReason = null
+            circuitAutoRecoveryEligible = true
+            hasCircuitProbeTimestamp = false
+            circuitRecoveryProbeInFlight = false
+            circuitRecoveryProbeToken++
+            resetAllOpBudgetsLocked()
         }
         return refreshStatus()
     }
 
     fun requestShizukuPermission(requestCode: Int = DEFAULT_PERMISSION_REQUEST_CODE): Boolean {
         synchronized(stateLock) {
-            if (!isOptInEnabled || isCircuitOpen) return false
+            if (!isOptInEnabled) return false
         }
         return try {
             if (!gateway.isShizukuInstalled() || !gateway.pingBinder()) {
@@ -613,14 +772,35 @@ class ShizukuController(
                 return false
             }
             if (gateway.isPermissionGranted()) {
+                synchronized(stateLock) {
+                    if (!isOptInEnabled) return false
+                    isCircuitOpen = false
+                    circuitTripReason = null
+                    circuitAutoRecoveryEligible = true
+                    hasCircuitProbeTimestamp = false
+                    circuitRecoveryProbeInFlight = false
+                    circuitRecoveryProbeToken++
+                    resetAllOpBudgetsLocked()
+                    stateEpoch++
+                }
                 refreshStatus()
                 return true
+            }
+            synchronized(stateLock) {
+                if (!isOptInEnabled) return false
+                hasCircuitProbeTimestamp = false
+                circuitRecoveryProbeInFlight = false
+                circuitRecoveryProbeToken++
             }
             gateway.requestPermission(requestCode)
         } catch (t: Throwable) {
             val chain = causalChain(t)
             rethrowVmErrors(chain)
-            tripCircuitBreaker(reasonFromChain(chain), t)
+            tripCircuitBreaker(
+                reason = reasonFromChain(chain),
+                cause = t,
+                autoRecoveryEligible = !hasLinkageFailure(chain),
+            )
             false
         }
     }
@@ -630,15 +810,12 @@ class ShizukuController(
             stateEpoch++
             isCircuitOpen = false
             circuitTripReason = null
+            circuitAutoRecoveryEligible = true
+            hasCircuitProbeTimestamp = false
+            circuitRecoveryProbeInFlight = false
+            circuitRecoveryProbeToken++
+            resetAllOpBudgetsLocked()
             removeTaskSupportedFlag = true
-            if (!isOptInEnabled) {
-                activeBackend = ShizukuBackendKind.NONE
-                clearRunningTasksCacheLocked()
-                lastObservedSystemBackState = SystemBackGestureState()
-                publishedCapabilityState = PrivilegedCapabilityState.StandardOnly
-                publishSnapshotLocked()
-                return PrivilegedCapabilityState.StandardOnly
-            }
         }
         return refreshStatus()
     }
@@ -968,7 +1145,11 @@ class ShizukuController(
                 SplitComponentResolution.Failed(CROSS_PROFILE_RESTRICTED_REASON)
             } else {
                 val reason = reasonFromChain(chain)
-                tripCircuitBreaker(reason, t)
+                if (hasDeadBinderFailure(chain) || !isGatewayHealthy()) {
+                    tripCircuitBreaker(reason, t, autoRecoveryEligible = !hasLinkageFailure(chain))
+                } else {
+                    onErrorLogger("Split component resolution failed non-fatally for $packageName@u$userId", t)
+                }
                 SplitComponentResolution.Failed(reason)
             }
         } ?: return SplitComponentResolution.NotFound
@@ -1095,6 +1276,12 @@ class ShizukuController(
             }
         } ?: return false
 
+        val admission = tryAcquireOp(PrivilegedOpClass.SPLIT_STAGE)
+        if (admission is OpAdmission.ShortCircuited) {
+            return false
+        }
+        val halfOpenToken = (admission as OpAdmission.Allowed).halfOpenToken
+
         val argv = listOf(
             "/system/bin/dumpsys",
             "activity",
@@ -1112,23 +1299,38 @@ class ShizukuController(
                 res.exitCode != 0 ||
                 containsWmShellError(res.stdout, res.stderr)
             if (failed) {
-                onErrorLogger(
-                    "WMShell splitscreen moveToSideStage rejected for taskId=$taskId",
-                    ShizukuRemoteExecutionException("wmshell_exit_${res.exitCode}_timedOut_${res.timedOut}"),
-                )
+                val reason = if (res.timedOut) {
+                    "wmshell_timeout"
+                } else {
+                    "wmshell_exit_${res.exitCode}_timedOut_${res.timedOut}"
+                }
+                if (!isGatewayHealthy()) {
+                    tripCircuitBreaker(reason, null)
+                } else {
+                    onErrorLogger(
+                        "WMShell splitscreen moveToSideStage rejected for taskId=$taskId",
+                        ShizukuRemoteExecutionException(reason),
+                    )
+                    recordOpFailure(PrivilegedOpClass.SPLIT_STAGE, reason, halfOpenToken)
+                }
             } else {
+                recordOpSuccess(PrivilegedOpClass.SPLIT_STAGE, halfOpenToken)
                 updateActiveBackend(ShizukuBackendKind.SHELL_FALLBACK)
             }
             !failed
         } catch (t: Throwable) {
             val chain = causalChain(t)
             rethrowVmErrors(chain)
-            if (isFatalBinderOrPermissionFailure(chain)) {
-                tripCircuitBreaker(reasonFromChain(chain), t)
+            val reason = reasonFromChain(chain)
+            if (hasDeadBinderFailure(chain) || !isGatewayHealthy()) {
+                tripCircuitBreaker(reason, t, autoRecoveryEligible = !hasLinkageFailure(chain))
             } else {
                 onErrorLogger("WMShell splitscreen moveToSideStage threw for taskId=$taskId", t)
+                recordOpFailure(PrivilegedOpClass.SPLIT_STAGE, reason, halfOpenToken)
             }
             false
+        } finally {
+            releaseHalfOpenProbeIfUnresolved(PrivilegedOpClass.SPLIT_STAGE, halfOpenToken)
         }
     }
 
@@ -1211,127 +1413,170 @@ class ShizukuController(
             return LaunchAppResult.FailedSafe(trimmed, "invalid_package_token")
         }
 
-        val target = try {
-            gateway.resolveLaunchComponent(trimmed, userId, activityName)
-        } catch (t: Throwable) {
-            val chain = causalChain(t)
-            rethrowVmErrors(chain)
-            if (isCrossProfileRestrictedFailure(userId, chain)) {
-                onErrorLogger("Cross-profile component resolution restricted for ${trimmed}@u$userId", t)
-            } else {
-                tripCircuitBreaker(reasonFromChain(chain), t)
-            }
+        val admission = tryAcquireOp(PrivilegedOpClass.LAUNCH)
+        if (admission is OpAdmission.ShortCircuited) {
             return delegateLaunchToStandard(trimmed, adjacent, transitionMode, userId, activityName)
-        } ?: return LaunchAppResult.NotFound(trimmed)
-
-        if (!PackageTokenValidator.isValidPackageName(target.packageName) ||
-            !PackageTokenValidator.isValidClassName(target.activityClassName) ||
-            target.userId < 0
-        ) {
-            return LaunchAppResult.FailedSafe(trimmed, "invalid_component_token")
         }
+        val halfOpenToken = (admission as OpAdmission.Allowed).halfOpenToken
 
-        val binderOutcome = try {
-            val startStatus = binderPort.startActivityPrivileged(target, adjacent, transitionMode)
-            if (startStatus >= 0) {
-                updateActiveBackend(ShizukuBackendKind.BINDER)
-                return LaunchAppResult.Launched(usedPrivilegedBypass = true)
+        try {
+            val target = try {
+                gateway.resolveLaunchComponent(trimmed, userId, activityName)
+            } catch (t: Throwable) {
+                val chain = causalChain(t)
+                rethrowVmErrors(chain)
+                if (isCrossProfileRestrictedFailure(userId, chain)) {
+                    onErrorLogger("Cross-profile component resolution restricted for ${trimmed}@u$userId", t)
+                    recordOpNeutralChannelAlive(PrivilegedOpClass.LAUNCH, halfOpenToken)
+                } else {
+                    val reason = reasonFromChain(chain)
+                    if (hasDeadBinderFailure(chain) || !isGatewayHealthy()) {
+                        tripCircuitBreaker(reason, t, autoRecoveryEligible = !hasLinkageFailure(chain))
+                    } else {
+                        onErrorLogger("Shizuku 4A resolveLaunchComponent failed non-fatally for $trimmed", t)
+                        recordOpFailure(PrivilegedOpClass.LAUNCH, reason, halfOpenToken)
+                    }
+                }
+                return delegateLaunchToStandard(trimmed, adjacent, transitionMode, userId, activityName)
+            } ?: return LaunchAppResult.NotFound(trimmed)
+
+            if (!PackageTokenValidator.isValidPackageName(target.packageName) ||
+                !PackageTokenValidator.isValidClassName(target.activityClassName) ||
+                target.userId < 0
+            ) {
+                return LaunchAppResult.FailedSafe(trimmed, "invalid_component_token")
             }
-            ShizukuRemoteExecutionException("startActivityPrivileged returned $startStatus")
-        } catch (t: Throwable) {
-            t
-        }
 
-        val binderChain = causalChain(binderOutcome)
-        rethrowVmErrors(binderChain)
-        if (isCrossProfileRestrictedFailure(target.userId, binderChain)) {
-            onErrorLogger(
-                "Cross-profile Binder startActivity restricted for ${target.packageName}@u${target.userId}; falling back to standard",
-                binderOutcome,
-            )
-            return delegateLaunchToStandard(trimmed, adjacent, transitionMode, target.userId, activityName)
-        }
-        if (isFatalBinderOrPermissionFailure(binderChain)) {
-            tripCircuitBreaker(reasonFromChain(binderChain), binderOutcome)
-            return delegateLaunchToStandard(trimmed, adjacent, transitionMode, target.userId, activityName)
-        }
-        if (!isBinderFallbackEligible(binderChain)) {
-            tripCircuitBreaker(reasonFromChain(binderChain), binderOutcome)
-            return delegateLaunchToStandard(trimmed, adjacent, transitionMode, target.userId, activityName)
-        }
+            val binderOutcome = try {
+                val startStatus = binderPort.startActivityPrivileged(target, adjacent, transitionMode)
+                if (startStatus >= 0) {
+                    recordOpSuccess(PrivilegedOpClass.LAUNCH, halfOpenToken)
+                    updateActiveBackend(ShizukuBackendKind.BINDER)
+                    return LaunchAppResult.Launched(usedPrivilegedBypass = true)
+                }
+                ShizukuRemoteExecutionException("startActivityPrivileged returned $startStatus")
+            } catch (t: Throwable) {
+                t
+            }
 
-        val shell = shellPort
-        if (shell == null) {
-            tripCircuitBreaker(reasonFromChain(binderChain), binderOutcome)
-            return delegateLaunchToStandard(trimmed, adjacent, transitionMode, target.userId, activityName)
-        }
-
-        val baseFlags = if (adjacent) ADJACENT_LAUNCH_FLAGS else LAUNCH_FLAGS
-        val effectiveFlags = if (transitionMode == AppLaunchTransitionMode.INSTANT_NONE) {
-            baseFlags or NO_ANIMATION_FLAG
-        } else {
-            baseFlags
-        }
-        val argv = listOf(
-            "cmd",
-            "activity",
-            "start-activity",
-            "--user",
-            target.userId.toString(),
-            "-a",
-            "android.intent.action.MAIN",
-            "-c",
-            "android.intent.category.LAUNCHER",
-            "-f",
-            effectiveFlags.toString(),
-            "-n",
-            "${target.packageName}/${target.activityClassName}",
-        )
-        return try {
-            val res = shell.executeCommand(argv, shellTimeoutMs)
-            val hasCrossProfileDenial = !res.timedOut &&
-                isCrossProfileRestrictedFailure(target.userId, emptyList(), res)
-            if (hasCrossProfileDenial) {
+            val binderChain = causalChain(binderOutcome)
+            rethrowVmErrors(binderChain)
+            if (isCrossProfileRestrictedFailure(target.userId, binderChain)) {
                 onErrorLogger(
-                    "Cross-profile shell startActivity denied for ${target.packageName}@u${target.userId}; falling back to standard",
-                    ShizukuRemoteExecutionException(
-                        res.stderr.ifBlank { res.stdout }.ifBlank { CROSS_PROFILE_RESTRICTED_REASON }.take(200),
-                    ),
+                    "Cross-profile Binder startActivity restricted for ${target.packageName}@u${target.userId}; falling back to standard",
+                    binderOutcome,
                 )
+                recordOpNeutralChannelAlive(PrivilegedOpClass.LAUNCH, halfOpenToken)
                 return delegateLaunchToStandard(trimmed, adjacent, transitionMode, target.userId, activityName)
             }
-            val hasSecurityErr = res.stdout.contains("SecurityException", ignoreCase = true) ||
-                res.stderr.contains("SecurityException", ignoreCase = true)
-            if (res.timedOut || res.exitCode != 0 || hasSecurityErr) {
-                val reason = when {
-                    res.timedOut -> "shell_launch_timeout"
-                    res.exitCode != 0 -> "shell_launch_exit_${res.exitCode}"
-                    else -> "shell_launch_security_exception"
+            if (hasDeadBinderFailure(binderChain)) {
+                tripCircuitBreaker(reasonFromChain(binderChain), binderOutcome)
+                return delegateLaunchToStandard(trimmed, adjacent, transitionMode, target.userId, activityName)
+            }
+            if (!isBinderFallbackEligible(binderChain)) {
+                val reason = reasonFromChain(binderChain)
+                if (!isGatewayHealthy()) {
+                    tripCircuitBreaker(reason, binderOutcome, autoRecoveryEligible = !hasLinkageFailure(binderChain))
+                } else {
+                    onErrorLogger("Shizuku 4A Binder launch failed non-fatally: $reason", binderOutcome)
+                    recordOpFailure(PrivilegedOpClass.LAUNCH, reason, halfOpenToken)
                 }
-                tripCircuitBreaker(reason, null)
-                delegateLaunchToStandard(trimmed, adjacent, transitionMode, target.userId, activityName)
-            } else if (containsShellError(res.stdout, res.stderr)) {
-                val errDetail = ShizukuRemoteExecutionException(
-                    "shell_launch_app_error for $trimmed: ${res.stdout.ifBlank { res.stderr }.take(200)}",
-                )
-                onErrorLogger("Shizuku 4A shell launch error (non-fatal)", errDetail)
-                delegateLaunchToStandard(trimmed, adjacent, transitionMode, target.userId, activityName)
-            } else {
-                updateActiveBackend(ShizukuBackendKind.SHELL_FALLBACK)
-                LaunchAppResult.Launched(usedPrivilegedBypass = true)
+                return delegateLaunchToStandard(trimmed, adjacent, transitionMode, target.userId, activityName)
             }
-        } catch (t: Throwable) {
-            val chain = causalChain(t)
-            rethrowVmErrors(chain)
-            if (isCrossProfileRestrictedFailure(target.userId, chain)) {
-                onErrorLogger(
-                    "Cross-profile shell launch exception for ${target.packageName}@u${target.userId}",
-                    t,
-                )
-            } else {
-                tripCircuitBreaker(reasonFromChain(chain), t)
+
+            val shell = shellPort
+            if (shell == null) {
+                tripCircuitBreaker(reasonFromChain(binderChain), binderOutcome, autoRecoveryEligible = false)
+                return delegateLaunchToStandard(trimmed, adjacent, transitionMode, target.userId, activityName)
             }
-            delegateLaunchToStandard(trimmed, adjacent, transitionMode, target.userId, activityName)
+
+            val baseFlags = if (adjacent) ADJACENT_LAUNCH_FLAGS else LAUNCH_FLAGS
+            val effectiveFlags = if (transitionMode == AppLaunchTransitionMode.INSTANT_NONE) {
+                baseFlags or NO_ANIMATION_FLAG
+            } else {
+                baseFlags
+            }
+            val argv = listOf(
+                "cmd",
+                "activity",
+                "start-activity",
+                "--user",
+                target.userId.toString(),
+                "-a",
+                "android.intent.action.MAIN",
+                "-c",
+                "android.intent.category.LAUNCHER",
+                "-f",
+                effectiveFlags.toString(),
+                "-n",
+                "${target.packageName}/${target.activityClassName}",
+            )
+            return try {
+                val res = shell.executeCommand(argv, shellTimeoutMs)
+                val hasCrossProfileDenial = !res.timedOut &&
+                    isCrossProfileRestrictedFailure(target.userId, emptyList(), res)
+                if (hasCrossProfileDenial) {
+                    onErrorLogger(
+                        "Cross-profile shell startActivity denied for ${target.packageName}@u${target.userId}; falling back to standard",
+                        ShizukuRemoteExecutionException(
+                            res.stderr.ifBlank { res.stdout }.ifBlank { CROSS_PROFILE_RESTRICTED_REASON }.take(200),
+                        ),
+                    )
+                    recordOpNeutralChannelAlive(PrivilegedOpClass.LAUNCH, halfOpenToken)
+                    return delegateLaunchToStandard(trimmed, adjacent, transitionMode, target.userId, activityName)
+                }
+                val hasSecurityErr = res.stdout.contains("SecurityException", ignoreCase = true) ||
+                    res.stderr.contains("SecurityException", ignoreCase = true)
+                if (res.timedOut || res.exitCode != 0 || hasSecurityErr) {
+                    val reason = when {
+                        res.timedOut -> "shell_launch_timeout"
+                        res.exitCode != 0 -> "shell_launch_exit_${res.exitCode}"
+                        else -> "shell_launch_security_exception"
+                    }
+                    if (!isGatewayHealthy()) {
+                        tripCircuitBreaker(reason, null)
+                    } else {
+                        onErrorLogger(
+                            "Shizuku 4A shell launch failed non-fatally: $reason",
+                            ShizukuRemoteExecutionException(reason),
+                        )
+                        recordOpFailure(PrivilegedOpClass.LAUNCH, reason, halfOpenToken)
+                    }
+                    delegateLaunchToStandard(trimmed, adjacent, transitionMode, target.userId, activityName)
+                } else if (containsShellError(res.stdout, res.stderr)) {
+                    val errDetail = ShizukuRemoteExecutionException(
+                        "shell_launch_app_error for $trimmed: ${res.stdout.ifBlank { res.stderr }.take(200)}",
+                    )
+                    onErrorLogger("Shizuku 4A shell launch error (non-fatal)", errDetail)
+                    recordOpNeutralChannelAlive(PrivilegedOpClass.LAUNCH, halfOpenToken)
+                    delegateLaunchToStandard(trimmed, adjacent, transitionMode, target.userId, activityName)
+                } else {
+                    recordOpSuccess(PrivilegedOpClass.LAUNCH, halfOpenToken)
+                    updateActiveBackend(ShizukuBackendKind.SHELL_FALLBACK)
+                    LaunchAppResult.Launched(usedPrivilegedBypass = true)
+                }
+            } catch (t: Throwable) {
+                val chain = causalChain(t)
+                rethrowVmErrors(chain)
+                if (isCrossProfileRestrictedFailure(target.userId, chain)) {
+                    onErrorLogger(
+                        "Cross-profile shell launch exception for ${target.packageName}@u${target.userId}",
+                        t,
+                    )
+                    recordOpNeutralChannelAlive(PrivilegedOpClass.LAUNCH, halfOpenToken)
+                } else {
+                    val reason = reasonFromChain(chain)
+                    if (hasDeadBinderFailure(chain) || !isGatewayHealthy()) {
+                        tripCircuitBreaker(reason, t, autoRecoveryEligible = !hasLinkageFailure(chain))
+                    } else {
+                        onErrorLogger("Shizuku 4A shell launch threw non-fatally: $reason", t)
+                        recordOpFailure(PrivilegedOpClass.LAUNCH, reason, halfOpenToken)
+                    }
+                }
+                delegateLaunchToStandard(trimmed, adjacent, transitionMode, target.userId, activityName)
+            }
+        } finally {
+            releaseHalfOpenProbeIfUnresolved(PrivilegedOpClass.LAUNCH, halfOpenToken)
         }
     }
 
@@ -1379,6 +1624,7 @@ class ShizukuController(
         val startEpoch: Long
         val startCacheEpoch: Long
         val queryStartedAtUptimeMs: Long
+        val halfOpenToken: Long
         synchronized(stateLock) {
             if (!isOptInEnabled || isCircuitOpen || publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady) {
                 return RunningTasksSnapshot()
@@ -1392,72 +1638,102 @@ class ShizukuController(
             startEpoch = stateEpoch
             startCacheEpoch = runningTasksCacheEpoch
             queryStartedAtUptimeMs = clock.nowUptimeMs().coerceAtLeast(0L)
-        }
-
-        val binderFailure = try {
-            val tasks = binderPort.getRunningTasks(MAX_RUNNING_TASKS_QUERY)
-            val snap = buildSnapshotFromTasks(tasks, queryStartedAtUptimeMs)
-            return if (commitRunningTasksCache(snap, ShizukuBackendKind.BINDER, startEpoch, startCacheEpoch)) {
-                snap
-            } else {
-                snapshotAfterDiscardedCommit(startEpoch)
+            val admission = tryAcquireOpLocked(PrivilegedOpClass.RUNNING_TASKS, queryStartedAtUptimeMs)
+            if (admission is OpAdmission.ShortCircuited) {
+                return nonAuthoritativeFallbackSnapshotLocked(startEpoch)
             }
-        } catch (t: Throwable) {
-            t
+            halfOpenToken = (admission as OpAdmission.Allowed).halfOpenToken
         }
 
-        val binderChain = causalChain(binderFailure)
-        rethrowVmErrors(binderChain)
-        if (isFatalBinderOrPermissionFailure(binderChain) || !isBinderFallbackEligible(binderChain)) {
-            tripCircuitBreaker(reasonFromChain(binderChain), binderFailure)
-            return RunningTasksSnapshot()
-        }
-
-        val shell = shellPort
-        if (shell == null) {
-            onErrorLogger("Shizuku 4B shell port unavailable after Binder restriction", binderFailure)
-            return RunningTasksSnapshot()
-        }
-
-        return try {
-            val primaryRes = shell.executeCommand(listOf("dumpsys", "activity", "recents"), shellTimeoutMs)
-            val secondaryRes = if (!primaryRes.timedOut && (primaryRes.exitCode != 0 || primaryRes.stdout.isBlank())) {
-                shell.executeCommand(listOf("cmd", "activity", "stack", "list"), shellTimeoutMs)
-            } else {
-                null
-            }
-            val winningRes = when {
-                !primaryRes.timedOut && primaryRes.exitCode == 0 && primaryRes.stdout.isNotBlank() -> primaryRes
-                secondaryRes != null && !secondaryRes.timedOut && secondaryRes.exitCode == 0 -> secondaryRes
-                !primaryRes.timedOut && primaryRes.exitCode == 0 -> primaryRes
-                else -> null
-            }
-            if (winningRes == null) {
-                val reason = if (primaryRes.timedOut) {
-                    "shell_recents_timeout"
-                } else {
-                    "shell_recents_exit_${primaryRes.exitCode}_stack_${secondaryRes?.exitCode ?: -1}"
-                }
-                onErrorLogger("Shizuku 4B shell query failed non-fatally", ShizukuRemoteExecutionException(reason))
-                RunningTasksSnapshot()
-            } else {
-                val parsedTasks = parseShellStackList(winningRes.stdout, isHostedStubInstalled)
-                val snap = buildSnapshotFromTasks(parsedTasks, queryStartedAtUptimeMs)
-                if (commitRunningTasksCache(snap, ShizukuBackendKind.SHELL_FALLBACK, startEpoch, startCacheEpoch)) {
+        try {
+            val binderFailure = try {
+                val tasks = binderPort.getRunningTasks(MAX_RUNNING_TASKS_QUERY)
+                val snap = buildSnapshotFromTasks(tasks, queryStartedAtUptimeMs)
+                return if (commitRunningTasksCache(snap, ShizukuBackendKind.BINDER, startEpoch, startCacheEpoch, halfOpenToken)) {
                     snap
                 } else {
                     snapshotAfterDiscardedCommit(startEpoch)
                 }
+            } catch (t: Throwable) {
+                t
             }
-        } catch (t: Throwable) {
-            val chain = causalChain(t)
-            rethrowVmErrors(chain)
-            if (isFatalBinderOrPermissionFailure(chain)) {
-                tripCircuitBreaker(reasonFromChain(chain), t)
-            } else {
-                onErrorLogger("Shizuku 4B shell query threw non-fatally", t)
+
+            val binderChain = causalChain(binderFailure)
+            rethrowVmErrors(binderChain)
+            if (hasDeadBinderFailure(binderChain)) {
+                tripCircuitBreaker(reasonFromChain(binderChain), binderFailure)
+                return RunningTasksSnapshot(isAuthoritative = false)
             }
-            RunningTasksSnapshot()
+            if (!isBinderFallbackEligible(binderChain)) {
+                val reason = reasonFromChain(binderChain)
+                if (!isGatewayHealthy()) {
+                    tripCircuitBreaker(reason, binderFailure, autoRecoveryEligible = !hasLinkageFailure(binderChain))
+                    return RunningTasksSnapshot(isAuthoritative = false)
+                }
+                onErrorLogger("Shizuku 4B Binder query failed non-fatally: $reason", binderFailure)
+                recordOpFailure(PrivilegedOpClass.RUNNING_TASKS, reason, halfOpenToken)
+                return nonAuthoritativeFallbackSnapshot(startEpoch)
+            }
+
+            val shell = shellPort
+            if (shell == null) {
+                val reason = reasonFromChain(binderChain)
+                onErrorLogger("Shizuku 4B shell port unavailable after Binder restriction", binderFailure)
+                recordOpFailure(PrivilegedOpClass.RUNNING_TASKS, reason, halfOpenToken)
+                return nonAuthoritativeFallbackSnapshot(startEpoch)
+            }
+
+            return try {
+                val primaryRes = shell.executeCommand(listOf("dumpsys", "activity", "recents"), shellTimeoutMs)
+                val secondaryRes = if (!primaryRes.timedOut && (primaryRes.exitCode != 0 || primaryRes.stdout.isBlank())) {
+                    shell.executeCommand(listOf("cmd", "activity", "stack", "list"), shellTimeoutMs)
+                } else {
+                    null
+                }
+                val winningRes = when {
+                    !primaryRes.timedOut && primaryRes.exitCode == 0 && primaryRes.stdout.isNotBlank() -> primaryRes
+                    secondaryRes != null && !secondaryRes.timedOut && secondaryRes.exitCode == 0 -> secondaryRes
+                    !primaryRes.timedOut && primaryRes.exitCode == 0 -> primaryRes
+                    else -> null
+                }
+                if (winningRes == null) {
+                    val reason = if (primaryRes.timedOut) {
+                        "shell_recents_timeout"
+                    } else {
+                        "shell_recents_exit_${primaryRes.exitCode}_stack_${secondaryRes?.exitCode ?: -1}"
+                    }
+                    if (!isGatewayHealthy()) {
+                        tripCircuitBreaker(reason, null)
+                        RunningTasksSnapshot(isAuthoritative = false)
+                    } else {
+                        onErrorLogger("Shizuku 4B shell query failed non-fatally", ShizukuRemoteExecutionException(reason))
+                        recordOpFailure(PrivilegedOpClass.RUNNING_TASKS, reason, halfOpenToken)
+                        nonAuthoritativeFallbackSnapshot(startEpoch)
+                    }
+                } else {
+                    val parsedTasks = parseShellStackList(winningRes.stdout, isHostedStubInstalled)
+                    val snap = buildSnapshotFromTasks(parsedTasks, queryStartedAtUptimeMs)
+                    if (commitRunningTasksCache(snap, ShizukuBackendKind.SHELL_FALLBACK, startEpoch, startCacheEpoch, halfOpenToken)) {
+                        snap
+                    } else {
+                        snapshotAfterDiscardedCommit(startEpoch)
+                    }
+                }
+            } catch (t: Throwable) {
+                val chain = causalChain(t)
+                rethrowVmErrors(chain)
+                val reason = reasonFromChain(chain)
+                if (hasDeadBinderFailure(chain) || !isGatewayHealthy()) {
+                    tripCircuitBreaker(reason, t, autoRecoveryEligible = !hasLinkageFailure(chain))
+                    RunningTasksSnapshot(isAuthoritative = false)
+                } else {
+                    onErrorLogger("Shizuku 4B shell query threw non-fatally", t)
+                    recordOpFailure(PrivilegedOpClass.RUNNING_TASKS, reason, halfOpenToken)
+                    nonAuthoritativeFallbackSnapshot(startEpoch)
+                }
+            }
+        } finally {
+            releaseHalfOpenProbeIfUnresolved(PrivilegedOpClass.RUNNING_TASKS, halfOpenToken)
         }
     }
 
@@ -1534,7 +1810,7 @@ class ShizukuController(
         if (publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady || isCircuitOpen) {
             return CloseAppResult.FailedSafe(trimmed, circuitTripReason ?: "hosted_task_query_failed")
         }
-        val refreshCommitted = synchronized(stateLock) { runningTasksCacheValid }
+        val refreshCommitted = freshSnap.isAuthoritative && synchronized(stateLock) { runningTasksCacheValid }
         val liveTid = freshSnap.taskIdsByApp[targetKey]?.takeIf { it >= 0 }
         val effectiveTaskId: Int?
         var confirmedAbsentInFresh4b: Boolean
@@ -1566,7 +1842,7 @@ class ShizukuController(
             ) {
                 invalidateRunningTasksCache()
                 val verifySnap = queryRunningTasksSnapshot()
-                val verifyCommitted = synchronized(stateLock) { runningTasksCacheValid }
+                val verifyCommitted = verifySnap.isAuthoritative && synchronized(stateLock) { runningTasksCacheValid }
                 if (verifyCommitted) {
                     val retryTid = verifySnap.taskIdsByApp[targetKey]?.takeIf { it >= 0 }
                     if (targetKey !in verifySnap.runningApps && retryTid == null) {
@@ -1610,81 +1886,119 @@ class ShizukuController(
         userId: Int,
         targetKey: AppProfileKey,
     ): Pair<ShizukuBackendKind?, CloseAppResult.FailedSafe?> {
-        var forceStopBackend: ShizukuBackendKind? = null
-        val forceStopError = try {
-            val stopped = binderPort.forceStopPackage(trimmedPkg, userId)
-            if (stopped) {
-                forceStopBackend = ShizukuBackendKind.BINDER
-                null
-            } else {
-                ShizukuRemoteExecutionException("forceStopPackage returned false")
-            }
-        } catch (t: Throwable) {
-            t
+        val admission = tryAcquireOp(PrivilegedOpClass.FORCE_STOP)
+        if (admission is OpAdmission.ShortCircuited) {
+            return null to CloseAppResult.FailedSafe(trimmedPkg, admission.reason)
         }
+        val halfOpenToken = (admission as OpAdmission.Allowed).halfOpenToken
 
-        if (forceStopError == null) {
-            return forceStopBackend to null
-        }
-
-        val chain = causalChain(forceStopError)
-        rethrowVmErrors(chain)
-        if (isCrossProfileRestrictedFailure(userId, chain)) {
-            onErrorLogger("Cross-profile forceStop restricted for ${targetKey.toDiagnosticToken()}", forceStopError)
-            return null to CloseAppResult.FailedSafe(trimmedPkg, CROSS_PROFILE_RESTRICTED_REASON)
-        }
-        if (isFatalBinderOrPermissionFailure(chain) || !isBinderFallbackEligible(chain)) {
-            val reason = reasonFromChain(chain)
-            tripCircuitBreaker(reason, forceStopError)
-            return null to CloseAppResult.FailedSafe(trimmedPkg, reason)
-        }
-        val shell = shellPort
-        if (shell == null) {
-            val reason = reasonFromChain(chain)
-            tripCircuitBreaker(reason, forceStopError)
-            return null to CloseAppResult.FailedSafe(trimmedPkg, reason)
-        }
-        val shellOutcome = try {
-            val res = shell.executeCommand(
-                listOf("cmd", "activity", "force-stop", "--user", userId.toString(), trimmedPkg),
-                shellTimeoutMs,
-            )
-            if (!res.timedOut && isCrossProfileRestrictedFailure(userId, emptyList(), res)) {
-                onErrorLogger(
-                    "Cross-profile shell forceStop denied for ${targetKey.toDiagnosticToken()}",
-                    ShizukuRemoteExecutionException(
-                        res.stderr.ifBlank { res.stdout }.ifBlank { CROSS_PROFILE_RESTRICTED_REASON }.take(200),
-                    ),
-                )
-                CloseAppResult.FailedSafe(trimmedPkg, CROSS_PROFILE_RESTRICTED_REASON)
-            } else if (!res.timedOut && res.exitCode == 0) {
-                forceStopBackend = ShizukuBackendKind.SHELL_FALLBACK
-                null
-            } else {
-                val reason = if (res.timedOut) {
-                    "shell_force_stop_timeout"
+        try {
+            var forceStopBackend: ShizukuBackendKind? = null
+            val forceStopError = try {
+                val stopped = binderPort.forceStopPackage(trimmedPkg, userId)
+                if (stopped) {
+                    forceStopBackend = ShizukuBackendKind.BINDER
+                    null
                 } else {
-                    "shell_force_stop_exit_${res.exitCode}"
+                    ShizukuRemoteExecutionException("forceStopPackage returned false")
                 }
-                tripCircuitBreaker(reason, null)
-                CloseAppResult.FailedSafe(trimmedPkg, reason)
+            } catch (t: Throwable) {
+                t
             }
-        } catch (t: Throwable) {
-            val sChain = causalChain(t)
-            rethrowVmErrors(sChain)
-            if (isCrossProfileRestrictedFailure(userId, sChain)) {
-                onErrorLogger("Cross-profile shell forceStop exception for ${targetKey.toDiagnosticToken()}", t)
-                CloseAppResult.FailedSafe(trimmedPkg, CROSS_PROFILE_RESTRICTED_REASON)
+
+            if (forceStopError == null) {
+                recordOpSuccess(PrivilegedOpClass.FORCE_STOP, halfOpenToken)
+                return forceStopBackend to null
+            }
+
+            val chain = causalChain(forceStopError)
+            rethrowVmErrors(chain)
+            if (isCrossProfileRestrictedFailure(userId, chain)) {
+                onErrorLogger("Cross-profile forceStop restricted for ${targetKey.toDiagnosticToken()}", forceStopError)
+                recordOpNeutralChannelAlive(PrivilegedOpClass.FORCE_STOP, halfOpenToken)
+                return null to CloseAppResult.FailedSafe(trimmedPkg, CROSS_PROFILE_RESTRICTED_REASON)
+            }
+            if (hasDeadBinderFailure(chain)) {
+                val reason = reasonFromChain(chain)
+                tripCircuitBreaker(reason, forceStopError)
+                return null to CloseAppResult.FailedSafe(trimmedPkg, reason)
+            }
+            if (!isBinderFallbackEligible(chain)) {
+                val reason = reasonFromChain(chain)
+                if (!isGatewayHealthy()) {
+                    tripCircuitBreaker(reason, forceStopError, autoRecoveryEligible = !hasLinkageFailure(chain))
+                } else {
+                    onErrorLogger("Shizuku 4C forceStop failed non-fatally: $reason", forceStopError)
+                    recordOpFailure(PrivilegedOpClass.FORCE_STOP, reason, halfOpenToken)
+                }
+                return null to CloseAppResult.FailedSafe(trimmedPkg, reason)
+            }
+            val shell = shellPort
+            if (shell == null) {
+                val reason = reasonFromChain(chain)
+                tripCircuitBreaker(reason, forceStopError, autoRecoveryEligible = false)
+                return null to CloseAppResult.FailedSafe(trimmedPkg, reason)
+            }
+            val shellOutcome = try {
+                val res = shell.executeCommand(
+                    listOf("cmd", "activity", "force-stop", "--user", userId.toString(), trimmedPkg),
+                    shellTimeoutMs,
+                )
+                if (!res.timedOut && isCrossProfileRestrictedFailure(userId, emptyList(), res)) {
+                    onErrorLogger(
+                        "Cross-profile shell forceStop denied for ${targetKey.toDiagnosticToken()}",
+                        ShizukuRemoteExecutionException(
+                            res.stderr.ifBlank { res.stdout }.ifBlank { CROSS_PROFILE_RESTRICTED_REASON }.take(200),
+                        ),
+                    )
+                    recordOpNeutralChannelAlive(PrivilegedOpClass.FORCE_STOP, halfOpenToken)
+                    CloseAppResult.FailedSafe(trimmedPkg, CROSS_PROFILE_RESTRICTED_REASON)
+                } else if (!res.timedOut && res.exitCode == 0) {
+                    recordOpSuccess(PrivilegedOpClass.FORCE_STOP, halfOpenToken)
+                    forceStopBackend = ShizukuBackendKind.SHELL_FALLBACK
+                    null
+                } else {
+                    val reason = if (res.timedOut) {
+                        "shell_force_stop_timeout"
+                    } else {
+                        "shell_force_stop_exit_${res.exitCode}"
+                    }
+                    if (!isGatewayHealthy()) {
+                        tripCircuitBreaker(reason, null)
+                    } else {
+                        onErrorLogger(
+                            "Shizuku 4C shell forceStop failed non-fatally: $reason",
+                            ShizukuRemoteExecutionException(reason),
+                        )
+                        recordOpFailure(PrivilegedOpClass.FORCE_STOP, reason, halfOpenToken)
+                    }
+                    CloseAppResult.FailedSafe(trimmedPkg, reason)
+                }
+            } catch (t: Throwable) {
+                val sChain = causalChain(t)
+                rethrowVmErrors(sChain)
+                if (isCrossProfileRestrictedFailure(userId, sChain)) {
+                    onErrorLogger("Cross-profile shell forceStop exception for ${targetKey.toDiagnosticToken()}", t)
+                    recordOpNeutralChannelAlive(PrivilegedOpClass.FORCE_STOP, halfOpenToken)
+                    CloseAppResult.FailedSafe(trimmedPkg, CROSS_PROFILE_RESTRICTED_REASON)
+                } else {
+                    val reason = reasonFromChain(sChain)
+                    if (hasDeadBinderFailure(sChain) || !isGatewayHealthy()) {
+                        tripCircuitBreaker(reason, t, autoRecoveryEligible = !hasLinkageFailure(sChain))
+                    } else {
+                        onErrorLogger("Shizuku 4C shell forceStop threw non-fatally: $reason", t)
+                        recordOpFailure(PrivilegedOpClass.FORCE_STOP, reason, halfOpenToken)
+                    }
+                    CloseAppResult.FailedSafe(trimmedPkg, reason)
+                }
+            }
+            return if (shellOutcome != null) {
+                null to shellOutcome
             } else {
-                val reason = reasonFromChain(sChain)
-                tripCircuitBreaker(reason, t)
-                CloseAppResult.FailedSafe(trimmedPkg, reason)
+                forceStopBackend to null
             }
-        }
-        return if (shellOutcome != null) {
-            null to shellOutcome
-        } else {
-            forceStopBackend to null
+        } finally {
+            releaseHalfOpenProbeIfUnresolved(PrivilegedOpClass.FORCE_STOP, halfOpenToken)
         }
     }
 
@@ -1693,15 +2007,25 @@ class ShizukuController(
         userId: Int,
         targetKey: AppProfileKey,
     ): Pair<Boolean, ShizukuBackendKind?> {
-        var removedFromRecents = false
-        var backendUsed: ShizukuBackendKind? = null
-        val removeErr = try {
-            removedFromRecents = binderPort.removeTask(effectiveTaskId)
-            null
-        } catch (t: Throwable) {
-            t
+        val admission = tryAcquireOp(PrivilegedOpClass.REMOVE_TASK)
+        if (admission is OpAdmission.ShortCircuited) {
+            return false to null
         }
-        if (removeErr != null) {
+        val halfOpenToken = (admission as OpAdmission.Allowed).halfOpenToken
+
+        try {
+            var removedFromRecents = false
+            var backendUsed: ShizukuBackendKind? = null
+            val removeErr = try {
+                removedFromRecents = binderPort.removeTask(effectiveTaskId)
+                null
+            } catch (t: Throwable) {
+                t
+            }
+            if (removeErr == null) {
+                recordOpSuccess(PrivilegedOpClass.REMOVE_TASK, halfOpenToken)
+                return removedFromRecents to null
+            }
             val rChain = causalChain(removeErr)
             rethrowVmErrors(rChain)
             if (isCrossProfileRestrictedFailure(userId, rChain)) {
@@ -1709,7 +2033,8 @@ class ShizukuController(
                     "Cross-profile removeTask restricted for ${targetKey.toDiagnosticToken()}",
                     removeErr,
                 )
-            } else if (isFatalBinderOrPermissionFailure(rChain)) {
+                recordOpNeutralChannelAlive(PrivilegedOpClass.REMOVE_TASK, halfOpenToken)
+            } else if (hasDeadBinderFailure(rChain)) {
                 tripCircuitBreaker(reasonFromChain(rChain), removeErr)
             } else if (isBinderFallbackEligible(rChain)) {
                 val shell = shellPort
@@ -1720,6 +2045,7 @@ class ShizukuController(
                             shellTimeoutMs,
                         )
                         if (!res.timedOut && res.exitCode == 0) {
+                            recordOpSuccess(PrivilegedOpClass.REMOVE_TASK, halfOpenToken)
                             removedFromRecents = true
                             backendUsed = ShizukuBackendKind.SHELL_FALLBACK
                         } else if (!res.timedOut && isCrossProfileRestrictedFailure(userId, emptyList(), res)) {
@@ -1729,8 +2055,21 @@ class ShizukuController(
                                     res.stderr.ifBlank { res.stdout }.ifBlank { CROSS_PROFILE_RESTRICTED_REASON }.take(200),
                                 ),
                             )
+                            recordOpNeutralChannelAlive(PrivilegedOpClass.REMOVE_TASK, halfOpenToken)
+                        } else if (res.timedOut) {
+                            val reason = "shell_remove_task_timeout"
+                            if (!isGatewayHealthy()) {
+                                tripCircuitBreaker(reason, null)
+                            } else {
+                                onErrorLogger(
+                                    "Shizuku 4C shell removeTask timed out non-fatally",
+                                    ShizukuRemoteExecutionException(reason),
+                                )
+                                recordOpFailure(PrivilegedOpClass.REMOVE_TASK, reason, halfOpenToken)
+                            }
                         } else {
                             markRemoveTaskUnsupported()
+                            recordOpNeutralChannelAlive(PrivilegedOpClass.REMOVE_TASK, halfOpenToken)
                         }
                     } catch (t: Throwable) {
                         val sChain = causalChain(t)
@@ -1740,27 +2079,216 @@ class ShizukuController(
                                 "Cross-profile shell removeTask exception for ${targetKey.toDiagnosticToken()}",
                                 t,
                             )
-                        } else if (isFatalBinderOrPermissionFailure(sChain)) {
-                            tripCircuitBreaker(reasonFromChain(sChain), t)
+                            recordOpNeutralChannelAlive(PrivilegedOpClass.REMOVE_TASK, halfOpenToken)
                         } else {
-                            markRemoveTaskUnsupported()
+                            val reason = reasonFromChain(sChain)
+                            if (hasDeadBinderFailure(sChain) || !isGatewayHealthy()) {
+                                tripCircuitBreaker(reason, t, autoRecoveryEligible = !hasLinkageFailure(sChain))
+                            } else {
+                                onErrorLogger("Shizuku 4C shell removeTask threw non-fatally: $reason", t)
+                                recordOpFailure(PrivilegedOpClass.REMOVE_TASK, reason, halfOpenToken)
+                                markRemoveTaskUnsupported()
+                            }
                         }
                     }
                 } else {
                     markRemoveTaskUnsupported()
+                    recordOpNeutralChannelAlive(PrivilegedOpClass.REMOVE_TASK, halfOpenToken)
                 }
             } else {
-                markRemoveTaskUnsupported()
+                val reason = reasonFromChain(rChain)
+                if (!isGatewayHealthy()) {
+                    tripCircuitBreaker(reason, removeErr, autoRecoveryEligible = !hasLinkageFailure(rChain))
+                } else {
+                    onErrorLogger("Shizuku 4C removeTask failed non-fatally: $reason", removeErr)
+                    recordOpFailure(PrivilegedOpClass.REMOVE_TASK, reason, halfOpenToken)
+                    markRemoveTaskUnsupported()
+                }
             }
+            return removedFromRecents to backendUsed
+        } finally {
+            releaseHalfOpenProbeIfUnresolved(PrivilegedOpClass.REMOVE_TASK, halfOpenToken)
         }
-        return removedFromRecents to backendUsed
     }
 
-    override fun querySystemBackGestureState(): SystemBackGestureState {
-        if (publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady) {
+    override fun grantWriteSecureSettingsViaShizuku(): WriteSecureSettingsGrantResult {
+        val pkg = ownPackageName.trim()
+        if (!PackageTokenValidator.isValidPackageName(pkg)) {
+            return WriteSecureSettingsGrantResult.FailedSafe("invalid_package_token")
+        }
+        if (probeWriteSecureSettingsGranted()) {
+            try {
+                querySystemBackGestureState()
+            } catch (t: Throwable) {
+                rethrowVmErrors(causalChain(t))
+            }
+            return WriteSecureSettingsGrantResult.AlreadyGranted
+        }
+        val shell: ShizukuShellPort
+        synchronized(stateLock) {
+            if (!isOptInEnabled ||
+                isCircuitOpen ||
+                publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady
+            ) {
+                lastObservedWriteSecureSettingsGranted = false
+                publishSnapshotLocked()
+                return WriteSecureSettingsGrantResult.ShizukuNotReady
+            }
+            shell = shellPort ?: return WriteSecureSettingsGrantResult.FailedSafe("shell_port_unavailable")
+            if (secureSettingsPort == null) {
+                return WriteSecureSettingsGrantResult.FailedSafe("secure_settings_port_unavailable")
+            }
+        }
+
+        val argv = listOf("pm", "grant", pkg, PERMISSION_WRITE_SECURE_SETTINGS)
+        val res = try {
+            shell.executeCommand(argv, shellTimeoutMs)
+        } catch (t: Throwable) {
+            val chain = causalChain(t)
+            rethrowVmErrors(chain)
+            val reason = reasonFromChain(chain)
+            if (hasDeadBinderFailure(chain) || !isGatewayHealthy()) {
+                tripCircuitBreaker(reason, t, autoRecoveryEligible = !hasLinkageFailure(chain))
+            } else {
+                onErrorLogger("Shizuku pm grant WRITE_SECURE_SETTINGS threw non-fatally: $reason", t)
+            }
+            return WriteSecureSettingsGrantResult.FailedSafe(reason)
+        }
+
+        val hasSecurityErr = res.stdout.contains("SecurityException", ignoreCase = true) ||
+            res.stderr.contains("SecurityException", ignoreCase = true)
+        if (res.timedOut || res.exitCode != 0 || containsShellError(res.stdout, res.stderr)) {
+            val reason = when {
+                res.timedOut -> "shell_pm_grant_timeout"
+                res.exitCode != 0 -> "shell_pm_grant_exit_${res.exitCode}"
+                hasSecurityErr -> "shell_pm_grant_security_exception"
+                else -> "shell_pm_grant_error"
+            }
+            if (!isGatewayHealthy()) {
+                tripCircuitBreaker(reason, null)
+            } else {
+                onErrorLogger(
+                    "Shizuku pm grant WRITE_SECURE_SETTINGS failed non-fatally: $reason",
+                    ShizukuRemoteExecutionException(reason),
+                )
+            }
+            return WriteSecureSettingsGrantResult.FailedSafe(reason)
+        }
+
+        if (!probeWriteSecureSettingsGranted()) {
+            return WriteSecureSettingsGrantResult.FailedSafe("permission_not_granted_after_pm_grant")
+        }
+
+        // Preserve activeBackend (do not overwrite BINDER with SHELL_FALLBACK).
+        try {
+            querySystemBackGestureState()
+        } catch (t: Throwable) {
+            rethrowVmErrors(causalChain(t))
+        }
+        synchronized(stateLock) {
+            lastObservedWriteSecureSettingsGranted = true
+            publishSnapshotLocked()
+        }
+        return WriteSecureSettingsGrantResult.Granted
+    }
+
+    override fun querySystemBackGestureState(): SystemBackGestureState =
+        querySystemBackGestureStateInternal(
+            existingHalfOpenToken = null,
+            skipBackoff = false,
+        )
+
+    private fun querySystemBackGestureStateInternal(
+        existingHalfOpenToken: Long?,
+        skipBackoff: Boolean,
+    ): SystemBackGestureState {
+        val port = secureSettingsPort
+        val wsGranted = probeWriteSecureSettingsGranted()
+        if (wsGranted && port != null) {
+            return try {
+                val leftRawRaw = port.getSecureString(SETTING_BACK_GESTURE_INSET_LEFT)
+                val rightRawRaw = port.getSecureString(SETTING_BACK_GESTURE_INSET_RIGHT)
+                val (leftRaw, leftDisabled) = parseBackGestureInsetValue(leftRawRaw.orEmpty())
+                val (rightRaw, rightDisabled) = parseBackGestureInsetValue(rightRawRaw.orEmpty())
+                val observed = SystemBackGestureState(
+                    leftScaleRaw = leftRaw,
+                    rightScaleRaw = rightRaw,
+                    isLeftDisabled = leftDisabled,
+                    isRightDisabled = rightDisabled,
+                    isKnown = true,
+                    lastError = null,
+                )
+                synchronized(stateLock) {
+                    lastObservedWriteSecureSettingsGranted = true
+                    lastObservedSystemBackState = observed
+                    systemBackStateSeq++
+                    if (observed.hasAnyEdgeDisabled) {
+                        managedSystemBackSuppressionActive = true
+                    } else if (inFlightSuppressionWrites == 0) {
+                        managedSystemBackSuppressionActive = false
+                    }
+                    publishSnapshotLocked()
+                }
+                observed
+            } catch (t: Throwable) {
+                val chain = causalChain(t)
+                rethrowVmErrors(chain)
+                val stillGranted = probeWriteSecureSettingsGranted()
+                val reason = reasonFromChain(chain)
+                if (isShizukuReadyForShell()) {
+                    synchronized(stateLock) {
+                        lastObservedWriteSecureSettingsGranted = stillGranted
+                        publishSnapshotLocked()
+                    }
+                    return querySystemBackGestureStateViaShell(
+                        existingHalfOpenToken = existingHalfOpenToken,
+                        skipBackoff = skipBackoff,
+                    )
+                }
+                onErrorLogger("SecureSettingsPort query failed without Shizuku fallback: $reason", t)
+                val errState = SystemBackGestureState(isKnown = false, lastError = reason)
+                synchronized(stateLock) {
+                    lastObservedWriteSecureSettingsGranted = stillGranted
+                    lastObservedSystemBackState = errState
+                    systemBackStateSeq++
+                    publishSnapshotLocked()
+                }
+                errState
+            }
+        }
+
+        val readyForShell: Boolean
+        synchronized(stateLock) {
+            val changedGrant = lastObservedWriteSecureSettingsGranted != false
+            lastObservedWriteSecureSettingsGranted = false
+            readyForShell = isOptInEnabled &&
+                !isCircuitOpen &&
+                publishedCapabilityState is PrivilegedCapabilityState.ShizukuReady
+            if (!readyForShell && (changedGrant || lastObservedSystemBackState != SystemBackGestureState())) {
+                lastObservedSystemBackState = SystemBackGestureState()
+                systemBackStateSeq++
+                publishSnapshotLocked()
+            } else if (changedGrant) {
+                publishSnapshotLocked()
+            }
+        }
+        if (!readyForShell) {
             return SystemBackGestureState()
         }
+        return querySystemBackGestureStateViaShell(
+            existingHalfOpenToken = existingHalfOpenToken,
+            skipBackoff = skipBackoff,
+        )
+    }
+
+    private fun querySystemBackGestureStateViaShell(
+        existingHalfOpenToken: Long?,
+        skipBackoff: Boolean,
+    ): SystemBackGestureState {
         val startEpoch: Long
+        val shell: ShizukuShellPort
+        val ownsToken: Boolean
+        val halfOpenToken: Long
         synchronized(stateLock) {
             if (!isOptInEnabled ||
                 isCircuitOpen ||
@@ -1768,79 +2296,237 @@ class ShizukuController(
             ) {
                 return SystemBackGestureState()
             }
+            shell = shellPort ?: return lastObservedSystemBackState
             startEpoch = stateEpoch
-        }
-
-        val shell = shellPort ?: return lastObservedSystemBackState
-
-        val leftStep = readSystemBackSetting(shell, SETTING_BACK_GESTURE_INSET_LEFT, startEpoch)
-        if (leftStep is SystemBackQueryStep.Failed) return leftStep.state
-
-        val rightStep = readSystemBackSetting(shell, SETTING_BACK_GESTURE_INSET_RIGHT, startEpoch)
-        if (rightStep is SystemBackQueryStep.Failed) return rightStep.state
-
-        val leftStdout = (leftStep as SystemBackQueryStep.Success).result.stdout
-        val rightStdout = (rightStep as SystemBackQueryStep.Success).result.stdout
-        val (leftRaw, leftDisabled) = parseBackGestureInsetValue(leftStdout)
-        val (rightRaw, rightDisabled) = parseBackGestureInsetValue(rightStdout)
-        val observed = SystemBackGestureState(
-            leftScaleRaw = leftRaw,
-            rightScaleRaw = rightRaw,
-            isLeftDisabled = leftDisabled,
-            isRightDisabled = rightDisabled,
-            isKnown = true,
-            lastError = null,
-        )
-        synchronized(stateLock) {
-            if (isOptInEnabled &&
-                !isCircuitOpen &&
-                publishedCapabilityState is PrivilegedCapabilityState.ShizukuReady &&
-                stateEpoch == startEpoch
-            ) {
-                lastObservedSystemBackState = observed
-                if (observed.hasAnyEdgeDisabled) {
-                    managedSystemBackSuppressionActive = true
-                } else if (inFlightSuppressionWrites == 0) {
-                    managedSystemBackSuppressionActive = false
+            when {
+                existingHalfOpenToken != null -> {
+                    ownsToken = false
+                    halfOpenToken = existingHalfOpenToken
                 }
-                if (activeBackend == ShizukuBackendKind.NONE) {
-                    activeBackend = ShizukuBackendKind.SHELL_FALLBACK
+                skipBackoff -> {
+                    ownsToken = false
+                    halfOpenToken = 0L
                 }
-                publishSnapshotLocked()
+                else -> {
+                    val admission = tryAcquireOpLocked(
+                        PrivilegedOpClass.SYSTEM_BACK_SHELL,
+                        clock.nowUptimeMs().coerceAtLeast(0L),
+                    )
+                    if (admission is OpAdmission.ShortCircuited) {
+                        return SystemBackGestureState(isKnown = false, lastError = admission.reason)
+                    }
+                    ownsToken = true
+                    halfOpenToken = (admission as OpAdmission.Allowed).halfOpenToken
+                }
             }
         }
-        return observed
+
+        try {
+            val leftStep = readSystemBackSetting(shell, SETTING_BACK_GESTURE_INSET_LEFT, startEpoch, halfOpenToken)
+            if (leftStep is SystemBackQueryStep.Failed) return leftStep.state
+
+            val rightStep = readSystemBackSetting(shell, SETTING_BACK_GESTURE_INSET_RIGHT, startEpoch, halfOpenToken)
+            if (rightStep is SystemBackQueryStep.Failed) return rightStep.state
+
+            val leftStdout = (leftStep as SystemBackQueryStep.Success).result.stdout
+            val rightStdout = (rightStep as SystemBackQueryStep.Success).result.stdout
+            val (leftRaw, leftDisabled) = parseBackGestureInsetValue(leftStdout)
+            val (rightRaw, rightDisabled) = parseBackGestureInsetValue(rightStdout)
+            val observed = SystemBackGestureState(
+                leftScaleRaw = leftRaw,
+                rightScaleRaw = rightRaw,
+                isLeftDisabled = leftDisabled,
+                isRightDisabled = rightDisabled,
+                isKnown = true,
+                lastError = null,
+            )
+            synchronized(stateLock) {
+                if (isOptInEnabled &&
+                    !isCircuitOpen &&
+                    publishedCapabilityState is PrivilegedCapabilityState.ShizukuReady &&
+                    stateEpoch == startEpoch
+                ) {
+                    lastObservedSystemBackState = observed
+                    systemBackStateSeq++
+                    if (observed.hasAnyEdgeDisabled) {
+                        managedSystemBackSuppressionActive = true
+                    } else if (inFlightSuppressionWrites == 0) {
+                        managedSystemBackSuppressionActive = false
+                    }
+                    if (activeBackend == ShizukuBackendKind.NONE) {
+                        activeBackend = ShizukuBackendKind.SHELL_FALLBACK
+                    }
+                    if (ownsToken) {
+                        recordOpSuccessLocked(PrivilegedOpClass.SYSTEM_BACK_SHELL, halfOpenToken)
+                    }
+                    publishSnapshotLocked()
+                }
+            }
+            return observed
+        } finally {
+            if (ownsToken) {
+                releaseHalfOpenProbeIfUnresolved(PrivilegedOpClass.SYSTEM_BACK_SHELL, halfOpenToken)
+            }
+        }
     }
 
     override fun setSystemBackSuppression(target: SystemBackSuppressionTarget): SystemBackMutationResult {
-        if (publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady) {
-            return SystemBackMutationResult.UnsupportedInStandardMode
-        }
         val disableLeft = target == SystemBackSuppressionTarget.LEFT_ONLY ||
             target == SystemBackSuppressionTarget.BOTH_EDGES
         val disableRight = target == SystemBackSuppressionTarget.RIGHT_ONLY ||
             target == SystemBackSuppressionTarget.BOTH_EDGES
         val isSuppressingAny = disableLeft || disableRight
+        val skipBackoff = (target == SystemBackSuppressionTarget.NONE)
 
         synchronized(systemBackMutationLock) {
-            val startEpoch: Long
-            val shell: ShizukuShellPort
-            var trackedWrite = false
+            val port = secureSettingsPort
+            val wsGranted = probeWriteSecureSettingsGranted()
+            if (wsGranted && port != null) {
+                var trackedWrite = false
+                val startEpoch = synchronized(stateLock) {
+                    lastObservedWriteSecureSettingsGranted = true
+                    if (isSuppressingAny) {
+                        managedSystemBackSuppressionActive = true
+                        inFlightSuppressionWrites++
+                        trackedWrite = true
+                    }
+                    publishSnapshotLocked()
+                    stateEpoch
+                }
 
+                fun releaseTrackedWriteIfNeeded() {
+                    if (trackedWrite) {
+                        synchronized(stateLock) {
+                            if (trackedWrite) {
+                                inFlightSuppressionWrites = (inFlightSuppressionWrites - 1).coerceAtLeast(0)
+                                trackedWrite = false
+                            }
+                        }
+                    }
+                }
+
+                try {
+                    val leftOutcome = executeSecureSettingsEdgeMutation(
+                        port = port,
+                        key = SETTING_BACK_GESTURE_INSET_LEFT,
+                        disable = disableLeft,
+                    )
+                    if (leftOutcome != null) {
+                        val stillGranted = probeWriteSecureSettingsGranted()
+                        synchronized(stateLock) {
+                            lastObservedWriteSecureSettingsGranted = stillGranted
+                            publishSnapshotLocked()
+                        }
+                        if (isShizukuReadyForShell()) {
+                            return executeSystemBackSuppressionViaShellLocked(
+                                target = target,
+                                disableLeft = disableLeft,
+                                disableRight = disableRight,
+                                startEpoch = startEpoch,
+                                skipBackoff = skipBackoff,
+                                releaseTrackedWriteIfNeeded = ::releaseTrackedWriteIfNeeded,
+                            )
+                        }
+                        if (!disableRight) {
+                            executeSecureSettingsEdgeMutation(
+                                port = port,
+                                key = SETTING_BACK_GESTURE_INSET_RIGHT,
+                                disable = false,
+                            )?.let { rightErr ->
+                                onErrorLogger(
+                                    "SecureSettingsPort right-edge restore failed after left error: ${rightErr.reason}",
+                                    rightErr.cause ?: ShizukuRemoteExecutionException(rightErr.reason),
+                                )
+                            }
+                        }
+                        onErrorLogger(
+                            "SecureSettingsPort left-edge write failed without Shizuku fallback: ${leftOutcome.reason}",
+                            leftOutcome.cause ?: ShizukuRemoteExecutionException(leftOutcome.reason),
+                        )
+                        releaseTrackedWriteIfNeeded()
+                        val readBack = querySystemBackGestureState()
+                        return SystemBackMutationResult.FailedSafe(leftOutcome.reason, readBack)
+                    }
+
+                    val rightOutcome = executeSecureSettingsEdgeMutation(
+                        port = port,
+                        key = SETTING_BACK_GESTURE_INSET_RIGHT,
+                        disable = disableRight,
+                    )
+                    if (rightOutcome != null) {
+                        val stillGranted = probeWriteSecureSettingsGranted()
+                        synchronized(stateLock) {
+                            lastObservedWriteSecureSettingsGranted = stillGranted
+                            publishSnapshotLocked()
+                        }
+                        if (isShizukuReadyForShell()) {
+                            return executeRightEdgeFallbackViaShellLocked(
+                                target = target,
+                                disableLeft = disableLeft,
+                                disableRight = disableRight,
+                                startEpoch = startEpoch,
+                                skipBackoff = skipBackoff,
+                                releaseTrackedWriteIfNeeded = ::releaseTrackedWriteIfNeeded,
+                            )
+                        }
+                        onErrorLogger(
+                            "SecureSettingsPort right-edge write failed without Shizuku fallback: ${rightOutcome.reason}",
+                            rightOutcome.cause ?: ShizukuRemoteExecutionException(rightOutcome.reason),
+                        )
+                        releaseTrackedWriteIfNeeded()
+                        val readBack = querySystemBackGestureState()
+                        return SystemBackMutationResult.FailedSafe(rightOutcome.reason, readBack)
+                    }
+
+                    releaseTrackedWriteIfNeeded()
+                    val readBack = querySystemBackGestureState()
+                    synchronized(stateLock) {
+                        if (readBack.isKnown &&
+                            readBack.isLeftDisabled == disableLeft &&
+                            readBack.isRightDisabled == disableRight
+                        ) {
+                            managedSystemBackSuppressionActive = (target != SystemBackSuppressionTarget.NONE)
+                            return SystemBackMutationResult.Applied(readBack)
+                        }
+                        managedSystemBackSuppressionActive = if (readBack.isKnown) {
+                            readBack.hasAnyEdgeDisabled
+                        } else {
+                            managedSystemBackSuppressionActive || disableLeft || disableRight
+                        }
+                    }
+                    onErrorLogger(
+                        "SecureSettingsPort 4D write verification failed: settings_write_not_reflected",
+                        ShizukuRemoteExecutionException("settings_write_not_reflected"),
+                    )
+                    return SystemBackMutationResult.FailedSafe("settings_write_not_reflected", readBack)
+                } finally {
+                    releaseTrackedWriteIfNeeded()
+                }
+            }
+
+            // Route 2 (Shizuku shell fallback)
+            val startEpoch: Long
+            var trackedWrite = false
             synchronized(stateLock) {
+                lastObservedWriteSecureSettingsGranted = false
                 if (!isOptInEnabled ||
                     isCircuitOpen ||
                     publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady
                 ) {
+                    publishSnapshotLocked()
                     return SystemBackMutationResult.UnsupportedInStandardMode
                 }
-                shell = shellPort ?: return SystemBackMutationResult.FailedSafe("shell_port_unavailable")
+                if (shellPort == null) {
+                    publishSnapshotLocked()
+                    return SystemBackMutationResult.FailedSafe("shell_port_unavailable")
+                }
                 startEpoch = stateEpoch
                 if (isSuppressingAny) {
                     managedSystemBackSuppressionActive = true
                     inFlightSuppressionWrites++
                     trackedWrite = true
                 }
+                publishSnapshotLocked()
             }
 
             fun releaseTrackedWriteIfNeeded() {
@@ -1854,11 +2540,186 @@ class ShizukuController(
                 }
             }
 
-            fun checkEpochForPutOrNull(): SystemBackMutationResult? {
+            return try {
+                executeSystemBackSuppressionViaShellLocked(
+                    target = target,
+                    disableLeft = disableLeft,
+                    disableRight = disableRight,
+                    startEpoch = startEpoch,
+                    skipBackoff = skipBackoff,
+                    releaseTrackedWriteIfNeeded = ::releaseTrackedWriteIfNeeded,
+                )
+            } finally {
+                releaseTrackedWriteIfNeeded()
+            }
+        }
+    }
+
+    private fun executeSystemBackSuppressionViaShellLocked(
+        target: SystemBackSuppressionTarget,
+        disableLeft: Boolean,
+        disableRight: Boolean,
+        startEpoch: Long,
+        skipBackoff: Boolean,
+        releaseTrackedWriteIfNeeded: () -> Unit,
+    ): SystemBackMutationResult {
+        val shell: ShizukuShellPort
+        val halfOpenToken: Long
+        synchronized(stateLock) {
+            if (!isOptInEnabled) {
+                return SystemBackMutationResult.UnsupportedInStandardMode
+            }
+            if (isCircuitOpen || publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady) {
+                return SystemBackMutationResult.UnsupportedInStandardMode
+            }
+            shell = shellPort ?: return SystemBackMutationResult.FailedSafe("shell_port_unavailable")
+            halfOpenToken = if (skipBackoff) {
+                0L
+            } else {
+                val admission = tryAcquireOpLocked(
+                    PrivilegedOpClass.SYSTEM_BACK_SHELL,
+                    clock.nowUptimeMs().coerceAtLeast(0L),
+                )
+                if (admission is OpAdmission.ShortCircuited) {
+                    return SystemBackMutationResult.FailedSafe(admission.reason, lastObservedSystemBackState)
+                }
+                (admission as OpAdmission.Allowed).halfOpenToken
+            }
+        }
+
+        fun checkEpochForPutOrNull(): SystemBackMutationResult? {
+            synchronized(stateLock) {
+                if (!isOptInEnabled) {
+                    return SystemBackMutationResult.UnsupportedInStandardMode
+                }
+                if (stateEpoch != startEpoch ||
+                    isCircuitOpen ||
+                    publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady
+                ) {
+                    return SystemBackMutationResult.FailedSafe("capability_changed_during_mutation")
+                }
+            }
+            return null
+        }
+
+        try {
+            if (disableLeft) {
+                checkEpochForPutOrNull()?.let { return it }
+            }
+            val leftOutcome = executeSystemBackEdgeMutation(
+                shell = shell,
+                key = SETTING_BACK_GESTURE_INSET_LEFT,
+                disable = disableLeft,
+            )
+            if (leftOutcome is SystemBackWriteStep.Fatal) {
+                tripCircuitBreaker(leftOutcome.reason, leftOutcome.cause, autoRecoveryEligible = leftOutcome.autoRecoveryEligible)
+                return SystemBackMutationResult.FailedSafe(leftOutcome.reason)
+            }
+
+            var rightOutcome: SystemBackWriteStep? = null
+            val shouldRunRight = leftOutcome is SystemBackWriteStep.Success || !disableRight
+            if (shouldRunRight) {
+                if (disableRight) {
+                    checkEpochForPutOrNull()?.let { return it }
+                }
+                rightOutcome = executeSystemBackEdgeMutation(
+                    shell = shell,
+                    key = SETTING_BACK_GESTURE_INSET_RIGHT,
+                    disable = disableRight,
+                )
+                if (rightOutcome is SystemBackWriteStep.Fatal) {
+                    tripCircuitBreaker(rightOutcome.reason, rightOutcome.cause, autoRecoveryEligible = rightOutcome.autoRecoveryEligible)
+                    return SystemBackMutationResult.FailedSafe(rightOutcome.reason)
+                }
+            }
+
+            val firstNonFatal = (leftOutcome as? SystemBackWriteStep.NonFatal)
+                ?: (rightOutcome as? SystemBackWriteStep.NonFatal)
+            if (firstNonFatal != null) {
+                val cause = firstNonFatal.cause ?: ShizukuRemoteExecutionException(firstNonFatal.reason)
+                onErrorLogger(
+                    "Shizuku 4D settings write failed non-fatally: ${firstNonFatal.reason}",
+                    cause,
+                )
+                recordOpFailure(PrivilegedOpClass.SYSTEM_BACK_SHELL, firstNonFatal.reason, halfOpenToken)
+                releaseTrackedWriteIfNeeded()
+                val readBack = querySystemBackGestureStateInternal(
+                    existingHalfOpenToken = null,
+                    skipBackoff = skipBackoff,
+                )
+                return SystemBackMutationResult.FailedSafe(firstNonFatal.reason, readBack)
+            }
+
+            releaseTrackedWriteIfNeeded()
+            val readBack = querySystemBackGestureStateInternal(
+                existingHalfOpenToken = halfOpenToken.takeIf { it != 0L },
+                skipBackoff = skipBackoff,
+            )
+            synchronized(stateLock) {
+                if (stateEpoch != startEpoch ||
+                    !isOptInEnabled ||
+                    publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady
+                ) {
+                    return SystemBackMutationResult.FailedSafe(
+                        reason = readBack.lastError ?: "capability_lost_during_readback",
+                        state = readBack,
+                    )
+                }
+                if (readBack.isKnown &&
+                    readBack.isLeftDisabled == disableLeft &&
+                    readBack.isRightDisabled == disableRight
+                ) {
+                    recordOpSuccessLocked(PrivilegedOpClass.SYSTEM_BACK_SHELL, halfOpenToken)
+                    managedSystemBackSuppressionActive = (target != SystemBackSuppressionTarget.NONE)
+                    return SystemBackMutationResult.Applied(readBack)
+                }
+                if (readBack.isKnown) {
+                    recordOpNeutralChannelAliveLocked(PrivilegedOpClass.SYSTEM_BACK_SHELL, halfOpenToken)
+                    managedSystemBackSuppressionActive = readBack.hasAnyEdgeDisabled
+                } else {
+                    managedSystemBackSuppressionActive = managedSystemBackSuppressionActive || disableLeft || disableRight
+                }
+            }
+            onErrorLogger(
+                "Shizuku 4D settings write verification failed: settings_write_not_reflected",
+                ShizukuRemoteExecutionException("settings_write_not_reflected"),
+            )
+            return SystemBackMutationResult.FailedSafe("settings_write_not_reflected", readBack)
+        } finally {
+            releaseHalfOpenProbeIfUnresolved(PrivilegedOpClass.SYSTEM_BACK_SHELL, halfOpenToken)
+        }
+    }
+
+    private fun executeRightEdgeFallbackViaShellLocked(
+        target: SystemBackSuppressionTarget,
+        disableLeft: Boolean,
+        disableRight: Boolean,
+        startEpoch: Long,
+        skipBackoff: Boolean,
+        releaseTrackedWriteIfNeeded: () -> Unit,
+    ): SystemBackMutationResult {
+        val shell: ShizukuShellPort
+        val halfOpenToken: Long
+        synchronized(stateLock) {
+            shell = shellPort ?: return SystemBackMutationResult.FailedSafe("shell_port_unavailable")
+            halfOpenToken = if (skipBackoff) {
+                0L
+            } else {
+                val admission = tryAcquireOpLocked(
+                    PrivilegedOpClass.SYSTEM_BACK_SHELL,
+                    clock.nowUptimeMs().coerceAtLeast(0L),
+                )
+                if (admission is OpAdmission.ShortCircuited) {
+                    releaseTrackedWriteIfNeeded()
+                    return SystemBackMutationResult.FailedSafe(admission.reason, lastObservedSystemBackState)
+                }
+                (admission as OpAdmission.Allowed).halfOpenToken
+            }
+        }
+        try {
+            if (disableRight) {
                 synchronized(stateLock) {
-                    if (!isOptInEnabled) {
-                        return SystemBackMutationResult.UnsupportedInStandardMode
-                    }
+                    if (!isOptInEnabled) return SystemBackMutationResult.UnsupportedInStandardMode
                     if (stateEpoch != startEpoch ||
                         isCircuitOpen ||
                         publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady
@@ -1866,93 +2727,86 @@ class ShizukuController(
                         return SystemBackMutationResult.FailedSafe("capability_changed_during_mutation")
                     }
                 }
-                return null
+            }
+            val rightOutcome = executeSystemBackEdgeMutation(
+                shell = shell,
+                key = SETTING_BACK_GESTURE_INSET_RIGHT,
+                disable = disableRight,
+            )
+            if (rightOutcome is SystemBackWriteStep.Fatal) {
+                tripCircuitBreaker(rightOutcome.reason, rightOutcome.cause, autoRecoveryEligible = rightOutcome.autoRecoveryEligible)
+                return SystemBackMutationResult.FailedSafe(rightOutcome.reason)
+            }
+            if (rightOutcome is SystemBackWriteStep.NonFatal) {
+                val cause = rightOutcome.cause ?: ShizukuRemoteExecutionException(rightOutcome.reason)
+                onErrorLogger("Shizuku 4D right-edge fallback write failed non-fatally: ${rightOutcome.reason}", cause)
+                recordOpFailure(PrivilegedOpClass.SYSTEM_BACK_SHELL, rightOutcome.reason, halfOpenToken)
+                releaseTrackedWriteIfNeeded()
+                val readBack = querySystemBackGestureStateInternal(
+                    existingHalfOpenToken = null,
+                    skipBackoff = skipBackoff,
+                )
+                return SystemBackMutationResult.FailedSafe(rightOutcome.reason, readBack)
             }
 
-            try {
-                if (disableLeft) {
-                    checkEpochForPutOrNull()?.let { return it }
+            releaseTrackedWriteIfNeeded()
+            val readBack = querySystemBackGestureStateInternal(
+                existingHalfOpenToken = halfOpenToken.takeIf { it != 0L },
+                skipBackoff = skipBackoff,
+            )
+            synchronized(stateLock) {
+                if (readBack.isKnown &&
+                    readBack.isLeftDisabled == disableLeft &&
+                    readBack.isRightDisabled == disableRight
+                ) {
+                    recordOpSuccessLocked(PrivilegedOpClass.SYSTEM_BACK_SHELL, halfOpenToken)
+                    managedSystemBackSuppressionActive = (target != SystemBackSuppressionTarget.NONE)
+                    return SystemBackMutationResult.Applied(readBack)
                 }
-                val leftOutcome = executeSystemBackEdgeMutation(
-                    shell = shell,
-                    key = SETTING_BACK_GESTURE_INSET_LEFT,
-                    disable = disableLeft,
-                )
-                if (leftOutcome is SystemBackWriteStep.Fatal) {
-                    tripCircuitBreaker(leftOutcome.reason, leftOutcome.cause)
-                    return SystemBackMutationResult.FailedSafe(leftOutcome.reason)
+                if (readBack.isKnown) {
+                    recordOpNeutralChannelAliveLocked(PrivilegedOpClass.SYSTEM_BACK_SHELL, halfOpenToken)
+                    managedSystemBackSuppressionActive = readBack.hasAnyEdgeDisabled
+                } else {
+                    managedSystemBackSuppressionActive = managedSystemBackSuppressionActive || disableLeft || disableRight
                 }
-
-                var rightOutcome: SystemBackWriteStep? = null
-                val shouldRunRight = leftOutcome is SystemBackWriteStep.Success || !disableRight
-                if (shouldRunRight) {
-                    if (disableRight) {
-                        checkEpochForPutOrNull()?.let { return it }
-                    }
-                    rightOutcome = executeSystemBackEdgeMutation(
-                        shell = shell,
-                        key = SETTING_BACK_GESTURE_INSET_RIGHT,
-                        disable = disableRight,
-                    )
-                    if (rightOutcome is SystemBackWriteStep.Fatal) {
-                        tripCircuitBreaker(rightOutcome.reason, rightOutcome.cause)
-                        return SystemBackMutationResult.FailedSafe(rightOutcome.reason)
-                    }
-                }
-
-                val firstNonFatal = (leftOutcome as? SystemBackWriteStep.NonFatal)
-                    ?: (rightOutcome as? SystemBackWriteStep.NonFatal)
-                if (firstNonFatal != null) {
-                    val cause = firstNonFatal.cause ?: ShizukuRemoteExecutionException(firstNonFatal.reason)
-                    onErrorLogger(
-                        "Shizuku 4D settings write failed non-fatally: ${firstNonFatal.reason}",
-                        cause,
-                    )
-                    releaseTrackedWriteIfNeeded()
-                    val readBack = querySystemBackGestureState()
-                    return SystemBackMutationResult.FailedSafe(firstNonFatal.reason, readBack)
-                }
-
-                releaseTrackedWriteIfNeeded()
-                val readBack = querySystemBackGestureState()
-                synchronized(stateLock) {
-                    if (stateEpoch != startEpoch ||
-                        !isOptInEnabled ||
-                        publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady
-                    ) {
-                        return SystemBackMutationResult.FailedSafe(
-                            reason = readBack.lastError ?: "capability_lost_during_readback",
-                            state = readBack,
-                        )
-                    }
-                    if (readBack.isKnown &&
-                        readBack.isLeftDisabled == disableLeft &&
-                        readBack.isRightDisabled == disableRight
-                    ) {
-                        managedSystemBackSuppressionActive = (target != SystemBackSuppressionTarget.NONE)
-                        return SystemBackMutationResult.Applied(readBack)
-                    }
-                    managedSystemBackSuppressionActive = if (readBack.isKnown) {
-                        readBack.hasAnyEdgeDisabled
-                    } else {
-                        managedSystemBackSuppressionActive || disableLeft || disableRight
-                    }
-                }
-                onErrorLogger(
-                    "Shizuku 4D settings write verification failed: settings_write_not_reflected",
-                    ShizukuRemoteExecutionException("settings_write_not_reflected"),
-                )
-                return SystemBackMutationResult.FailedSafe("settings_write_not_reflected", readBack)
-            } finally {
-                releaseTrackedWriteIfNeeded()
             }
+            onErrorLogger(
+                "Shizuku 4D right-edge fallback verification failed: settings_write_not_reflected",
+                ShizukuRemoteExecutionException("settings_write_not_reflected"),
+            )
+            return SystemBackMutationResult.FailedSafe("settings_write_not_reflected", readBack)
+        } finally {
+            releaseHalfOpenProbeIfUnresolved(PrivilegedOpClass.SYSTEM_BACK_SHELL, halfOpenToken)
         }
+    }
+
+    private fun executeSecureSettingsEdgeMutation(
+        port: SecureSettingsPort,
+        key: String,
+        disable: Boolean,
+    ): SystemBackWriteStep.NonFatal? = try {
+        val ok = if (disable) {
+            port.putSecureString(key, SETTING_BACK_GESTURE_DISABLED_VALUE)
+        } else {
+            port.deleteSecureSetting(key)
+        }
+        if (ok) {
+            null
+        } else {
+            val op = if (disable) "put" else "delete"
+            SystemBackWriteStep.NonFatal("secure_settings_${op}_returned_false", null)
+        }
+    } catch (t: Throwable) {
+        val chain = causalChain(t)
+        rethrowVmErrors(chain)
+        SystemBackWriteStep.NonFatal(reasonFromChain(chain), t)
     }
 
     private fun readSystemBackSetting(
         shell: ShizukuShellPort,
         key: String,
         startEpoch: Long,
+        halfOpenToken: Long,
     ): SystemBackQueryStep {
         val res = try {
             shell.executeCommand(listOf("settings", "get", "secure", key), shellTimeoutMs)
@@ -1960,11 +2814,12 @@ class ShizukuController(
             val chain = causalChain(t)
             rethrowVmErrors(chain)
             val reason = reasonFromChain(chain)
-            if (isFatalBinderOrPermissionFailure(chain)) {
-                tripCircuitBreaker(reason, t)
+            if (hasDeadBinderFailure(chain) || !isGatewayHealthy()) {
+                tripCircuitBreaker(reason, t, autoRecoveryEligible = !hasLinkageFailure(chain))
                 return SystemBackQueryStep.Failed(SystemBackGestureState(isKnown = false, lastError = reason))
             }
             onErrorLogger("Shizuku 4D settings get threw non-fatally for $key", t)
+            recordOpFailure(PrivilegedOpClass.SYSTEM_BACK_SHELL, reason, halfOpenToken)
             val errState = SystemBackGestureState(isKnown = false, lastError = reason)
             publishSystemBackErrorIfCurrentEpoch(errState, startEpoch)
             return SystemBackQueryStep.Failed(errState)
@@ -1974,8 +2829,18 @@ class ShizukuController(
             res.stderr.contains("SecurityException", ignoreCase = true)
         if (hasSecurityErr) {
             val reason = "shell_settings_get_security_exception"
-            tripCircuitBreaker(reason, null)
-            return SystemBackQueryStep.Failed(SystemBackGestureState(isKnown = false, lastError = reason))
+            if (!isGatewayHealthy()) {
+                tripCircuitBreaker(reason, null)
+                return SystemBackQueryStep.Failed(SystemBackGestureState(isKnown = false, lastError = reason))
+            }
+            onErrorLogger(
+                "Shizuku 4D settings get returned SecurityException with healthy gateway for $key",
+                ShizukuRemoteExecutionException(reason),
+            )
+            recordOpFailure(PrivilegedOpClass.SYSTEM_BACK_SHELL, reason, halfOpenToken)
+            val errState = SystemBackGestureState(isKnown = false, lastError = reason)
+            publishSystemBackErrorIfCurrentEpoch(errState, startEpoch)
+            return SystemBackQueryStep.Failed(errState)
         }
 
         if (res.timedOut || res.exitCode != 0 || containsShellError(res.stdout, res.stderr)) {
@@ -1984,10 +2849,15 @@ class ShizukuController(
                 res.exitCode != 0 -> "shell_settings_get_exit_${res.exitCode}"
                 else -> "shell_settings_get_error"
             }
+            if (!isGatewayHealthy()) {
+                tripCircuitBreaker(reason, null)
+                return SystemBackQueryStep.Failed(SystemBackGestureState(isKnown = false, lastError = reason))
+            }
             onErrorLogger(
                 "Shizuku 4D settings get failed non-fatally for $key: $reason",
                 ShizukuRemoteExecutionException(reason),
             )
+            recordOpFailure(PrivilegedOpClass.SYSTEM_BACK_SHELL, reason, halfOpenToken)
             val errState = SystemBackGestureState(isKnown = false, lastError = reason)
             publishSystemBackErrorIfCurrentEpoch(errState, startEpoch)
             return SystemBackQueryStep.Failed(errState)
@@ -2012,8 +2882,8 @@ class ShizukuController(
             val chain = causalChain(t)
             rethrowVmErrors(chain)
             val reason = reasonFromChain(chain)
-            return if (isFatalBinderOrPermissionFailure(chain)) {
-                SystemBackWriteStep.Fatal(reason, t)
+            return if (hasDeadBinderFailure(chain) || !isGatewayHealthy()) {
+                SystemBackWriteStep.Fatal(reason, t, autoRecoveryEligible = !hasLinkageFailure(chain))
             } else {
                 SystemBackWriteStep.NonFatal(reason, t)
             }
@@ -2023,7 +2893,12 @@ class ShizukuController(
             res.stderr.contains("SecurityException", ignoreCase = true)
         if (hasSecurityErr) {
             val op = if (disable) "put" else "delete"
-            return SystemBackWriteStep.Fatal("shell_settings_${op}_security_exception", null)
+            val reason = "shell_settings_${op}_security_exception"
+            return if (!isGatewayHealthy()) {
+                SystemBackWriteStep.Fatal(reason, null)
+            } else {
+                SystemBackWriteStep.NonFatal(reason, null)
+            }
         }
 
         if (res.timedOut || res.exitCode != 0 || containsShellError(res.stdout, res.stderr)) {
@@ -2033,7 +2908,11 @@ class ShizukuController(
                 res.exitCode != 0 -> "shell_settings_${op}_exit_${res.exitCode}"
                 else -> "shell_settings_${op}_error"
             }
-            return SystemBackWriteStep.NonFatal(reason, null)
+            return if (!isGatewayHealthy()) {
+                SystemBackWriteStep.Fatal(reason, null)
+            } else {
+                SystemBackWriteStep.NonFatal(reason, null)
+            }
         }
 
         return SystemBackWriteStep.Success
@@ -2050,6 +2929,7 @@ class ShizukuController(
                 stateEpoch == startEpoch
             ) {
                 lastObservedSystemBackState = errState
+                systemBackStateSeq++
                 publishSnapshotLocked()
             }
         }
@@ -2092,6 +2972,7 @@ class ShizukuController(
         backend: ShizukuBackendKind,
         expectedEpoch: Long,
         expectedCacheEpoch: Long,
+        halfOpenToken: Long = 0L,
     ): Boolean {
         synchronized(stateLock) {
             if (!isOptInEnabled ||
@@ -2105,9 +2986,36 @@ class ShizukuController(
             cachedRunningTasksSnapshot = snapshot
             runningTasksCacheValid = true
             activeBackend = backend
+            recordOpSuccessLocked(PrivilegedOpClass.RUNNING_TASKS, halfOpenToken)
             publishSnapshotLocked()
             return true
         }
+    }
+
+    private fun nonAuthoritativeFallbackSnapshot(expectedEpoch: Long): RunningTasksSnapshot =
+        synchronized(stateLock) {
+            nonAuthoritativeFallbackSnapshotLocked(expectedEpoch)
+        }
+
+    private fun nonAuthoritativeFallbackSnapshotLocked(expectedEpoch: Long): RunningTasksSnapshot {
+        if (!isOptInEnabled ||
+            isCircuitOpen ||
+            publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady ||
+            stateEpoch != expectedEpoch
+        ) {
+            return RunningTasksSnapshot(isAuthoritative = false)
+        }
+        val prev = cachedRunningTasksSnapshot
+        return prev.copy(
+            topTaskPackage = null,
+            isTopTaskVisible = false,
+            topTaskUserId = AppProfileKey.PERSONAL_USER_ID,
+            topTaskIsWebApkHost = false,
+            visibleApps = prev.visibleApps,
+            topTaskIsHostedStub = false,
+            topTaskIsExplicitHostOwn = false,
+            isAuthoritative = false,
+        )
     }
 
     private fun snapshotAfterDiscardedCommit(expectedEpoch: Long): RunningTasksSnapshot {
@@ -2174,6 +3082,7 @@ class ShizukuController(
     private fun tripCircuitBreaker(
         reason: String,
         cause: Throwable?,
+        autoRecoveryEligible: Boolean = true,
     ): PrivilegedCapabilityState {
         if (cause != null) {
             onErrorLogger("Shizuku circuit breaker tripped: $reason", cause)
@@ -2181,11 +3090,19 @@ class ShizukuController(
         synchronized(stateLock) {
             stateEpoch++
             clearRunningTasksCacheLocked()
-            lastObservedSystemBackState = SystemBackGestureState()
+            resetAllOpBudgetsLocked()
+            circuitRecoveryProbeInFlight = false
+            circuitRecoveryProbeToken++
+            if (!lastObservedWriteSecureSettingsGranted) {
+                lastObservedSystemBackState = SystemBackGestureState()
+                systemBackStateSeq++
+            }
             activeBackend = ShizukuBackendKind.NONE
             if (!isOptInEnabled) {
                 isCircuitOpen = false
                 circuitTripReason = null
+                circuitAutoRecoveryEligible = true
+                hasCircuitProbeTimestamp = false
                 publishedCapabilityState = PrivilegedCapabilityState.StandardOnly
                 publishSnapshotLocked()
                 return PrivilegedCapabilityState.StandardOnly
@@ -2194,6 +3111,11 @@ class ShizukuController(
             if (!isCircuitOpen) {
                 isCircuitOpen = true
                 circuitTripCount++
+                circuitAutoRecoveryEligible = autoRecoveryEligible
+                lastCircuitProbeUptimeMs = clock.nowUptimeMs().coerceAtLeast(0L)
+                hasCircuitProbeTimestamp = true
+            } else if (!autoRecoveryEligible) {
+                circuitAutoRecoveryEligible = false
             }
             circuitTripReason = safeReason
             val degraded = PrivilegedCapabilityState.Degraded(safeReason)
@@ -2225,6 +3147,7 @@ class ShizukuController(
             cachedRunningAppCount = cachedCount,
             removeTaskSupported = removeTaskSupportedFlag,
             systemBackState = lastObservedSystemBackState,
+            isWriteSecureSettingsGranted = lastObservedWriteSecureSettingsGranted,
         )
         publishedDiagnostics = snapshot
         onCapabilityChanged(cap)
@@ -2349,17 +3272,250 @@ class ShizukuController(
         }.getOrDefault(false)
     }
 
-    private fun isFatalBinderOrPermissionFailure(chain: List<Throwable>): Boolean {
+    private fun hasDeadBinderFailure(chain: List<Throwable>): Boolean {
         for (i in chain.indices) {
             val node = chain[i]
-            if (node is SecurityException ||
-                node is ShizukuDeadBinderException ||
-                node.javaClass.simpleName == "DeadObjectException"
-            ) {
+            if (node is ShizukuDeadBinderException || node.javaClass.simpleName == "DeadObjectException") {
                 return true
             }
         }
         return false
+    }
+
+    private fun hasLinkageFailure(chain: List<Throwable>): Boolean {
+        for (i in chain.indices) {
+            if (chain[i] is LinkageError) return true
+        }
+        return false
+    }
+
+    private fun isGatewayHealthy(): Boolean = try {
+        gateway.isShizukuInstalled() && gateway.pingBinder() && gateway.isPermissionGranted()
+    } catch (t: Throwable) {
+        rethrowVmErrors(causalChain(t))
+        false
+    }
+
+    private fun isShizukuReadyForShell(): Boolean = synchronized(stateLock) {
+        isOptInEnabled &&
+            !isCircuitOpen &&
+            publishedCapabilityState is PrivilegedCapabilityState.ShizukuReady &&
+            shellPort != null
+    }
+
+    private fun probeWriteSecureSettingsGranted(): Boolean {
+        val port = secureSettingsPort ?: return false
+        return try {
+            port.isWriteSecureSettingsGranted()
+        } catch (t: Throwable) {
+            rethrowVmErrors(causalChain(t))
+            false
+        }
+    }
+
+    private fun syncSecureSettingsOutsideLock(): SecureSettingsSyncResult {
+        val port = secureSettingsPort ?: return SecureSettingsSyncResult(granted = false)
+        val granted = probeWriteSecureSettingsGranted()
+        if (!granted) {
+            return SecureSettingsSyncResult(granted = false)
+        }
+        return try {
+            val leftRawRaw = port.getSecureString(SETTING_BACK_GESTURE_INSET_LEFT)
+            val rightRawRaw = port.getSecureString(SETTING_BACK_GESTURE_INSET_RIGHT)
+            val (leftRaw, leftDisabled) = parseBackGestureInsetValue(leftRawRaw.orEmpty())
+            val (rightRaw, rightDisabled) = parseBackGestureInsetValue(rightRawRaw.orEmpty())
+            SecureSettingsSyncResult(
+                granted = true,
+                observedState = SystemBackGestureState(
+                    leftScaleRaw = leftRaw,
+                    rightScaleRaw = rightRaw,
+                    isLeftDisabled = leftDisabled,
+                    isRightDisabled = rightDisabled,
+                    isKnown = true,
+                    lastError = null,
+                ),
+            )
+        } catch (t: Throwable) {
+            val chain = causalChain(t)
+            rethrowVmErrors(chain)
+            val stillGranted = probeWriteSecureSettingsGranted()
+            val reason = reasonFromChain(chain)
+            onErrorLogger("SecureSettingsPort read failed during refreshStatus: $reason", t)
+            SecureSettingsSyncResult(
+                granted = stillGranted,
+                readErrorState = if (stillGranted) {
+                    SystemBackGestureState(isKnown = false, lastError = reason)
+                } else {
+                    null
+                },
+            )
+        }
+    }
+
+    private fun applySecureSettingsSyncLocked(
+        wssSync: SecureSettingsSyncResult,
+        preSyncSeq: Long,
+    ) {
+        lastObservedWriteSecureSettingsGranted = wssSync.granted
+        if (systemBackStateSeq != preSyncSeq) return
+        val observed = wssSync.observedState
+        if (observed != null) {
+            if (inFlightSuppressionWrites == 0) {
+                lastObservedSystemBackState = observed
+                systemBackStateSeq++
+                managedSystemBackSuppressionActive = observed.hasAnyEdgeDisabled
+            } else if (observed.hasAnyEdgeDisabled) {
+                managedSystemBackSuppressionActive = true
+            }
+        } else if (wssSync.readErrorState != null) {
+            if (!isOptInEnabled || isCircuitOpen || publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady) {
+                lastObservedSystemBackState = wssSync.readErrorState
+                systemBackStateSeq++
+            }
+        } else if (!wssSync.granted) {
+            if (!isOptInEnabled || isCircuitOpen || publishedCapabilityState !is PrivilegedCapabilityState.ShizukuReady) {
+                lastObservedSystemBackState = SystemBackGestureState()
+                systemBackStateSeq++
+            }
+        }
+    }
+
+    private fun tryAcquireOp(opClass: PrivilegedOpClass): OpAdmission = synchronized(stateLock) {
+        tryAcquireOpLocked(opClass, clock.nowUptimeMs().coerceAtLeast(0L))
+    }
+
+    private fun tryAcquireOpLocked(
+        opClass: PrivilegedOpClass,
+        nowUptimeMs: Long,
+    ): OpAdmission {
+        val budget = opBudgets[opClass.ordinal]
+        if (!budget.isBackoffOpen) {
+            return OpAdmission.Allowed(halfOpenToken = 0L)
+        }
+        val safeShellTimeout = shellTimeoutMs.coerceAtLeast(1L)
+        val maxProbeLeaseMs = if (safeShellTimeout > Long.MAX_VALUE / 2L) {
+            Long.MAX_VALUE
+        } else {
+            2L * safeShellTimeout
+        }
+        if (budget.halfOpenProbeInFlight) {
+            val probeElapsed = nowUptimeMs - budget.halfOpenProbeStartedUptimeMs
+            if (probeElapsed in 0L until maxProbeLeaseMs) {
+                return OpAdmission.ShortCircuited(budget.lastReason ?: "op_backoff_active")
+            }
+            // Defensive lease expiry prevents permanent deadlock if a probe thread stalls or clock skews backward.
+            budget.halfOpenProbeInFlight = false
+        }
+        val skewedBackward = budget.hasWindowStart && nowUptimeMs < budget.windowStartUptimeMs
+        if (!skewedBackward && nowUptimeMs < budget.backoffUntilUptimeMs) {
+            return OpAdmission.ShortCircuited(budget.lastReason ?: "op_backoff_active")
+        }
+        var nextToken = ++budget.halfOpenProbeToken
+        if (nextToken == 0L) nextToken = ++budget.halfOpenProbeToken
+        budget.halfOpenProbeInFlight = true
+        budget.halfOpenProbeStartedUptimeMs = nowUptimeMs
+        return OpAdmission.Allowed(halfOpenToken = nextToken)
+    }
+
+    private fun recordOpSuccess(opClass: PrivilegedOpClass, halfOpenToken: Long) {
+        synchronized(stateLock) {
+            recordOpSuccessLocked(opClass, halfOpenToken)
+        }
+    }
+
+    private fun recordOpSuccessLocked(opClass: PrivilegedOpClass, halfOpenToken: Long) {
+        val budget = opBudgets[opClass.ordinal]
+        if (halfOpenToken == 0L) {
+            if (budget.isBackoffOpen && budget.halfOpenProbeInFlight) return
+            budget.reset()
+        } else if (budget.halfOpenProbeToken == halfOpenToken) {
+            budget.reset()
+        }
+    }
+
+    private fun recordOpNeutralChannelAlive(opClass: PrivilegedOpClass, halfOpenToken: Long) {
+        synchronized(stateLock) {
+            recordOpNeutralChannelAliveLocked(opClass, halfOpenToken)
+        }
+    }
+
+    private fun recordOpNeutralChannelAliveLocked(opClass: PrivilegedOpClass, halfOpenToken: Long) {
+        val budget = opBudgets[opClass.ordinal]
+        if (halfOpenToken != 0L && budget.halfOpenProbeToken == halfOpenToken) {
+            budget.reset()
+        }
+    }
+
+    private fun recordOpFailure(opClass: PrivilegedOpClass, reason: String, halfOpenToken: Long) {
+        synchronized(stateLock) {
+            recordOpFailureLocked(opClass, reason, clock.nowUptimeMs().coerceAtLeast(0L), halfOpenToken)
+        }
+    }
+
+    private fun recordOpFailureLocked(
+        opClass: PrivilegedOpClass,
+        reason: String,
+        nowUptimeMs: Long,
+        halfOpenToken: Long,
+    ) {
+        val budget = opBudgets[opClass.ordinal]
+        val safeReason = reason.trim().ifEmpty { "op_failure" }
+        val nextBackoffUntil = if (Long.MAX_VALUE - nowUptimeMs < opBackoffCooldownMs) {
+            Long.MAX_VALUE
+        } else {
+            nowUptimeMs + opBackoffCooldownMs
+        }
+        if (halfOpenToken != 0L) {
+            if (budget.halfOpenProbeToken == halfOpenToken) {
+                budget.halfOpenProbeInFlight = false
+                budget.isBackoffOpen = true
+                budget.backoffUntilUptimeMs = nextBackoffUntil
+                budget.windowStartUptimeMs = nowUptimeMs
+                budget.hasWindowStart = true
+                budget.consecutiveFailures = opFailureThreshold
+                budget.lastReason = safeReason
+            }
+            return
+        }
+        if (budget.isBackoffOpen) {
+            return
+        }
+        val resetWindow = !budget.hasWindowStart ||
+            nowUptimeMs < budget.windowStartUptimeMs ||
+            (nowUptimeMs - budget.windowStartUptimeMs) > opFailureWindowMs
+        if (resetWindow) {
+            budget.windowStartUptimeMs = nowUptimeMs
+            budget.hasWindowStart = true
+            budget.consecutiveFailures = 1
+        } else {
+            budget.consecutiveFailures++
+        }
+        budget.lastReason = safeReason
+        if (budget.consecutiveFailures >= opFailureThreshold) {
+            budget.isBackoffOpen = true
+            budget.backoffUntilUptimeMs = nextBackoffUntil
+        }
+    }
+
+    private fun releaseHalfOpenProbeIfUnresolved(opClass: PrivilegedOpClass, halfOpenToken: Long) {
+        if (halfOpenToken == 0L) return
+        synchronized(stateLock) {
+            releaseHalfOpenProbeIfUnresolvedLocked(opClass, halfOpenToken)
+        }
+    }
+
+    private fun releaseHalfOpenProbeIfUnresolvedLocked(opClass: PrivilegedOpClass, halfOpenToken: Long) {
+        if (halfOpenToken == 0L) return
+        val budget = opBudgets[opClass.ordinal]
+        if (budget.halfOpenProbeInFlight && budget.halfOpenProbeToken == halfOpenToken) {
+            budget.halfOpenProbeInFlight = false
+        }
+    }
+
+    private fun resetAllOpBudgetsLocked() {
+        for (budget in opBudgets) {
+            budget.reset()
+        }
     }
 
     private fun isBinderFallbackEligible(chain: List<Throwable>): Boolean {
@@ -2393,6 +3549,17 @@ class ShizukuController(
         }
     }
 
+    private sealed interface OpAdmission {
+        data class Allowed(val halfOpenToken: Long) : OpAdmission
+        data class ShortCircuited(val reason: String) : OpAdmission
+    }
+
+    private data class SecureSettingsSyncResult(
+        val granted: Boolean,
+        val observedState: SystemBackGestureState? = null,
+        val readErrorState: SystemBackGestureState? = null,
+    )
+
     private sealed interface SystemBackQueryStep {
         data class Success(val result: ShellCommandResult) : SystemBackQueryStep
         data class Failed(val state: SystemBackGestureState) : SystemBackQueryStep
@@ -2400,7 +3567,11 @@ class ShizukuController(
 
     private sealed interface SystemBackWriteStep {
         data object Success : SystemBackWriteStep
-        data class Fatal(val reason: String, val cause: Throwable?) : SystemBackWriteStep
+        data class Fatal(
+            val reason: String,
+            val cause: Throwable?,
+            val autoRecoveryEligible: Boolean = true,
+        ) : SystemBackWriteStep
         data class NonFatal(val reason: String, val cause: Throwable?) : SystemBackWriteStep
     }
 
@@ -2414,6 +3585,10 @@ class ShizukuController(
     companion object {
         const val DEFAULT_RUNNING_TASKS_TTL_MS: Long = 2_000L
         const val DEFAULT_SHELL_TIMEOUT_MS: Long = 2_500L
+        const val DEFAULT_CIRCUIT_RECOVERY_COOLDOWN_MS: Long = 3_000L
+        const val DEFAULT_OP_FAILURE_THRESHOLD: Int = 3
+        const val DEFAULT_OP_FAILURE_WINDOW_MS: Long = 15_000L
+        const val DEFAULT_OP_BACKOFF_COOLDOWN_MS: Long = 10_000L
         const val DEFAULT_PERMISSION_REQUEST_CODE: Int = 1007
         const val MAX_RUNNING_TASKS_QUERY: Int = 32
         const val LAUNCH_FLAGS: Int = 0x10200000
@@ -2423,9 +3598,32 @@ class ShizukuController(
         const val SYSTEM_UI_PACKAGE: String = "com.android.systemui"
         const val ANDROID_FRAMEWORK_PACKAGE: String = "android"
         const val SHIZUKU_MANAGER_PACKAGE: String = "moe.shizuku.privileged.api"
+        const val PERMISSION_WRITE_SECURE_SETTINGS: String = "android.permission.WRITE_SECURE_SETTINGS"
         const val SETTING_BACK_GESTURE_INSET_LEFT: String = "back_gesture_inset_scale_left"
         const val SETTING_BACK_GESTURE_INSET_RIGHT: String = "back_gesture_inset_scale_right"
         const val SETTING_BACK_GESTURE_DISABLED_VALUE: String = "-1"
+
+        val ALLOWED_SECURE_SETTING_KEYS: Set<String> = java.util.Set.of(
+            SETTING_BACK_GESTURE_INSET_LEFT,
+            SETTING_BACK_GESTURE_INSET_RIGHT,
+        )
+
+        fun requireAllowedSecureSettingKey(key: String): String {
+            if (key !in ALLOWED_SECURE_SETTING_KEYS) {
+                throw IllegalArgumentException("Disallowed secure setting key: '$key'")
+            }
+            return key
+        }
+
+        fun buildAdbGrantWriteSecureSettingsCommand(
+            packageName: String = "com.switchr.app",
+        ): String {
+            val trimmed = packageName.trim()
+            require(PackageTokenValidator.isValidPackageName(trimmed)) {
+                "Invalid packageName for adb grant command: '$packageName'"
+            }
+            return "adb shell pm grant $trimmed $PERMISSION_WRITE_SECURE_SETTINGS"
+        }
         private const val WMSHELL_MOVE_TO_SIDE_STAGE_POSITION_BOTTOM_RIGHT: String = "1"
         private const val SPLIT_TASK_POLL_INTERVAL_MS: Long = 80L
         private const val SPLIT_TASK_POLL_TIMEOUT_MS: Long = 1_400L

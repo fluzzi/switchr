@@ -715,6 +715,10 @@ EOF
             "missing PACKAGE_USAGE_STATS",
         )
         assertManifestRejected(
+            validManifest.replace("android.permission.WRITE_SECURE_SETTINGS", "android.permission.CAMERA"),
+            "missing WRITE_SECURE_SETTINGS",
+        )
+        assertManifestRejected(
             validManifest.replace("android.permission.VIBRATE", "android.permission.CAMERA"),
             "missing VIBRATE permission",
         )
@@ -889,6 +893,14 @@ EOF
         assertTrue(
             "$label must declare android.permission.PACKAGE_USAGE_STATS for non-destructive MRU bootstrap",
             declaredUsageStats,
+        )
+
+        val declaredWriteSecureSettings = elementsByTag(doc, "uses-permission").any { el ->
+            androidAttr(el, "name") == "android.permission.WRITE_SECURE_SETTINGS"
+        }
+        assertTrue(
+            "$label must declare android.permission.WRITE_SECURE_SETTINGS for permanent 4D Back gesture control without root",
+            declaredWriteSecureSettings,
         )
 
         val declaredVibrate = elementsByTag(doc, "uses-permission").any { el ->

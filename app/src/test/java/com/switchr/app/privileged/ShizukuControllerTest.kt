@@ -489,6 +489,12 @@ class ShizukuControllerTest {
         assertTrue(binder.removedTasks.isEmpty())
 
         binder.onForceStop = { throw InvocationTargetException(SecurityException("shizuku permission revoked")) }
+        val healthySecFail = controller.closeApp("com.google.android.keep")
+        assertTrue(healthySecFail is CloseAppResult.FailedSafe)
+        assertFalse(controller.diagnosticsSnapshot.isCircuitBreakerOpen)
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
+
+        gateway.permissionGranted = false
         val secFail = controller.closeApp("com.google.android.keep")
         assertTrue(secFail is CloseAppResult.FailedSafe)
         assertTrue(controller.diagnosticsSnapshot.isCircuitBreakerOpen)
@@ -926,7 +932,13 @@ class ShizukuControllerTest {
         assertTrue(snap3.runningPackages.isEmpty())
         assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
 
-        // 4. Primary exitCode=0 blank stdout + secondary failure commits empty TTL cache to avoid polling loop
+        // After 3 consecutive non-fatal 4B failures, RUNNING_TASKS enters local backoff until cooldown expires
+        shell.commands.clear()
+        assertTrue(controller.queryRunningTasksSnapshot().runningPackages.isEmpty())
+        assertTrue(shell.commands.isEmpty())
+
+        // 4. Post-cooldown, primary exitCode=0 blank stdout + secondary failure commits empty TTL cache to avoid polling loop
+        nowMs += ShizukuController.DEFAULT_OP_BACKOFF_COOLDOWN_MS
         shell.commands.clear()
         shell.handler = { argv, _ ->
             if (argv.first() == "dumpsys") {
@@ -950,15 +962,26 @@ class ShizukuControllerTest {
             onGetRunningTasks = { throw ShizukuHiddenApiRestrictedException("hidden getTasks") },
         )
         val shell = FakeShellPort { _, _ -> throw SecurityException("shizuku permission denied") }
+        val gateway = FakeGateway()
         val controller = ShizukuController(
             standardFallback = RecordingFallbackController(),
-            gateway = FakeGateway(),
+            gateway = gateway,
             binderPort = binder,
             shellPort = shell,
         )
         controller.setOptInEnabled(true)
 
+        // With gateway still healthy, SecurityException degrades only this call without tripping global breaker
+        val healthySnap = controller.queryRunningTasksSnapshot()
+        assertFalse(healthySnap.isAuthoritative)
+        assertTrue(healthySnap.runningPackages.isEmpty())
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
+        assertFalse(controller.diagnosticsSnapshot.isCircuitBreakerOpen)
+
+        // When gateway confirms permission revoked, breaker trips immediately
+        gateway.permissionGranted = false
         val snap = controller.queryRunningTasksSnapshot()
+        assertFalse(snap.isAuthoritative)
         assertTrue(snap.runningPackages.isEmpty())
         assertTrue(controller.capabilityState is PrivilegedCapabilityState.Degraded)
         assertTrue(controller.diagnosticsSnapshot.isCircuitBreakerOpen)
@@ -996,13 +1019,14 @@ class ShizukuControllerTest {
         )
 
         val fallback = RecordingFallbackController()
+        val gateway = FakeGateway()
         val binder = FakeBinderPort(
             onStartActivity = { _, _ -> throw ShizukuHiddenApiRestrictedException("hidden startActivity") },
         )
         val shell = FakeShellPort()
         val controller = ShizukuController(
             standardFallback = fallback,
-            gateway = FakeGateway(),
+            gateway = gateway,
             binderPort = binder,
             shellPort = shell,
         )
@@ -1032,10 +1056,17 @@ class ShizukuControllerTest {
         assertEquals(LaunchAppResult.Launched(usedPrivilegedBypass = true), warnRes)
         assertEquals(ShizukuBackendKind.SHELL_FALLBACK, controller.diagnosticsSnapshot.activeBackend)
 
-        // 3. SecurityException in stdout/stderr trips Circuit Breaker and falls back to StandardController
+        // 3. SecurityException in stdout/stderr keeps breaker closed while gateway is healthy,
+        //    and trips breaker once gateway confirms permission/binder loss.
         shell.handler = { _, _ ->
             ShellCommandResult(exitCode = 0, stdout = "java.lang.SecurityException: Permission Denial")
         }
+        val healthySecRes = controller.launchApp("com.android.settings")
+        assertEquals(LaunchAppResult.Launched(usedPrivilegedBypass = false), healthySecRes)
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
+        assertFalse(controller.diagnosticsSnapshot.isCircuitBreakerOpen)
+
+        gateway.permissionGranted = false
         val secRes = controller.launchApp("com.android.settings")
         assertEquals(LaunchAppResult.Launched(usedPrivilegedBypass = false), secRes)
         assertTrue(controller.capabilityState is PrivilegedCapabilityState.Degraded)
@@ -1421,9 +1452,10 @@ class ShizukuControllerTest {
                 else -> error("Unexpected argv $argv")
             }
         }
+        val gateway = FakeGateway()
         val controller = ShizukuController(
             standardFallback = RecordingFallbackController(),
-            gateway = FakeGateway(),
+            gateway = gateway,
             binderPort = FakeBinderPort(),
             shellPort = shell,
         )
@@ -1434,8 +1466,16 @@ class ShizukuControllerTest {
         )
         assertTrue(controller.diagnosticsSnapshot.systemBackState.isKnown)
 
-        // SecurityException in stdout during query trips breaker & clears snapshot systemBackState
+        // SecurityException in stdout while gateway is healthy does NOT trip breaker
         shell.handler = { _, _ -> ShellCommandResult(0, "java.lang.SecurityException: Permission denial") }
+        val healthySecQuery = controller.querySystemBackGestureState()
+        assertFalse(healthySecQuery.isKnown)
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
+        assertFalse(controller.diagnosticsSnapshot.isCircuitBreakerOpen)
+        assertTrue(controller.shouldAutoRestoreSystemBack())
+
+        // Once gateway confirms permission/binder loss, SecurityException trips breaker & clears snapshot systemBackState
+        gateway.permissionGranted = false
         val secQuery = controller.querySystemBackGestureState()
         assertFalse(secQuery.isKnown)
         assertTrue(controller.capabilityState is PrivilegedCapabilityState.Degraded)
@@ -2235,10 +2275,15 @@ class ShizukuControllerTest {
             },
         )
 
-        // Counterexample: SecurityException on u0 OR DeadObjectException on u10 MUST trip global Circuit Breaker!
+        // Counterexample: SecurityException on u0 with healthy gateway keeps ShizukuReady,
+        //                 with unhealthy gateway OR DeadObjectException on u10 MUST trip global Circuit Breaker!
+        var personalPermGranted = true
+        val personalSecGateway = object : ShizukuRuntimeGateway by gateway {
+            override fun isPermissionGranted(): Boolean = personalPermGranted
+        }
         val personalSecController = ShizukuController(
             standardFallback = fallbackCtrl,
-            gateway = gateway,
+            gateway = personalSecGateway,
             binderPort = object : ShizukuBinderPort by binder {
                 override fun forceStopPackage(packageName: String, userId: Int): Boolean =
                     throw SecurityException("shizuku permission denied for u0")
@@ -2246,6 +2291,9 @@ class ShizukuControllerTest {
             shellPort = shell,
         )
         personalSecController.setOptInEnabled(true)
+        assertTrue(personalSecController.closeApp("com.slack", null, 0) is CloseAppResult.FailedSafe)
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, personalSecController.capabilityState)
+        personalPermGranted = false
         assertTrue(personalSecController.closeApp("com.slack", null, 0) is CloseAppResult.FailedSafe)
         assertTrue(personalSecController.capabilityState is PrivilegedCapabilityState.Degraded)
 
@@ -2840,5 +2888,886 @@ class ShizukuControllerTest {
         assertEquals(listOf(gemini to 0), forceStoppedPackages)
         assertEquals(listOf(508), removedTaskIds)
         assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
+    }
+
+    private class FakeSecureSettingsPort(
+        var granted: Boolean = false,
+        var leftValue: String? = null,
+        var rightValue: String? = null,
+        var onCheckGranted: (() -> Boolean)? = null,
+        var onGet: ((String) -> String?)? = null,
+        var onPut: ((String, String) -> Boolean)? = null,
+        var onDelete: ((String) -> Boolean)? = null,
+    ) : SecureSettingsPort {
+        val calls = Collections.synchronizedList(mutableListOf<String>())
+
+        override fun isWriteSecureSettingsGranted(): Boolean {
+            calls += "check"
+            return onCheckGranted?.invoke() ?: granted
+        }
+
+        override fun getSecureString(key: String): String? {
+            calls += "get:$key"
+            ShizukuController.requireAllowedSecureSettingKey(key)
+            onGet?.let { return it(key) }
+            return when (key) {
+                ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT -> leftValue
+                ShizukuController.SETTING_BACK_GESTURE_INSET_RIGHT -> rightValue
+                else -> null
+            }
+        }
+
+        override fun putSecureString(key: String, value: String): Boolean {
+            calls += "put:$key=$value"
+            ShizukuController.requireAllowedSecureSettingKey(key)
+            onPut?.let { return it(key, value) }
+            when (key) {
+                ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT -> leftValue = value
+                ShizukuController.SETTING_BACK_GESTURE_INSET_RIGHT -> rightValue = value
+            }
+            return true
+        }
+
+        override fun deleteSecureSetting(key: String): Boolean {
+            calls += "delete:$key"
+            ShizukuController.requireAllowedSecureSettingKey(key)
+            onDelete?.let { return it(key) }
+            when (key) {
+                ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT -> leftValue = null
+                ShizukuController.SETTING_BACK_GESTURE_INSET_RIGHT -> rightValue = null
+            }
+            return true
+        }
+    }
+
+    @Test
+    fun preTripGuardAndOpFailureBudgetBackoffIsolateClassesAndNeverDeadlockHalfOpen() {
+        var nowMs = 1_000L
+        val baseGateway = FakeGateway()
+        val gateway = object : ShizukuRuntimeGateway by baseGateway {
+            override fun resolveLaunchComponent(
+                packageName: String,
+                userId: Int,
+                preferredActivityName: String?,
+            ): ResolvedComponentTarget? =
+                baseGateway.resolveLaunchComponent(packageName)?.copy(userId = userId)
+        }
+        val binder = FakeBinderPort(
+            onStartActivity = { _, _ -> throw ShizukuHiddenApiRestrictedException("blocked") },
+            onGetRunningTasks = { listOf(ObservedRunningTask(42, "org.telegram.messenger", isVisible = true)) },
+            onForceStop = { true },
+        )
+        val shell = FakeShellPort { argv, _ ->
+            when (argv.first()) {
+                "cmd" -> ShellCommandResult(exitCode = -1, stdout = "", timedOut = true)
+                "settings" -> ShellCommandResult(exitCode = 0, stdout = "null")
+                else -> ShellCommandResult(exitCode = 0, stdout = "")
+            }
+        }
+        val controller = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = gateway,
+            binderPort = binder,
+            shellPort = shell,
+            clock = PrivilegedClock { nowMs },
+            shellTimeoutMs = 2_500L,
+            opFailureThreshold = 3,
+            opFailureWindowMs = 15_000L,
+            opBackoffCooldownMs = 10_000L,
+        )
+        controller.setOptInEnabled(true)
+
+        // 1. K = 3 failures in LAUNCH within window open backoff ONLY for LAUNCH (global breaker stays closed!)
+        repeat(3) { step ->
+            nowMs += 1_000L
+            assertEquals(LaunchAppResult.Launched(false), controller.launchApp("com.app.$step"))
+        }
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
+        assertFalse(controller.diagnosticsSnapshot.isCircuitBreakerOpen)
+
+        // Call K+1 inside 10s cooldown short-circuits with 0 binder/shell/gateway calls while RUNNING_TASKS & FORCE_STOP stay operational
+        binder.started.clear()
+        shell.commands.clear()
+        baseGateway.resetCounters()
+        nowMs += 2_000L
+        assertEquals(LaunchAppResult.Launched(false), controller.launchApp("com.app.shortcircuit"))
+        assertTrue(binder.started.isEmpty())
+        assertTrue(shell.commands.isEmpty())
+        assertEquals(0, baseGateway.installedCalls)
+        assertEquals(0, baseGateway.pingCalls)
+        assertEquals(0, baseGateway.resolveComponentCalls)
+        assertEquals(setOf("org.telegram.messenger"), controller.queryRunningPackages())
+        assertEquals(CloseAppResult.Closed(removedFromRecents = false), controller.closeApp("com.spotify.music"))
+
+        // 2. Concurrent half-open probe after cooldown admits EXACTLY 1 probe; failure re-arms 10s cooldown
+        val probeEntered = CountDownLatch(1)
+        val allowProbeFinish = CountDownLatch(1)
+        val probeCount = AtomicInteger(0)
+        shell.handler = { argv, _ ->
+            if (argv.first() == "cmd") {
+                probeCount.incrementAndGet()
+                probeEntered.countDown()
+                assertTrue(allowProbeFinish.await(3, TimeUnit.SECONDS))
+                ShellCommandResult(exitCode = -1, stdout = "", timedOut = true)
+            } else {
+                ShellCommandResult(0, "")
+            }
+        }
+        nowMs += 8_000L // 10_000 ms elapsed since failure #3
+        val t1 = Thread { controller.launchApp("com.app.probe1") }.apply { isDaemon = true; start() }
+        assertTrue(probeEntered.await(3, TimeUnit.SECONDS))
+        // Concurrent second call short-circuits cleanly
+        controller.launchApp("com.app.probe2")
+        assertEquals(1, probeCount.get())
+        allowProbeFinish.countDown()
+        t1.join(3_000L)
+        assertFalse(t1.isAlive)
+
+        // Immediate retry after failed probe short-circuits (0 shell calls)
+        shell.commands.clear()
+        controller.launchApp("com.app.after_failed_probe")
+        assertTrue(shell.commands.isEmpty())
+
+        // 3. Counterexample (a): half-open LAUNCH ending in NotFound releases halfOpenProbeInFlight without re-arming backoff
+        nowMs += 10_000L
+        baseGateway.componentResolver = { null }
+        assertEquals(LaunchAppResult.NotFound("com.app.missing"), controller.launchApp("com.app.missing"))
+        baseGateway.componentResolver = { pkg -> ResolvedComponentTarget(pkg, "$pkg.MainActivity") }
+        shell.handler = { _, _ -> ShellCommandResult(0, "") }
+        // Immediately admitted and succeeds -> resets budget
+        assertEquals(LaunchAppResult.Launched(true), controller.launchApp("com.app.recovered"))
+
+        // 4. Counterexample (a2): half-open LAUNCH ending in CROSS_PROFILE_RESTRICTED releases probe & closes backoff
+        repeat(3) {
+            shell.handler = { _, _ -> ShellCommandResult(-1, "", timedOut = true) }
+            controller.launchApp("com.app.trip$it")
+        }
+        nowMs += 10_000L
+        shell.commands.clear()
+        shell.handler = { _, _ ->
+            ShellCommandResult(255, "", stderr = "SecurityException: Permission Denial: does not have permission to access user 10")
+        }
+        assertEquals(
+            LaunchAppResult.Launched(false),
+            controller.launchApp("com.slack", AppLaunchTransitionMode.SYSTEM_DEFAULT, 10),
+        )
+        assertTrue(
+            shell.commands.any { it.first.contains("com.slack/com.slack.MainActivity") && it.first.contains("10") },
+        )
+        shell.handler = { _, _ -> ShellCommandResult(0, "") }
+        assertEquals(LaunchAppResult.Launched(true), controller.launchApp("com.app.after_cross_profile"))
+
+        // 5. Defensive lease expiry (2 * shellTimeoutMs): stalled probe past 5_000 ms admits a new probe safely
+        repeat(3) {
+            shell.handler = { _, _ -> ShellCommandResult(-1, "", timedOut = true) }
+            controller.launchApp("com.app.stalltrip$it")
+        }
+        nowMs += 10_000L
+        val stalledEntered = CountDownLatch(1)
+        val releaseStalled = CountDownLatch(1)
+        val firstStalled = AtomicBoolean(true)
+        shell.handler = { _, _ ->
+            if (firstStalled.compareAndSet(true, false)) {
+                stalledEntered.countDown()
+                assertTrue(releaseStalled.await(3, TimeUnit.SECONDS))
+                ShellCommandResult(-1, "", timedOut = true)
+            } else {
+                ShellCommandResult(0, "")
+            }
+        }
+        val stalledThread = Thread { controller.launchApp("com.app.stalled") }.apply { isDaemon = true; start() }
+        assertTrue(stalledEntered.await(3, TimeUnit.SECONDS))
+        nowMs += 5_000L // == 2 * shellTimeoutMs -> lease expires!
+        assertEquals(LaunchAppResult.Launched(true), controller.launchApp("com.app.lease_recovery"))
+        releaseStalled.countDown()
+        stalledThread.join(3_000L)
+        assertFalse(stalledThread.isAlive)
+        // Stale stalled probe failure MUST NOT re-open backoff after the newer probe succeeded!
+        assertEquals(LaunchAppResult.Launched(true), controller.launchApp("com.app.post_stale_probe"))
+
+        // 6. Failure window resets after > 15_000 ms
+        shell.handler = { _, _ -> ShellCommandResult(-1, "", timedOut = true) }
+        controller.launchApp("com.app.w1")
+        nowMs += 16_000L
+        controller.launchApp("com.app.w2")
+        controller.launchApp("com.app.w3")
+        // Only 2 failures in new window -> still admitted!
+        shell.handler = { _, _ -> ShellCommandResult(0, "") }
+        assertEquals(LaunchAppResult.Launched(true), controller.launchApp("com.app.still_open"))
+
+        // 7. Counterexample (b): SYSTEM_BACK_SHELL half-open probe ending in settings_write_not_reflected
+        //    completes its own read-back, releases halfOpenProbeInFlight, and allows immediate retry;
+        //    meanwhile restoreSystemBackGesture() always bypasses SYSTEM_BACK_SHELL backoff.
+        val sysShell = FakeShellPort { _, _ -> ShellCommandResult(-1, "", timedOut = true) }
+        val sysCtl = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = FakeGateway(),
+            binderPort = FakeBinderPort(),
+            shellPort = sysShell,
+            clock = PrivilegedClock { nowMs },
+            opFailureThreshold = 3,
+            opFailureWindowMs = 15_000L,
+            opBackoffCooldownMs = 10_000L,
+        )
+        sysCtl.setOptInEnabled(true)
+        repeat(3) {
+            assertFalse(sysCtl.querySystemBackGestureState().isKnown)
+        }
+        // Short-circuited query executes 0 shell commands
+        sysShell.commands.clear()
+        assertFalse(sysCtl.querySystemBackGestureState().isKnown)
+        assertTrue(sysShell.commands.isEmpty())
+
+        // Anti-lockout: restoreSystemBackGesture() bypasses backoff!
+        sysShell.handler = { argv, _ ->
+            when (argv.getOrNull(1)) {
+                "delete" -> ShellCommandResult(0, "")
+                "get" -> ShellCommandResult(0, "null")
+                else -> ShellCommandResult(0, "")
+            }
+        }
+        val bypassedRestore = sysCtl.restoreSystemBackGesture()
+        assertTrue(bypassedRestore is SystemBackMutationResult.Applied)
+
+        // Trip SYSTEM_BACK_SHELL again, advance past cooldown, return unreflected "1.0" on read-back
+        sysShell.handler = { _, _ -> ShellCommandResult(-1, "", timedOut = true) }
+        repeat(3) { assertFalse(sysCtl.querySystemBackGestureState().isKnown) }
+        nowMs += 10_000L
+        sysShell.handler = { argv, _ ->
+            when (argv.getOrNull(1)) {
+                "put", "delete" -> ShellCommandResult(0, "")
+                "get" -> ShellCommandResult(0, "1.0")
+                else -> ShellCommandResult(0, "")
+            }
+        }
+        val unreflected = sysCtl.setSystemBackSuppression(SystemBackSuppressionTarget.BOTH_EDGES)
+        assertEquals("settings_write_not_reflected", (unreflected as SystemBackMutationResult.FailedSafe).reason)
+        assertTrue(unreflected.state?.isKnown == true)
+        // Immediately next query is admitted (not wedged!)
+        sysShell.commands.clear()
+        val nextQuery = sysCtl.querySystemBackGestureState()
+        assertTrue(nextQuery.isKnown)
+        assertEquals(2, sysShell.commands.size)
+    }
+
+    @Test
+    fun privileged4BNonFatalFailureReturnsNonAuthoritativeSnapshotWithoutAdvancingEpochOrCachingEmpty() {
+        var nowMs = 1_000L
+        val telegram = AppProfileKey("org.telegram.messenger", 0)
+        val gsa = HostedAppIdentityResolver.GSA_PACKAGE
+        val gemini = HostedAppIdentityResolver.GEMINI_STUB_PACKAGE
+        var failBinder = false
+        val binderCalls = AtomicInteger(0)
+        val controller = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = FakeGateway(),
+            binderPort = FakeBinderPort(
+                onGetRunningTasks = {
+                    binderCalls.incrementAndGet()
+                    if (failBinder) {
+                        throw ShizukuHiddenApiRestrictedException("blocked")
+                    }
+                    listOf(
+                        ObservedRunningTask(42, telegram.packageName, isVisible = true, userId = 0),
+                    )
+                },
+                onForceStop = { true },
+                onRemoveTask = { false },
+            ),
+            shellPort = FakeShellPort { _, _ -> ShellCommandResult(-1, "", timedOut = true) },
+            clock = PrivilegedClock { nowMs },
+            runningTasksTtlMs = 2_000L,
+            opFailureThreshold = 2,
+            opBackoffCooldownMs = 10_000L,
+            isHostedStubInstalled = { pkg, uid -> pkg == gemini && uid == 0 },
+        )
+        controller.setOptInEnabled(true)
+
+        val warm = controller.queryRunningTasksSnapshot()
+        assertTrue(warm.isAuthoritative)
+        assertEquals(setOf(telegram), warm.runningApps)
+        assertEquals(setOf(telegram), warm.visibleApps)
+        assertEquals(mapOf(telegram to 42), warm.taskIdsByApp)
+        assertEquals(1, binderCalls.get())
+
+        // Equality/hashCode/toString reflect isAuthoritative
+        val nonAuthCopy = warm.copy(isAuthoritative = false)
+        assertFalse(nonAuthCopy.isAuthoritative)
+        assertFalse(warm == nonAuthCopy)
+        assertTrue(nonAuthCopy.toString().contains("isAuthoritative=false"))
+
+        // Expire TTL and fail non-fatally -> returns isAuthoritative=false preserving runningApps/taskIdsByApp/visibleApps
+        nowMs += 2_000L
+        failBinder = true
+        val fallback1 = controller.queryRunningTasksSnapshot()
+        assertFalse(fallback1.isAuthoritative)
+        assertEquals(setOf(telegram), fallback1.runningApps)
+        assertEquals(mapOf(telegram to 42), fallback1.taskIdsByApp)
+        assertEquals(setOf(telegram), fallback1.visibleApps)
+        assertNull(fallback1.topTaskPackage)
+        assertFalse(fallback1.isTopTaskVisible)
+        assertTrue(controller.isRunningTasksCacheExpired())
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
+
+        // Next call retries IPC immediately (did NOT cache empty for 2s!) and trips RUNNING_TASKS backoff at K=2
+        nowMs += 100L
+        val callsBeforeRetry = binderCalls.get()
+        val fallback2 = controller.queryRunningTasksSnapshot()
+        assertFalse(fallback2.isAuthoritative)
+        assertEquals(callsBeforeRetry + 1, binderCalls.get())
+
+        // Inside RUNNING_TASKS backoff, call short-circuits with 0 IPC while preserving fallback metadata
+        val callsBeforeShort = binderCalls.get()
+        val fallback3 = controller.queryRunningTasksSnapshot()
+        assertFalse(fallback3.isAuthoritative)
+        assertEquals(setOf(telegram), fallback3.runningApps)
+        assertEquals(setOf(telegram), fallback3.visibleApps)
+        assertEquals(callsBeforeShort, binderCalls.get())
+
+        // Hosted stub closeApp fails closed when 4B refresh is non-authoritative
+        val closeRes = controller.closeApp(gemini, taskId = 508, userId = 0)
+        assertEquals(CloseAppResult.FailedSafe(gemini, "hosted_task_remove_failed"), closeRes)
+        assertFalse(gsa == gemini)
+    }
+
+    @Test
+    fun circuitBreakerStructuralTripSkipsAutoRecoveryAndRefreshStatusIsSingleFlight() {
+        var nowMs = 1_000L
+
+        // 1. Structural trip via gateway LinkageError -> 0 auto-recovery probes after >3s, no trip count inflation
+        val linkageGw = FakeGateway()
+        val linkageCtl = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = linkageGw,
+            binderPort = FakeBinderPort(),
+            shellPort = FakeShellPort(),
+            clock = PrivilegedClock { nowMs },
+            circuitRecoveryCooldownMs = 3_000L,
+        )
+        linkageGw.pingError = NoSuchMethodError("pingBinder drift")
+        assertTrue(linkageCtl.setOptInEnabled(true) is PrivilegedCapabilityState.Degraded)
+        assertEquals(1, linkageCtl.diagnosticsSnapshot.circuitTripCount)
+        linkageGw.pingError = null
+        linkageGw.resetCounters()
+        nowMs += 10_000L
+        assertTrue(linkageCtl.refreshStatus() is PrivilegedCapabilityState.Degraded)
+        assertEquals(0, linkageGw.pingCalls)
+        assertEquals(1, linkageCtl.diagnosticsSnapshot.circuitTripCount)
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, linkageCtl.onBinderReceived())
+
+        // 2. Structural trip via Binder drift with shellPort == null -> 0 auto-recovery probes; reset recovers
+        val noShellGw = FakeGateway()
+        val noShellCtl = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = noShellGw,
+            binderPort = FakeBinderPort(onStartActivity = { _, _ -> throw ShizukuHiddenApiRestrictedException("blocked") }),
+            shellPort = null,
+            clock = PrivilegedClock { nowMs },
+            circuitRecoveryCooldownMs = 3_000L,
+        )
+        noShellCtl.setOptInEnabled(true)
+        noShellCtl.launchApp("com.android.chrome")
+        assertTrue(noShellCtl.diagnosticsSnapshot.isCircuitBreakerOpen)
+        noShellGw.resetCounters()
+        nowMs += 10_000L
+        assertTrue(noShellCtl.refreshStatus() is PrivilegedCapabilityState.Degraded)
+        assertEquals(0, noShellGw.pingCalls)
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, noShellCtl.resetCircuitBreakerAndProbe())
+
+        // 3. Transient trip (onBinderDead): cooldown, single-flight post-cooldown, exception without tripCount inflation,
+        //    clock skew elapsed < 0, setOptInEnabled(true) auto-recovery, and stateEpoch race discard
+        val probeEntered = CountDownLatch(1)
+        val allowProbeFinish = CountDownLatch(1)
+        val pingCounter = AtomicInteger(0)
+        var transientAlive = true
+        var transientThrow: Throwable? = null
+        var gateProbe = false
+        val transientGw = object : ShizukuRuntimeGateway {
+            override fun isShizukuInstalled(): Boolean = true
+            override fun pingBinder(): Boolean {
+                pingCounter.incrementAndGet()
+                if (gateProbe) {
+                    probeEntered.countDown()
+                    assertTrue(allowProbeFinish.await(3, TimeUnit.SECONDS))
+                }
+                transientThrow?.let { throw it }
+                return transientAlive
+            }
+            override fun isPermissionGranted(): Boolean = true
+            override fun requestPermission(requestCode: Int): Boolean = true
+            override fun resolveLaunchComponent(packageName: String): ResolvedComponentTarget? = null
+        }
+        val transientCtl = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = transientGw,
+            binderPort = FakeBinderPort(),
+            shellPort = FakeShellPort(),
+            clock = PrivilegedClock { nowMs },
+            circuitRecoveryCooldownMs = 3_000L,
+        )
+        transientCtl.setOptInEnabled(true)
+        transientCtl.onBinderDead()
+        assertEquals(1, transientCtl.diagnosticsSnapshot.circuitTripCount)
+        pingCounter.set(0)
+
+        // Inside cooldown -> 0 probes
+        nowMs += 2_999L
+        assertTrue(transientCtl.refreshStatus() is PrivilegedCapabilityState.Degraded)
+        assertEquals(0, pingCounter.get())
+
+        // Post-cooldown concurrent refreshStatus -> exactly 1 probe (single-flight)
+        nowMs += 1L
+        gateProbe = true
+        transientAlive = false
+        val t1 = Thread { transientCtl.refreshStatus() }.apply { isDaemon = true; start() }
+        assertTrue(probeEntered.await(3, TimeUnit.SECONDS))
+        assertTrue(transientCtl.refreshStatus() is PrivilegedCapabilityState.Degraded)
+        assertEquals(1, pingCounter.get())
+        allowProbeFinish.countDown()
+        t1.join(3_000L)
+        assertFalse(t1.isAlive)
+        assertTrue(transientCtl.diagnosticsSnapshot.isCircuitBreakerOpen)
+        assertEquals(1, transientCtl.diagnosticsSnapshot.circuitTripCount)
+
+        // Exception during re-probe does NOT inflate circuitTripCount
+        gateProbe = false
+        nowMs += 3_000L
+        transientThrow = IllegalStateException("transient ipc error")
+        assertTrue(transientCtl.refreshStatus() is PrivilegedCapabilityState.Degraded)
+        assertEquals(1, transientCtl.diagnosticsSnapshot.circuitTripCount)
+
+        // Clock skew backward (elapsed < 0) permits probe and recovers via setOptInEnabled(true)
+        transientThrow = null
+        transientAlive = true
+        nowMs = 100L
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, transientCtl.setOptInEnabled(true))
+        assertFalse(transientCtl.diagnosticsSnapshot.isCircuitBreakerOpen)
+
+        // Mid-probe opt-out discards stale probe result
+        transientCtl.onBinderDead()
+        val raceEntered = CountDownLatch(1)
+        val allowRaceFinish = CountDownLatch(1)
+        val raceGw = object : ShizukuRuntimeGateway by transientGw {
+            override fun pingBinder(): Boolean {
+                raceEntered.countDown()
+                assertTrue(allowRaceFinish.await(3, TimeUnit.SECONDS))
+                return true
+            }
+        }
+        val raceCtl = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = raceGw,
+            binderPort = FakeBinderPort(),
+            shellPort = FakeShellPort(),
+            clock = PrivilegedClock { nowMs },
+            circuitRecoveryCooldownMs = 3_000L,
+        )
+        raceCtl.setOptInEnabled(true)
+        raceCtl.onBinderDead()
+        nowMs += 4_000L
+        val raceThread = Thread { raceCtl.refreshStatus() }.apply { isDaemon = true; start() }
+        assertTrue(raceEntered.await(3, TimeUnit.SECONDS))
+        raceCtl.setOptInEnabled(false)
+        allowRaceFinish.countDown()
+        raceThread.join(3_000L)
+        assertEquals(PrivilegedCapabilityState.StandardOnly, raceCtl.capabilityState)
+
+        // isOptInEnabled == false makes 0 gateway probes
+        pingCounter.set(0)
+        transientCtl.setOptInEnabled(false)
+        assertEquals(PrivilegedCapabilityState.StandardOnly, transientCtl.refreshStatus())
+        assertEquals(0, pingCounter.get())
+
+        // requestShizukuPermission invokes gateway even while circuit is open
+        val permGw = FakeGateway(installed = true, binderAlive = true, permissionGranted = false)
+        val permCtl = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = permGw,
+            binderPort = FakeBinderPort(),
+            shellPort = FakeShellPort(),
+        )
+        permCtl.setOptInEnabled(true)
+        permCtl.onBinderDead()
+        assertTrue(permCtl.diagnosticsSnapshot.isCircuitBreakerOpen)
+        assertTrue(permCtl.requestShizukuPermission())
+        assertEquals(1, permGw.requestPermissionCalls)
+
+        // When permission is already granted while open, requestShizukuPermission closes breaker and returns true
+        permGw.permissionGranted = true
+        assertTrue(permCtl.requestShizukuPermission())
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, permCtl.capabilityState)
+        assertFalse(permCtl.diagnosticsSnapshot.isCircuitBreakerOpen)
+    }
+
+    @Test
+    fun secureSettingsPortAllowlistDirect4DCycleAndOptOutPreservation() {
+        // 1. Strict allowlist & ADB command validation
+        assertEquals(
+            ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT,
+            ShizukuController.requireAllowedSecureSettingKey(ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT),
+        )
+        assertEquals(
+            ShizukuController.SETTING_BACK_GESTURE_INSET_RIGHT,
+            ShizukuController.requireAllowedSecureSettingKey(ShizukuController.SETTING_BACK_GESTURE_INSET_RIGHT),
+        )
+        for (bad in listOf("", " ", "enabled_accessibility_services", "adb_enabled", " back_gesture_inset_scale_left", "BACK_GESTURE_INSET_SCALE_LEFT")) {
+            val rejected = try {
+                ShizukuController.requireAllowedSecureSettingKey(bad)
+                false
+            } catch (_: IllegalArgumentException) {
+                true
+            }
+            assertTrue("Expected allowlist rejection for '$bad'", rejected)
+        }
+        assertEquals(
+            "adb shell pm grant com.switchr.app android.permission.WRITE_SECURE_SETTINGS",
+            ShizukuController.buildAdbGrantWriteSecureSettingsCommand(),
+        )
+        val badPkgRejected = try {
+            ShizukuController.buildAdbGrantWriteSecureSettingsCommand("com.bad;reboot")
+            false
+        } catch (_: IllegalArgumentException) {
+            true
+        }
+        assertTrue(badPkgRejected)
+
+        // 2. Init never touches secureSettingsPort; full 4D cycle works with shizukuEnabled=false & uninstalled (0 shell/gateway)
+        val wss = FakeSecureSettingsPort(granted = true, leftValue = null, rightValue = "1.0")
+        val gateway = FakeGateway(installed = false, binderAlive = false, permissionGranted = false)
+        val shell = FakeShellPort()
+        val controller = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = gateway,
+            binderPort = FakeBinderPort(),
+            shellPort = shell,
+            secureSettingsPort = wss,
+        )
+        assertTrue(wss.calls.isEmpty())
+        assertFalse(controller.isWriteSecureSettingsGranted)
+
+        // refreshStatus() with opt-in OFF refreshes WSS & systemBackState with 0 gateway/shell calls
+        assertEquals(PrivilegedCapabilityState.StandardOnly, controller.refreshStatus())
+        assertTrue(controller.isWriteSecureSettingsGranted)
+        assertTrue(controller.isSystemBackControlAvailable)
+        assertTrue(controller.diagnosticsSnapshot.isWriteSecureSettingsGranted)
+        assertTrue(controller.diagnosticsSnapshot.isSystemBackControlAvailable)
+        assertTrue(controller.diagnosticsSnapshot.systemBackState.isKnown)
+        assertFalse(controller.shouldAutoRestoreSystemBack())
+        assertEquals(0, gateway.installedCalls)
+        assertTrue(shell.commands.isEmpty())
+
+        val applied = controller.setSystemBackSuppression(SystemBackSuppressionTarget.BOTH_EDGES)
+        assertTrue(applied is SystemBackMutationResult.Applied)
+        assertEquals("-1", wss.leftValue)
+        assertEquals("-1", wss.rightValue)
+        assertTrue(controller.shouldAutoRestoreSystemBack())
+        assertTrue(shell.commands.isEmpty())
+
+        // Enabling Shizuku then encountering onBinderDead or setOptInEnabled(false) preserves WSS state & -1
+        gateway.installed = true
+        gateway.binderAlive = true
+        gateway.permissionGranted = true
+        controller.setOptInEnabled(true)
+        assertEquals(PrivilegedCapabilityState.ShizukuReady, controller.capabilityState)
+        controller.onBinderDead()
+        assertTrue(controller.isSystemBackControlAvailable)
+        assertTrue(controller.shouldAutoRestoreSystemBack())
+        assertEquals("-1", wss.leftValue)
+        assertEquals("-1", wss.rightValue)
+
+        // refreshStatus() inside circuit cooldown still syncs WSS
+        wss.leftValue = "1.0"
+        assertTrue(controller.refreshStatus() is PrivilegedCapabilityState.Degraded)
+        assertFalse(controller.diagnosticsSnapshot.systemBackState.isLeftDisabled)
+        assertTrue(controller.diagnosticsSnapshot.systemBackState.isRightDisabled)
+        assertTrue(controller.shouldAutoRestoreSystemBack())
+
+        controller.setOptInEnabled(false)
+        assertTrue(controller.shouldAutoRestoreSystemBack())
+        assertEquals("-1", wss.rightValue)
+        assertTrue(shell.commands.isEmpty())
+
+        val restored = controller.restoreSystemBackGesture()
+        assertTrue(restored is SystemBackMutationResult.Applied)
+        assertNull(wss.leftValue)
+        assertNull(wss.rightValue)
+        assertFalse(controller.shouldAutoRestoreSystemBack())
+        assertTrue(shell.commands.isEmpty())
+    }
+
+    @Test
+    fun secureSettingsPortFallsBackToShizukuShellAndProtectsRightEdgeWithoutShizuku() {
+        // 1. SecurityException on @hide key falls back to shellPort when ShizukuReady (query, LEFT write, RIGHT write)
+        val stored = mutableMapOf<String, String?>()
+        val wss = FakeSecureSettingsPort(
+            granted = true,
+            onGet = { throw SecurityException("hidden key denied") },
+            onPut = { _, _ -> throw SecurityException("hidden key write denied") },
+            onDelete = { _ -> throw SecurityException("hidden key delete denied") },
+        )
+        val shell = FakeShellPort { argv, _ ->
+            when (argv.getOrNull(1)) {
+                "put" -> {
+                    stored[argv[3]] = argv[4]
+                    ShellCommandResult(0, "")
+                }
+                "delete" -> {
+                    stored.remove(argv[3])
+                    ShellCommandResult(0, "")
+                }
+                "get" -> ShellCommandResult(0, stored[argv[3]] ?: "null")
+                else -> error("Unexpected argv $argv")
+            }
+        }
+        val controller = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = FakeGateway(),
+            binderPort = FakeBinderPort(),
+            shellPort = shell,
+            secureSettingsPort = wss,
+        )
+        controller.setOptInEnabled(true)
+
+        val fallbackQuery = controller.querySystemBackGestureState()
+        assertTrue(fallbackQuery.isKnown)
+        assertEquals(2, shell.commands.size)
+        assertFalse(controller.diagnosticsSnapshot.isCircuitBreakerOpen)
+
+        shell.commands.clear()
+        val fallbackSet = controller.setSystemBackSuppression(SystemBackSuppressionTarget.BOTH_EDGES)
+        assertTrue(fallbackSet is SystemBackMutationResult.Applied)
+        assertEquals("-1", stored[ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT])
+        assertEquals("-1", stored[ShizukuController.SETTING_BACK_GESTURE_INSET_RIGHT])
+
+        // RIGHT-only fallback after LEFT succeeds on SecureSettingsPort
+        shell.commands.clear()
+        var failRightOnly = true
+        wss.onPut = { key, value ->
+            if (failRightOnly && key == ShizukuController.SETTING_BACK_GESTURE_INSET_RIGHT) {
+                throw SecurityException("right hidden")
+            }
+            stored[key] = value
+            true
+        }
+        val rightFallback = controller.setSystemBackSuppression(SystemBackSuppressionTarget.BOTH_EDGES)
+        assertTrue(rightFallback is SystemBackMutationResult.Applied)
+        assertTrue(
+            shell.commands.any {
+                it.first == listOf("settings", "put", "secure", ShizukuController.SETTING_BACK_GESTURE_INSET_RIGHT, "-1")
+            },
+        )
+        failRightOnly = false
+
+        // 2. Without Shizuku: LEFT delete failure still executes RIGHT delete; LEFT put failure skips RIGHT put
+        val deletedKeys = mutableListOf<String>()
+        val putKeys = mutableListOf<String>()
+        val noShizukuWss = FakeSecureSettingsPort(
+            granted = true,
+            onGet = { throw SecurityException("hidden") },
+            onPut = { key, _ ->
+                putKeys += key
+                throw SecurityException("put denied")
+            },
+            onDelete = { key ->
+                deletedKeys += key
+                if (key == ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT) {
+                    throw SecurityException("left delete denied")
+                }
+                true
+            },
+        )
+        val noShizukuCtl = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = FakeGateway(installed = false, binderAlive = false, permissionGranted = false),
+            binderPort = FakeBinderPort(),
+            shellPort = null,
+            secureSettingsPort = noShizukuWss,
+        )
+        val restoreFail = noShizukuCtl.restoreSystemBackGesture()
+        assertTrue(restoreFail is SystemBackMutationResult.FailedSafe)
+        assertEquals(
+            listOf(
+                ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT,
+                ShizukuController.SETTING_BACK_GESTURE_INSET_RIGHT,
+            ),
+            deletedKeys,
+        )
+
+        val bothPutFail = noShizukuCtl.setSystemBackSuppression(SystemBackSuppressionTarget.BOTH_EDGES)
+        assertTrue(bothPutFail is SystemBackMutationResult.FailedSafe)
+        assertEquals(listOf(ShizukuController.SETTING_BACK_GESTURE_INSET_LEFT), putKeys)
+        assertTrue(noShizukuCtl.shouldAutoRestoreSystemBack())
+    }
+
+    @Test
+    fun grantWriteSecureSettingsViaShizukuValidatesArgvPreservesBinderAndFailsClosed() {
+        val wss = FakeSecureSettingsPort(granted = false, leftValue = null, rightValue = "1.0")
+        val gateway = FakeGateway()
+        val published = mutableListOf<ShizukuDiagnosticsSnapshot>()
+        val shell = FakeShellPort { argv, _ ->
+            if (argv == listOf("pm", "grant", "com.switchr.app", ShizukuController.PERMISSION_WRITE_SECURE_SETTINGS)) {
+                wss.granted = true
+                ShellCommandResult(0, "")
+            } else {
+                error("Unexpected argv $argv")
+            }
+        }
+        val controller = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = gateway,
+            binderPort = FakeBinderPort(),
+            shellPort = shell,
+            ownPackageName = "com.switchr.app",
+            secureSettingsPort = wss,
+            onDiagnosticsPublished = { published += it },
+        )
+
+        // 1. Not ready -> ShizukuNotReady, 0 shell
+        assertEquals(WriteSecureSettingsGrantResult.ShizukuNotReady, controller.grantWriteSecureSettingsViaShizuku())
+        assertTrue(shell.commands.isEmpty())
+
+        // 2. Ready -> grants via exact argv, preserves BINDER activeBackend, publishes diagnostics reactively
+        controller.setOptInEnabled(true)
+        assertEquals(ShizukuBackendKind.BINDER, controller.diagnosticsSnapshot.activeBackend)
+        assertEquals(WriteSecureSettingsGrantResult.Granted, controller.grantWriteSecureSettingsViaShizuku())
+        assertEquals(
+            listOf(listOf("pm", "grant", "com.switchr.app", ShizukuController.PERMISSION_WRITE_SECURE_SETTINGS)),
+            shell.commands.map { it.first },
+        )
+        assertEquals(ShizukuBackendKind.BINDER, controller.diagnosticsSnapshot.activeBackend)
+        assertTrue(controller.isWriteSecureSettingsGranted)
+        assertTrue(controller.isSystemBackControlAvailable)
+        assertTrue(controller.diagnosticsSnapshot.systemBackState.isKnown)
+        assertTrue(published.last().isWriteSecureSettingsGranted)
+
+        // 3. AlreadyGranted executes 0 shell commands
+        shell.commands.clear()
+        assertEquals(WriteSecureSettingsGrantResult.AlreadyGranted, controller.grantWriteSecureSettingsViaShizuku())
+        assertTrue(shell.commands.isEmpty())
+
+        // 4. Invalid ownPackageName fails closed with 0 shell commands
+        val badPkgShell = FakeShellPort()
+        val badPkgCtl = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = FakeGateway(),
+            binderPort = FakeBinderPort(),
+            shellPort = badPkgShell,
+            ownPackageName = "com.bad;rm",
+            secureSettingsPort = FakeSecureSettingsPort(granted = false),
+        )
+        badPkgCtl.setOptInEnabled(true)
+        assertEquals(
+            WriteSecureSettingsGrantResult.FailedSafe("invalid_package_token"),
+            badPkgCtl.grantWriteSecureSettingsViaShizuku(),
+        )
+        assertTrue(badPkgShell.commands.isEmpty())
+
+        // 5. Post-condition failure: pm grant exits 0 but permission remains false
+        val ungrantedWss = FakeSecureSettingsPort(granted = false)
+        val postCheckCtl = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = FakeGateway(),
+            binderPort = FakeBinderPort(),
+            shellPort = FakeShellPort { _, _ -> ShellCommandResult(0, "") },
+            secureSettingsPort = ungrantedWss,
+        )
+        postCheckCtl.setOptInEnabled(true)
+        assertEquals(
+            WriteSecureSettingsGrantResult.FailedSafe("permission_not_granted_after_pm_grant"),
+            postCheckCtl.grantWriteSecureSettingsViaShizuku(),
+        )
+        assertFalse(postCheckCtl.isWriteSecureSettingsGranted)
+
+        // 6. Timeout with dead gateway trips Circuit Breaker; missing ports fail safe
+        val deadGw = FakeGateway()
+        val timeoutCtl = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = deadGw,
+            binderPort = FakeBinderPort(),
+            shellPort = FakeShellPort { _, _ ->
+                deadGw.binderAlive = false
+                ShellCommandResult(-1, "", timedOut = true)
+            },
+            secureSettingsPort = FakeSecureSettingsPort(granted = false),
+        )
+        timeoutCtl.setOptInEnabled(true)
+        assertEquals(
+            WriteSecureSettingsGrantResult.FailedSafe("shell_pm_grant_timeout"),
+            timeoutCtl.grantWriteSecureSettingsViaShizuku(),
+        )
+        assertTrue(timeoutCtl.diagnosticsSnapshot.isCircuitBreakerOpen)
+
+        val noShellCtl = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = FakeGateway(),
+            binderPort = FakeBinderPort(),
+            shellPort = null,
+            secureSettingsPort = FakeSecureSettingsPort(granted = false),
+        )
+        noShellCtl.setOptInEnabled(true)
+        assertEquals(
+            WriteSecureSettingsGrantResult.FailedSafe("shell_port_unavailable"),
+            noShellCtl.grantWriteSecureSettingsViaShizuku(),
+        )
+
+        val noPortCtl = ShizukuController(
+            standardFallback = RecordingFallbackController(),
+            gateway = FakeGateway(),
+            binderPort = FakeBinderPort(),
+            shellPort = FakeShellPort(),
+            secureSettingsPort = null,
+        )
+        noPortCtl.setOptInEnabled(true)
+        assertEquals(
+            WriteSecureSettingsGrantResult.FailedSafe("secure_settings_port_unavailable"),
+            noPortCtl.grantWriteSecureSettingsViaShizuku(),
+        )
+    }
+
+    @Test
+    fun constructorValidationRejectsInvalidResilienceParameters() {
+        val invalidCases = listOf<() -> ShizukuController>(
+            {
+                ShizukuController(
+                    standardFallback = RecordingFallbackController(),
+                    gateway = FakeGateway(),
+                    binderPort = FakeBinderPort(),
+                    circuitRecoveryCooldownMs = -1L,
+                )
+            },
+            {
+                ShizukuController(
+                    standardFallback = RecordingFallbackController(),
+                    gateway = FakeGateway(),
+                    binderPort = FakeBinderPort(),
+                    opFailureThreshold = 0,
+                )
+            },
+            {
+                ShizukuController(
+                    standardFallback = RecordingFallbackController(),
+                    gateway = FakeGateway(),
+                    binderPort = FakeBinderPort(),
+                    opFailureWindowMs = 0L,
+                )
+            },
+            {
+                ShizukuController(
+                    standardFallback = RecordingFallbackController(),
+                    gateway = FakeGateway(),
+                    binderPort = FakeBinderPort(),
+                    opBackoffCooldownMs = -1L,
+                )
+            },
+        )
+        for (factory in invalidCases) {
+            val threw = try {
+                factory()
+                false
+            } catch (_: IllegalArgumentException) {
+                true
+            }
+            assertTrue("Expected IllegalArgumentException for invalid ShizukuController parameter", threw)
+        }
     }
 }

@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import androidx.datastore.core.DataStore
 import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
@@ -856,6 +857,55 @@ class AndroidShizukuShellAdapter : ShizukuShellPort {
 }
 
 /**
+ * Direct `Settings.Secure` adapter gated by permanent `WRITE_SECURE_SETTINGS` permission
+ * and fail-closed allowlist validation via [ShizukuController.requireAllowedSecureSettingKey].
+ */
+class AndroidSecureSettingsAdapter(
+    context: Context,
+) : SecureSettingsPort {
+    private val appContext: Context = context.applicationContext ?: context
+
+    override fun isWriteSecureSettingsGranted(): Boolean = try {
+        appContext.checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS) ==
+            PackageManager.PERMISSION_GRANTED
+    } catch (_: RuntimeException) {
+        false
+    }
+
+    override fun getSecureString(key: String): String? {
+        val safeKey = ShizukuController.requireAllowedSecureSettingKey(key)
+        return Settings.Secure.getString(appContext.contentResolver, safeKey)
+    }
+
+    override fun putSecureString(key: String, value: String): Boolean {
+        val safeKey = ShizukuController.requireAllowedSecureSettingKey(key)
+        require(value == ShizukuController.SETTING_BACK_GESTURE_DISABLED_VALUE) {
+            "Disallowed secure setting value"
+        }
+        return Settings.Secure.putString(appContext.contentResolver, safeKey, value)
+    }
+
+    override fun deleteSecureSetting(key: String): Boolean {
+        val safeKey = ShizukuController.requireAllowedSecureSettingKey(key)
+        val resolver = appContext.contentResolver
+        try {
+            resolver.delete(Settings.Secure.getUriFor(safeKey), null, null)
+        } catch (e: SecurityException) {
+            throw e
+        } catch (_: IllegalArgumentException) {
+            // Fall through to null write fallback on OEM ROMs rejecting direct delete.
+        } catch (_: UnsupportedOperationException) {
+            // Fall through to null write fallback on OEM ROMs rejecting direct delete.
+        }
+        if (Settings.Secure.getString(resolver, safeKey) == null) {
+            return true
+        }
+        Settings.Secure.putString(resolver, safeKey, null)
+        return Settings.Secure.getString(resolver, safeKey) == null
+    }
+}
+
+/**
  * Process-wide singleton providing the DataStore-backed [PrivilegedConfigRepository],
  * [ShizukuController], and idempotent Shizuku binder/permission listeners.
  * Publishes state unidirectionally to [SwitchrAccessibilityService.switcherRuntimeHub] without
@@ -884,8 +934,8 @@ object SwitchrPrivilegedStoreProvider {
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
         repoScope.launch {
             val ctrl = sharedController ?: return@launch
-            val cap = ctrl.onBinderReceived()
-            if (cap is PrivilegedCapabilityState.ShizukuReady) {
+            ctrl.onBinderReceived()
+            if (ctrl.isSystemBackControlAvailable) {
                 runCatching { ctrl.querySystemBackGestureState() }
             }
         }
@@ -903,8 +953,8 @@ object SwitchrPrivilegedStoreProvider {
                 val granted = grantResult == PackageManager.PERMISSION_GRANTED
                 repoScope.launch {
                     val ctrl = sharedController ?: return@launch
-                    val cap = ctrl.onPermissionResult(granted)
-                    if (cap is PrivilegedCapabilityState.ShizukuReady) {
+                    ctrl.onPermissionResult(granted)
+                    if (ctrl.isSystemBackControlAvailable) {
                         runCatching { ctrl.querySystemBackGestureState() }
                     }
                 }
@@ -933,8 +983,8 @@ object SwitchrPrivilegedStoreProvider {
         val controller = getOrCreateController(context)
         val repository = getOrCreateRepository(context)
         repository.hydrate()
-        val cap = controller.refreshStatus()
-        if (cap is PrivilegedCapabilityState.ShizukuReady) {
+        controller.refreshStatus()
+        if (controller.isSystemBackControlAvailable) {
             runCatching { controller.querySystemBackGestureState() }
         }
         return controller.diagnosticsSnapshot
@@ -944,7 +994,7 @@ object SwitchrPrivilegedStoreProvider {
         repoScope.launch {
             val ctrl = sharedController ?: return@launch
             if (!SwitchrAccessibilityService.connectionState.value.isConnected &&
-                ctrl.capabilityState is PrivilegedCapabilityState.ShizukuReady &&
+                ctrl.isSystemBackControlAvailable &&
                 ctrl.shouldAutoRestoreSystemBack()
             ) {
                 runCatching { ctrl.restoreSystemBackGesture() }
@@ -1008,6 +1058,7 @@ object SwitchrPrivilegedStoreProvider {
             },
             sleeper = PrivilegedSleeper { ms -> if (ms > 0L) Thread.sleep(ms) },
             isHostedStubInstalled = isHostedStubInstalled,
+            secureSettingsPort = AndroidSecureSettingsAdapter(appContext),
         )
 
         val repository = PrivilegedConfigRepository(

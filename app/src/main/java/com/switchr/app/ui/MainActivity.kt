@@ -65,7 +65,6 @@ import com.switchr.app.mru.MruEngine
 import com.switchr.app.mru.MruMutationResult
 import com.switchr.app.mru.MruRuntimeCommand
 import com.switchr.app.mru.SwitchrMruStoreProvider
-import com.switchr.app.privileged.PrivilegedCapabilityState
 import com.switchr.app.privileged.PrivilegedConfigMutationResult
 import com.switchr.app.privileged.PrivilegedConfigRepository
 import com.switchr.app.privileged.ShizukuController
@@ -197,7 +196,7 @@ class MainActivity : ComponentActivity() {
                                     committedOk = edgeTriggerConfigRepository.updateFromConfig(transform) is EdgeTriggerMutationResult.Committed
                                     if (committedOk &&
                                         edgeTriggerConfigRepository.state.value.coexistenceMode == BackCoexistenceMode.STANDARD_200DP_CAP &&
-                                        shizukuController.capabilityState is PrivilegedCapabilityState.ShizukuReady &&
+                                        shizukuController.isSystemBackControlAvailable &&
                                         (shizukuController.shouldAutoRestoreSystemBack() ||
                                             (wasExtended && !shizukuController.diagnosticsSnapshot.systemBackState.isKnown))
                                     ) {
@@ -226,7 +225,7 @@ class MainActivity : ComponentActivity() {
                                     val resetOk = edgeTriggerConfigRepository.resetTriggerSettings() is EdgeTriggerMutationResult.Committed
                                     if (resetOk &&
                                         edgeTriggerConfigRepository.state.value.coexistenceMode == BackCoexistenceMode.STANDARD_200DP_CAP &&
-                                        shizukuController.capabilityState is PrivilegedCapabilityState.ShizukuReady &&
+                                        shizukuController.isSystemBackControlAvailable &&
                                         (shizukuController.shouldAutoRestoreSystemBack() ||
                                             (wasExtended && !shizukuController.diagnosticsSnapshot.systemBackState.isKnown))
                                     ) {
@@ -241,7 +240,10 @@ class MainActivity : ComponentActivity() {
                             shizukuDiagnostics = shizukuDiagnostics,
                             onRefreshSystemBackState = {
                                 withContext(Dispatchers.IO) {
-                                    runCatching { shizukuController.querySystemBackGestureState() }
+                                    shizukuController.refreshStatus()
+                                    if (shizukuController.isSystemBackControlAvailable) {
+                                        runCatching { shizukuController.querySystemBackGestureState() }
+                                    }
                                     Unit
                                 }
                             },
@@ -259,6 +261,12 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }
                             },
+                            onGrantWriteSecureSettings = {
+                                withContext(Dispatchers.IO) {
+                                    shizukuController.grantWriteSecureSettingsViaShizuku()
+                                }
+                            },
+                            onCopyWriteSecureSettingsAdbCommand = ::copyWriteSecureSettingsAdbCommand,
                         )
 
                         SettingsTab.SLIDE_AND_BAR -> SwitcherSettingsScreen(
@@ -365,7 +373,7 @@ class MainActivity : ComponentActivity() {
                                 lifecycleScope.launch(Dispatchers.IO) {
                                     val res = privilegedConfigRepository.setShizukuEnabled(enabled)
                                     if (res is PrivilegedConfigMutationResult.Committed &&
-                                        shizukuController.capabilityState is PrivilegedCapabilityState.ShizukuReady
+                                        shizukuController.isSystemBackControlAvailable
                                     ) {
                                         runCatching { shizukuController.querySystemBackGestureState() }
                                     }
@@ -378,16 +386,16 @@ class MainActivity : ComponentActivity() {
                             },
                             onResetShizukuCircuitBreaker = {
                                 lifecycleScope.launch(Dispatchers.IO) {
-                                    val cap = shizukuController.resetCircuitBreakerAndProbe()
-                                    if (cap is PrivilegedCapabilityState.ShizukuReady) {
+                                    shizukuController.resetCircuitBreakerAndProbe()
+                                    if (shizukuController.isSystemBackControlAvailable) {
                                         runCatching { shizukuController.querySystemBackGestureState() }
                                     }
                                 }
                             },
                             onRefreshShizukuDiagnostics = {
                                 lifecycleScope.launch(Dispatchers.IO) {
-                                    val cap = shizukuController.refreshStatus()
-                                    if (cap is PrivilegedCapabilityState.ShizukuReady) {
+                                    shizukuController.refreshStatus()
+                                    if (shizukuController.isSystemBackControlAvailable) {
                                         runCatching { shizukuController.querySystemBackGestureState() }
                                     }
                                 }
@@ -514,6 +522,12 @@ class MainActivity : ComponentActivity() {
                             appVersion = installedAppVersion,
                             onOpenGitHubReleases = ::openGitHubReleasesLatest,
                             onCopyObtainiumUrl = ::copyObtainiumRepoUrl,
+                            onGrantWriteSecureSettings = {
+                                withContext(Dispatchers.IO) {
+                                    shizukuController.grantWriteSecureSettingsViaShizuku()
+                                }
+                            },
+                            onCopyWriteSecureSettingsAdbCommand = ::copyWriteSecureSettingsAdbCommand,
                             modifier = contentModifier,
                         )
                     }
@@ -529,7 +543,7 @@ class MainActivity : ComponentActivity() {
                             lifecycleScope.launch(Dispatchers.IO) {
                                 val res = privilegedConfigRepository.setShizukuEnabled(enabled)
                                 if (res is PrivilegedConfigMutationResult.Committed &&
-                                    shizukuController.capabilityState is PrivilegedCapabilityState.ShizukuReady
+                                    shizukuController.isSystemBackControlAvailable
                                 ) {
                                     runCatching { shizukuController.querySystemBackGestureState() }
                                 }
@@ -542,8 +556,8 @@ class MainActivity : ComponentActivity() {
                         },
                         onResetShizukuCircuitBreaker = {
                             lifecycleScope.launch(Dispatchers.IO) {
-                                val cap = shizukuController.resetCircuitBreakerAndProbe()
-                                if (cap is PrivilegedCapabilityState.ShizukuReady) {
+                                shizukuController.resetCircuitBreakerAndProbe()
+                                if (shizukuController.isSystemBackControlAvailable) {
                                     runCatching { shizukuController.querySystemBackGestureState() }
                                 }
                             }
@@ -739,6 +753,24 @@ class MainActivity : ComponentActivity() {
             ),
         )
         true
+    } catch (_: SecurityException) {
+        false
+    } catch (_: RuntimeException) {
+        false
+    }
+
+    private fun copyWriteSecureSettingsAdbCommand(): Boolean = try {
+        val command = ShizukuController.buildAdbGrantWriteSecureSettingsCommand(packageName)
+        val clipboard = getSystemService(ClipboardManager::class.java) ?: return false
+        clipboard.setPrimaryClip(
+            ClipData.newPlainText(
+                getString(R.string.wss_adb_clip_label),
+                command,
+            ),
+        )
+        true
+    } catch (_: IllegalArgumentException) {
+        false
     } catch (_: SecurityException) {
         false
     } catch (_: RuntimeException) {
