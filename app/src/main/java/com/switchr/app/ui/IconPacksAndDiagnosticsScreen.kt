@@ -90,6 +90,7 @@ import com.switchr.app.mru.MruRuntimeSnapshot
 import com.switchr.app.mru.SystemGlobalAction
 import com.switchr.app.privileged.ShizukuDiagnosticsSnapshot
 import com.switchr.app.privileged.ShizukuPermissionStatus
+import com.switchr.app.privileged.WriteSecureSettingsGrantResult
 import com.switchr.app.render.SwitcherTelemetryState
 import com.switchr.app.service.DebugTraceSnapshot
 import com.switchr.app.trigger.EdgeTriggerConfig
@@ -142,6 +143,10 @@ fun IconPacksAndDiagnosticsScreen(
     appVersion: AppVersionDisplay = AppVersionDisplay.FALLBACK,
     onOpenGitHubReleases: () -> Boolean = { false },
     onCopyObtainiumUrl: () -> Boolean = { false },
+    onGrantWriteSecureSettings: suspend () -> WriteSecureSettingsGrantResult = {
+        WriteSecureSettingsGrantResult.ShizukuNotReady
+    },
+    onCopyWriteSecureSettingsAdbCommand: () -> Boolean = { false },
     modifier: Modifier = Modifier,
 ) {
     var searchQuery by remember { mutableStateOf("") }
@@ -556,6 +561,14 @@ fun IconPacksAndDiagnosticsScreen(
                             Text(stringResource(R.string.shizuku_btn_refresh))
                         }
                     }
+
+                    HorizontalDivider()
+
+                    WriteSecureSettingsSection(
+                        shizukuDiagnostics = shizukuDiagnostics,
+                        onGrantWriteSecureSettings = onGrantWriteSecureSettings,
+                        onCopyWriteSecureSettingsAdbCommand = onCopyWriteSecureSettingsAdbCommand,
+                    )
                 }
             }
         }

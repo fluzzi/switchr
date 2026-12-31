@@ -22,6 +22,36 @@ enum class ShizukuPermissionStatus {
     GRANTED,
 }
 
+enum class PrivilegedOpClass {
+    LAUNCH,
+    RUNNING_TASKS,
+    FORCE_STOP,
+    REMOVE_TASK,
+    SPLIT_STAGE,
+    SYSTEM_BACK_SHELL,
+}
+
+/**
+ * Pure JVM seam for direct `Settings.Secure` access using permanent `WRITE_SECURE_SETTINGS`.
+ * Implementations must enforce [ShizukuController.requireAllowedSecureSettingKey] fail-closed.
+ */
+interface SecureSettingsPort {
+    fun isWriteSecureSettingsGranted(): Boolean
+
+    fun getSecureString(key: String): String?
+
+    fun putSecureString(key: String, value: String): Boolean
+
+    fun deleteSecureSetting(key: String): Boolean
+}
+
+sealed interface WriteSecureSettingsGrantResult {
+    data object Granted : WriteSecureSettingsGrantResult
+    data object AlreadyGranted : WriteSecureSettingsGrantResult
+    data object ShizukuNotReady : WriteSecureSettingsGrantResult
+    data class FailedSafe(val reason: String) : WriteSecureSettingsGrantResult
+}
+
 class RunningTasksSnapshot private constructor(
     val runningPackages: Set<String>,
     val taskIdsByPackage: Map<String, Int>,
@@ -35,6 +65,7 @@ class RunningTasksSnapshot private constructor(
     val visibleApps: Set<AppProfileKey>,
     val topTaskIsHostedStub: Boolean,
     val topTaskIsExplicitHostOwn: Boolean,
+    val isAuthoritative: Boolean,
 ) {
     val topTaskApp: AppProfileKey? =
         topTaskPackage?.let { AppProfileKey(it, topTaskUserId) }
@@ -82,6 +113,7 @@ class RunningTasksSnapshot private constructor(
             },
         topTaskIsHostedStub: Boolean = this.topTaskIsHostedStub,
         topTaskIsExplicitHostOwn: Boolean = this.topTaskIsExplicitHostOwn,
+        isAuthoritative: Boolean = this.isAuthoritative,
     ): RunningTasksSnapshot {
         val nextRunningApps = if (runningApps == this.runningApps && runningPackages != this.runningPackages) {
             runningPackages.mapNotNullTo(LinkedHashSet()) { raw ->
@@ -120,6 +152,7 @@ class RunningTasksSnapshot private constructor(
             visibleApps = visibleApps,
             topTaskIsHostedStub = topTaskIsHostedStub,
             topTaskIsExplicitHostOwn = topTaskIsExplicitHostOwn,
+            isAuthoritative = isAuthoritative,
         )
     }
 
@@ -137,7 +170,8 @@ class RunningTasksSnapshot private constructor(
             topTaskIsWebApkHost == other.topTaskIsWebApkHost &&
             visibleApps == other.visibleApps &&
             topTaskIsHostedStub == other.topTaskIsHostedStub &&
-            topTaskIsExplicitHostOwn == other.topTaskIsExplicitHostOwn
+            topTaskIsExplicitHostOwn == other.topTaskIsExplicitHostOwn &&
+            isAuthoritative == other.isAuthoritative
     }
 
     override fun hashCode(): Int {
@@ -153,6 +187,7 @@ class RunningTasksSnapshot private constructor(
         result = 31 * result + visibleApps.hashCode()
         result = 31 * result + topTaskIsHostedStub.hashCode()
         result = 31 * result + topTaskIsExplicitHostOwn.hashCode()
+        result = 31 * result + isAuthoritative.hashCode()
         return result
     }
 
@@ -163,7 +198,7 @@ class RunningTasksSnapshot private constructor(
             "topTaskIsExplicitHostOwn=$topTaskIsExplicitHostOwn, " +
             "capturedAtUptimeMs=$capturedAtUptimeMs, " +
             "isTopTaskVisible=$isTopTaskVisible, runningApps=$runningApps, taskIdsByApp=$taskIdsByApp, " +
-            "visibleApps=$visibleApps)"
+            "visibleApps=$visibleApps, isAuthoritative=$isAuthoritative)"
 
     companion object {
         private fun defaultVisibleApps(
@@ -201,6 +236,7 @@ class RunningTasksSnapshot private constructor(
             ),
             topTaskIsHostedStub: Boolean = false,
             topTaskIsExplicitHostOwn: Boolean = false,
+            isAuthoritative: Boolean = true,
         ): RunningTasksSnapshot {
             require(topTaskUserId >= 0) { "topTaskUserId ($topTaskUserId) must be >= 0" }
             val normalizedPkgs = LinkedHashSet<String>(runningPackages.size + runningApps.size)
@@ -258,6 +294,7 @@ class RunningTasksSnapshot private constructor(
                 visibleApps = normalizedVisibleApps,
                 topTaskIsHostedStub = normalizedTop != null && topTaskIsHostedStub,
                 topTaskIsExplicitHostOwn = normalizedTop != null && topTaskIsExplicitHostOwn && !topTaskIsHostedStub,
+                isAuthoritative = isAuthoritative,
             )
         }
     }
@@ -327,7 +364,11 @@ data class ShizukuDiagnosticsSnapshot(
     val cachedRunningAppCount: Int = 0,
     val removeTaskSupported: Boolean = true,
     val systemBackState: SystemBackGestureState = SystemBackGestureState(),
+    val isWriteSecureSettingsGranted: Boolean = false,
 ) {
+    val isSystemBackControlAvailable: Boolean
+        get() = isWriteSecureSettingsGranted || capabilityState is PrivilegedCapabilityState.ShizukuReady
+
     init {
         require(circuitTripCount >= 0) { "circuitTripCount ($circuitTripCount) must be >= 0" }
         require(cachedRunningAppCount >= 0) { "cachedRunningAppCount ($cachedRunningAppCount) must be >= 0" }
@@ -372,6 +413,13 @@ data class SingleAppPrivilegedSplitResult(
 interface PrivilegedController {
     val capabilityState: PrivilegedCapabilityState
     val isForceCloseSupported: Boolean
+    val isWriteSecureSettingsGranted: Boolean
+        get() = false
+    val isSystemBackControlAvailable: Boolean
+        get() = isWriteSecureSettingsGranted || capabilityState is PrivilegedCapabilityState.ShizukuReady
+
+    fun grantWriteSecureSettingsViaShizuku(): WriteSecureSettingsGrantResult =
+        WriteSecureSettingsGrantResult.ShizukuNotReady
 
     fun tryLaunchAppPairPrivileged(
         primaryPackageName: String,
