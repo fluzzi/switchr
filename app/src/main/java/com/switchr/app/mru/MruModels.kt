@@ -356,6 +356,19 @@ data class UsageResumeEvent(
     val timestampEpochMs: Long,
 )
 
+enum class UsageLifecycleEventKind {
+    ACTIVITY_RESUMED,
+    ACTIVITY_PAUSED,
+    ACTIVITY_STOPPED,
+}
+
+data class UsageLifecycleEvent(
+    val packageName: String,
+    val activityName: String? = null,
+    val kind: UsageLifecycleEventKind,
+    val timestampEpochMs: Long,
+)
+
 enum class UsageStatsPermissionState {
     GRANTED,
     DENIED,
@@ -371,6 +384,7 @@ class WindowStateEventSignal private constructor(
     val dynamicImePackages: Set<String>,
     val capturedAtEpochMs: Long,
     val eventUserId: Int,
+    val provisionalChainId: Long,
 ) {
     fun copy(
         eventType: Int = this.eventType,
@@ -381,6 +395,7 @@ class WindowStateEventSignal private constructor(
         dynamicImePackages: Set<String> = this.dynamicImePackages,
         capturedAtEpochMs: Long = this.capturedAtEpochMs,
         eventUserId: Int = this.eventUserId,
+        provisionalChainId: Long = this.provisionalChainId,
     ): WindowStateEventSignal = invoke(
         eventType = eventType,
         eventWindowId = eventWindowId,
@@ -390,6 +405,7 @@ class WindowStateEventSignal private constructor(
         dynamicImePackages = dynamicImePackages,
         capturedAtEpochMs = capturedAtEpochMs,
         eventUserId = eventUserId,
+        provisionalChainId = provisionalChainId,
     )
 
     override fun equals(other: Any?): Boolean {
@@ -402,7 +418,8 @@ class WindowStateEventSignal private constructor(
             observedWindows == other.observedWindows &&
             dynamicImePackages == other.dynamicImePackages &&
             capturedAtEpochMs == other.capturedAtEpochMs &&
-            eventUserId == other.eventUserId
+            eventUserId == other.eventUserId &&
+            provisionalChainId == other.provisionalChainId
     }
 
     override fun hashCode(): Int {
@@ -414,6 +431,7 @@ class WindowStateEventSignal private constructor(
         result = 31 * result + dynamicImePackages.hashCode()
         result = 31 * result + capturedAtEpochMs.hashCode()
         result = 31 * result + eventUserId
+        result = 31 * result + provisionalChainId.hashCode()
         return result
     }
 
@@ -421,7 +439,8 @@ class WindowStateEventSignal private constructor(
         "WindowStateEventSignal(eventType=$eventType, eventWindowId=$eventWindowId, " +
             "eventPackageName=$eventPackageName, eventClassName=$eventClassName, " +
             "observedWindows=$observedWindows, dynamicImePackages=$dynamicImePackages, " +
-            "capturedAtEpochMs=$capturedAtEpochMs, eventUserId=$eventUserId)"
+            "capturedAtEpochMs=$capturedAtEpochMs, eventUserId=$eventUserId, " +
+            "provisionalChainId=$provisionalChainId)"
 
     companion object {
         operator fun invoke(
@@ -433,8 +452,10 @@ class WindowStateEventSignal private constructor(
             dynamicImePackages: Set<String> = emptySet(),
             capturedAtEpochMs: Long,
             eventUserId: Int = AppProfileKey.PERSONAL_USER_ID,
+            provisionalChainId: Long = 0L,
         ): WindowStateEventSignal {
             require(eventUserId >= 0) { "eventUserId must be >= 0" }
+            require(provisionalChainId >= 0L) { "provisionalChainId must be >= 0" }
             return WindowStateEventSignal(
                 eventType = eventType,
                 eventWindowId = eventWindowId,
@@ -444,6 +465,7 @@ class WindowStateEventSignal private constructor(
                 dynamicImePackages = java.util.Set.copyOf(dynamicImePackages),
                 capturedAtEpochMs = capturedAtEpochMs,
                 eventUserId = eventUserId,
+                provisionalChainId = provisionalChainId,
             )
         }
     }

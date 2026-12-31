@@ -405,6 +405,40 @@ internal class AndroidUsageStatsGateway(
             java.util.List.copyOf(collected)
         }.getOrDefault(emptyList())
     }
+
+    override fun queryLifecycleEvents(beginEpochMs: Long, endEpochMs: Long): List<UsageLifecycleEvent> {
+        if (checkPermission() != UsageStatsPermissionState.GRANTED) return emptyList()
+        if (endEpochMs < beginEpochMs) return emptyList()
+
+        return runCatching {
+            val usm = appContext.getSystemService(UsageStatsManager::class.java)
+                ?: return@runCatching emptyList()
+            val usageEvents = usm.queryEvents(beginEpochMs, endEpochMs)
+                ?: return@runCatching emptyList()
+            val event = UsageEvents.Event()
+            val collected = ArrayList<UsageLifecycleEvent>()
+            while (usageEvents.hasNextEvent()) {
+                if (!usageEvents.getNextEvent(event)) break
+                val kind = when (event.eventType) {
+                    UsageEvents.Event.ACTIVITY_RESUMED -> UsageLifecycleEventKind.ACTIVITY_RESUMED
+                    UsageEvents.Event.ACTIVITY_PAUSED -> UsageLifecycleEventKind.ACTIVITY_PAUSED
+                    UsageEvents.Event.ACTIVITY_STOPPED -> UsageLifecycleEventKind.ACTIVITY_STOPPED
+                    else -> null
+                } ?: continue
+                val pkg = event.packageName?.trim().orEmpty()
+                if (pkg.isNotEmpty()) {
+                    val act = event.className?.trim()?.takeIf { it.isNotEmpty() }
+                    collected += UsageLifecycleEvent(
+                        packageName = pkg,
+                        activityName = act,
+                        kind = kind,
+                        timestampEpochMs = event.timeStamp,
+                    )
+                }
+            }
+            java.util.List.copyOf(collected)
+        }.getOrDefault(emptyList())
+    }
 }
 
 internal class AndroidGlobalActionPerformer(
